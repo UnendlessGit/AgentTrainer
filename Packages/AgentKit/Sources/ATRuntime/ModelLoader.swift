@@ -21,7 +21,7 @@ public enum ModelLoader {
         guard let name = checkpoint ?? def.activeCheckpoint.flatMap({ names.contains($0) ? $0 : nil }) ?? names.last else {
             throw LoadError.notTrained(def.name)
         }
-        let model = PolicyModel(architecture: def.architecture, actions: def.actions)
+        let model = PolicyModel(architecture: def.architecture, actions: def.actions, reinforcement: def.reinforcement != nil)
         try model.loadWeights(from: url.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(name).appendingPathComponent(ModelPackage.weights))
         model.train(false)
         if !fp32 { model.convert(to: .bfloat16) }

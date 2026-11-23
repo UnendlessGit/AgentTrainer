@@ -77,6 +77,8 @@ struct StoredSettings: Codable {
     var replayHotkey = Hotkey(keyCode: 0x16, command: true) // ⌘6
     /// While the AI runs: take over (the AI freezes) / hand back (the AI carries on).
     var correctionHotkey = Hotkey(keyCode: 0x1A, command: true) // ⌘7
+    /// Start / stop (and save) RL Training.
+    var rlHotkey = Hotkey(keyCode: 0x1C, command: true) // ⌘8
     var recordHUD = HUDOptions()
     var runHUD = HUDOptions()
     var captureFPS = 60
@@ -98,7 +100,7 @@ struct StoredSettings: Codable {
     var labelOptions = LabelOptions()
 
     /// Every AgentTrainer shortcut: never recorded as input, never replayed, never a takeover.
-    var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey] }
+    var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey, rlHotkey] }
 
     /// Decodes saved settings on top of the defaults, so settings added in later versions (and any
     /// that fail to decode) fall back to their defaults instead of resetting everything.

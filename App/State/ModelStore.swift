@@ -55,6 +55,25 @@ final class ModelStore {
         do { try ModelPackage.write(def, to: e.url); refresh() } catch { lastError = error.localizedDescription }
     }
 
+    /// Saves settings changed in the model editor without undoing what training wrote to disk since
+    /// the editor opened: steps trained, the active checkpoint, the mouse scale and RL progress.
+    func saveEdits(_ edited: ModelDefinition) {
+        guard let e = entry(edited.id) else { return }
+        var d = edited
+        if let disk = try? ModelPackage.read(e.url) {
+            d.trainedSteps = disk.trainedSteps
+            d.lastTrainedAt = disk.lastTrainedAt
+            d.activeCheckpoint = disk.activeCheckpoint
+            d.architectureLocked = d.architectureLocked || disk.architectureLocked
+            if disk.isTrained { d.actions.mouseUnitScale = disk.actions.mouseUnitScale }
+            if var r = disk.reinforcement {
+                if let mine = edited.reinforcement { r.hyperparameters = mine.hyperparameters }
+                d.reinforcement = r
+            }
+        }
+        save(d)
+    }
+
     func duplicate(_ e: ModelEntry) -> ModelEntry? {
         var d = e.definition
         d.id = UUID(); d.name += " copy"; d.createdAt = Date(); d.architectureLocked = false; d.trainedSteps = 0; d.activeCheckpoint = nil; d.lastTrainedAt = nil
@@ -72,6 +91,11 @@ final class ModelStore {
             }
             var d = e.definition
             d.architectureLocked = false; d.trainedSteps = 0; d.activeCheckpoint = nil; d.lastTrainedAt = nil
+            // RL progress goes too; its settings and the game's input names stay.
+            if var r = d.reinforcement {
+                r.updates = 0; r.episodes = 0; r.bestReward = nil; r.bestUpdate = nil; r.rewardScale = nil; r.rewardScaleSamples = 0
+                d.reinforcement = r
+            }
             try ModelPackage.write(d, to: e.url)
             refresh()
             lastError = nil

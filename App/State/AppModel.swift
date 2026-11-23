@@ -39,14 +39,18 @@ final class AppModel {
     let recorder: RecorderController
     let training: TrainingController
     let runner: RunController
+    let reinforce: ReinforceController
     let replay: ReplayController
     let downloads: DownloadCenter
     let hub: HubDownloads
     let labels: LabelController
     var tab: AppTab = .recordings
     var selectedModelID: UUID?
+    /// Training tab: Behaviour Training (from recordings) or RL Training (from a game's rewards).
+    var trainingMode = TrainingMode.behaviour
     /// Opens the model editor on this section next time it appears (e.g. Training → Choose folders).
-    var pendingModelSection: ModelSection?
+    /// The section open in Models (kept when switching models, set by links from other tabs).
+    var modelSection = ModelSection.general
     /// Recordings the Auto Label sheet is open for (nil = closed).
     var autoLabelTarget: AutoLabelTarget?
     /// Library tab state kept here so it survives switching tabs.
@@ -64,6 +68,10 @@ final class AppModel {
         recorder = RecorderController(settings: s, library: library)
         training = TrainingController(settings: s, models: models, library: library)
         runner = RunController(settings: s, models: models)
+        reinforce = ReinforceController(settings: s, models: models, runner: runner)
+        runner.blockedReason = { [weak reinforce] in
+            reinforce?.isActive == true ? "RL Training is using this window. Stop it first (Training tab)." : nil
+        }
         replay = ReplayController(settings: s, runner: runner)
         selectedModelID = models.models.first?.id
         runner.library = library
@@ -79,10 +87,17 @@ final class AppModel {
         HotkeyCenter.shared.register(1, st.recordHotkey) { [weak self] in Task { await self?.recorder.toggle() } }
         HotkeyCenter.shared.register(5, st.cancelRecordingHotkey) { [weak self] in Task { await self?.recorder.cancel() } }
         HotkeyCenter.shared.register(2, st.runHotkey) { [weak self] in Task { await self?.runner.toggle() } }
-        HotkeyCenter.shared.register(3, st.pauseHotkey) { [weak self] in self?.runner.togglePause() }
+        HotkeyCenter.shared.register(3, st.pauseHotkey) { [weak self] in
+            guard let self else { return }
+            if self.reinforce.isActive { self.reinforce.togglePause() } else { self.runner.togglePause() }
+        }
         HotkeyCenter.shared.register(4, st.emergencyHotkey) { [weak self] in self?.runner.emergencyStop(); self?.replay.stop() }
         HotkeyCenter.shared.register(6, st.replayHotkey) { [weak self] in self?.replay.toggle() }
         HotkeyCenter.shared.register(7, st.correctionHotkey) { [weak self] in self?.runner.toggleCorrection() }
+        HotkeyCenter.shared.register(8, st.rlHotkey) { [weak self] in
+            guard let self else { return }
+            Task { await self.reinforce.toggle(model: self.models.entry(self.selectedModelID) ?? self.models.models.first) }
+        }
     }
 
     func applyStorageRoots() {
@@ -92,6 +107,12 @@ final class AppModel {
         models.setRoot(p.modelsRoot)
         recorder.destination = p.libraryRoot
     }
+}
+
+/// Training tab modes: Behaviour Training learns from recordings, RL Training from a game's rewards.
+enum TrainingMode: String, CaseIterable {
+    case behaviour, rl
+    var title: String { self == .behaviour ? "Behaviour Training" : "RL Training" }
 }
 
 /// The recordings the Auto Label sheet works on.

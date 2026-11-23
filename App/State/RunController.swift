@@ -26,6 +26,8 @@ struct RunPreferences: Codable {
     /// Black out the bottom-left corner where Elkborn's replays draw their timecode strip, for
     /// models trained on Elkborn replays (those recordings have that corner blacked out).
     var maskElkbornCorner = false
+    /// Models trained in a game: start the game's episodes by pressing its go key.
+    var startGameEpisodes = true
     var hud = HUDOptions()
 
     init() {}
@@ -42,6 +44,7 @@ struct RunPreferences: Codable {
         correctionsAsHistory = (try? c.decode(Bool.self, forKey: .correctionsAsHistory)) ?? x.correctionsAsHistory
         useActionHistory = (try? c.decode(Bool.self, forKey: .useActionHistory)) ?? x.useActionHistory
         maskElkbornCorner = (try? c.decode(Bool.self, forKey: .maskElkbornCorner)) ?? x.maskElkbornCorner
+        startGameEpisodes = (try? c.decode(Bool.self, forKey: .startGameEpisodes)) ?? x.startGameEpisodes
         hud = (try? c.decode(HUDOptions.self, forKey: .hud)) ?? x.hud
     }
 }
@@ -66,7 +69,8 @@ final class RunController {
     var encoderStatus = ""
     let hud = HUDPanelController()
     private var runtime: AgentRuntime?
-    private var ownApps: [SCRunningApplication] = []
+    /// AgentTrainer's own windows (never captured).
+    private(set) var ownApps: [SCRunningApplication] = []
     private var timer: Timer?
     private var corrections: CorrectionRecorder?
     /// The Record tab's "Save to" folder: where corrections are saved.
@@ -77,6 +81,8 @@ final class RunController {
     private var encoder: InstructionEncoder?
     private var visionImage: CGImage?
     weak var library: LibraryStore?
+    /// Why the AI can't start right now (another job plays in the window), if anything.
+    var blockedReason: (() -> String?)?
 
     init(settings: AppSettings, models: ModelStore) {
         self.settings = settings
@@ -104,6 +110,7 @@ final class RunController {
 
     func start() async {
         guard !isRunning, !isStarting else { return }
+        if let why = blockedReason?() { errorMessage = why; return }
         guard let entry = selectedModel else { errorMessage = "Choose a trained model."; return }
         if targets.isEmpty { await refreshTargets() }
         guard let target = selectedTarget else { errorMessage = "Choose the window or display to control."; return }
@@ -113,22 +120,20 @@ final class RunController {
         do {
             let url = entry.url, q = settings.stored.inferenceQuantized
             let (model, def, ckpt) = try await Task.detached(priority: .userInitiated) { try ModelLoader.load(url, quantized: q) }.value
-            var o = RuntimeOptions()
-            o.permissions = prefs.permissions
-            o.temperature = Float(prefs.temperature)
-            o.mouseSensitivity = prefs.sensitivity
-            o.mouseMode = prefs.mouseMode
-            o.dryRun = prefs.dryRun
-            o.focusGuard = prefs.focusGuard
-            o.useActionHistory = prefs.useActionHistory
+            var o = runtimeOptions(target: target)
             o.humanInputAsHistory = prefs.correctionsAsHistory
-            o.pauseOnHumanInput = settings.stored.pauseOnHumanInput
-            o.captureMaxHeight = settings.stored.captureMaxHeight
-            o.keepGPUWarm = settings.stored.keepGPUWarm
-            if prefs.maskElkbornCorner { o.masks = [ElkbornCorner.mask(window: target.frame)] }
-            let st = settings.stored
-            o.hotkeys = st.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
+            // A model trained in a game reads the game's data bar: its inputs, and the bar blacked out.
+            if let r = def.reinforcement {
+                let goKey = ElkbornProtocol.goKeyCode
+                let c = RLCollector(directory: nil, frameSize: def.architecture.frameSize, slotCount: def.actions.slotCount,
+                                    stepRateHz: def.architecture.stepRateHz, usesActionHistory: o.useActionHistory, goKeyCode: goKey,
+                                    assignSlots: { names in names.map { r.inputNames.firstIndex(of: $0) } },
+                                    pressGo: { [weak rt] in rt?.tapKey(goKey) })
+                c.playsWithoutBar = true
+                c.setAutoStart(prefs.startGameEpisodes)
+                rt.rl = c
+            }
             rt.onVision = { [weak self] img in DispatchQueue.main.async { MainActor.assumeIsolated { self?.visionImage = img } } }
             rt.onStop = { [weak self] reason in MainActor.assumeIsolated { if let reason { self?.errorMessage = reason }; self?.stop() } }
             if def.usesInstructions || def.architecture.usesDecoderMemory { prepareEncoder() }
@@ -184,6 +189,24 @@ final class RunController {
             c.end()   // a correction still going when the AI stops is kept
             Task.detached { await c.stop() }
         }
+    }
+
+    /// Runtime options from the Run tab's settings (what the AI may do, safety, capture).
+    func runtimeOptions(target: CaptureTarget) -> RuntimeOptions {
+        var o = RuntimeOptions()
+        o.permissions = prefs.permissions
+        o.temperature = Float(prefs.temperature)
+        o.mouseSensitivity = prefs.sensitivity
+        o.mouseMode = prefs.mouseMode
+        o.dryRun = prefs.dryRun
+        o.focusGuard = prefs.focusGuard
+        o.useActionHistory = prefs.useActionHistory
+        o.pauseOnHumanInput = settings.stored.pauseOnHumanInput
+        o.captureMaxHeight = settings.stored.captureMaxHeight
+        o.keepGPUWarm = settings.stored.keepGPUWarm
+        if prefs.maskElkbornCorner { o.masks = [ElkbornCorner.mask(window: target.frame)] }
+        o.hotkeys = settings.stored.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
+        return o
     }
 
     func togglePause() {

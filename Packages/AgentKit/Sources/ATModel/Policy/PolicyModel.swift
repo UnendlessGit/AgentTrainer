@@ -115,6 +115,9 @@ public final class PolicyModel: Module {
     @ModuleInfo(key: "byte_emb") var byteEmb: Embedding?
     @ParameterInfo(key: "byte_pos") var bytePos: MLXArray?
     @ParameterInfo(key: "memory_null") var memoryNull: MLXArray?
+    // Reinforcement learning (models trained in a game): environment inputs and the value head.
+    @ModuleInfo(key: "rl_obs") var rlObs: ObservationEncoder?
+    @ModuleInfo(key: "rl_value") var rlValue: ValueHead?
 
     /// Recompute activations in backward (needed to fit 10 s clips in memory).
     public var gradientCheckpointing = false
@@ -133,7 +136,10 @@ public final class PolicyModel: Module {
     /// Keep `debugTrace` / `lastAOutStates` (off for compiled training, where they would be tracers).
     public var recordsDebug = true
 
-    public init(architecture a: PolicyArchitecture, actions: ActionSpaceConfig) {
+    /// Whether the model has the reinforcement-learning parts (input encoder and value head).
+    public var hasReinforcement: Bool { rlObs != nil }
+
+    public init(architecture a: PolicyArchitecture, actions: ActionSpaceConfig, reinforcement: Bool = false) {
         self.architecture = a
         self.actions = actions
         self.layout = PolicyLayout(thinkingTokens: a.thinkingTokens, slots: actions.slotCount)
@@ -166,6 +172,10 @@ public final class PolicyModel: Module {
             _bytePos.wrappedValue = MLXRandom.normal([a.typingBytes, d]) * 0.02
         }
         if a.usesDecoderMemory { _memoryNull.wrappedValue = MLXRandom.normal([1, d]) * 0.02 }
+        if reinforcement {
+            _rlObs.wrappedValue = ObservationEncoder(slots: ReinforcementSettings.inputSlots, hidden: min(256, max(64, d / 4)), width: d)
+            _rlValue.wrappedValue = ValueHead(width: d)
+        }
         func emb(_ n: Int) -> Embedding {
             let e = Embedding(embeddingCount: n, dimensions: d)
             e.update(parameters: ModuleParameters.unflattened(["weight": MLXRandom.normal([n, d]) * 0.1]))
@@ -187,7 +197,13 @@ public final class PolicyModel: Module {
 
     /// Parameters a low-precision compute copy keeps in fp32: embedding tables, whose gradient is a
     /// scatter-add of thousands of contributions into a few rows (in bf16 that lost up to ~18%).
-    public static func keepsFP32(_ key: String) -> Bool { key.hasPrefix("emb_") || key.hasPrefix("byte_emb") }
+    public static func keepsFP32(_ key: String) -> Bool { key.hasPrefix("emb_") || key.hasPrefix("byte_emb") || key.hasPrefix("rl_") }
+
+    /// The environment inputs' contribution to the thinking token (`[..., D]`), nil without inputs.
+    func observationExtra(_ o: ObservationInputs?) -> MLXArray? {
+        guard let o, let enc = rlObs else { return nil }
+        return enc(o).asType(computeDType)
+    }
 
     // MARK: Pieces shared by training and streaming
 
@@ -383,12 +399,28 @@ public final class PolicyModel: Module {
 
     public func callAsFunction(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
                                thinkingExtra: MLXArray? = nil, historyKeep: MLXArray? = nil, language: LanguageInputs? = nil,
-                               imageTokens precomputed: MLXArray? = nil) -> PolicyLogits {
+                               imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil) -> PolicyLogits {
+        forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, thinkingExtra: thinkingExtra,
+                historyKeep: historyKeep, language: language, imageTokens: precomputed, observations: observations).logits
+    }
+
+    /// The forward pass plus the value head's estimate for every step (`[B, T]`), for reinforcement learning.
+    public func forwardWithValues(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
+                                  historyKeep: MLXArray? = nil, observations: ObservationInputs? = nil) -> (logits: PolicyLogits, values: MLXArray) {
+        let r = forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, historyKeep: historyKeep, observations: observations)
+        guard let head = rlValue else { return (r.logits, MLXArray.zeros([frames.dim(0), frames.dim(1)])) }
+        return (r.logits, head(r.aOut))
+    }
+
+    func forward(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
+                 thinkingExtra: MLXArray? = nil, historyKeep: MLXArray? = nil, language: LanguageInputs? = nil,
+                 imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil) -> (logits: PolicyLogits, aOut: MLXArray) {
         let B = frames.dim(0), T = frames.dim(1), D = width, S = actions.slotCount
         let lang = languageTokens(language, leading: [B, T])
         var extras = [MLXArray]()
         if let t = thinkingExtra { extras.append(t) }
         if let s = lang?.summary { extras.append(s) }
+        if let o = observationExtra(observations) { extras.append(o) }
         let thinkingExtra: MLXArray? = extras.isEmpty ? nil : extras.dropFirst().reduce(extras[0], +)
         let img = precomputed ?? imageTokens(frames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4))).reshaped(B, T, 1, D)
         let txt = textTokens(text.reshaped(B * T, -1), present: textPresent.reshaped(B * T)).reshaped(B, T, 1, D)
@@ -424,7 +456,7 @@ public final class PolicyModel: Module {
         let h = decoder.run(aOut: aOutStates.reshaped(B * T, D), inputs: actEmb.reshaped(B * T, S, D),
                             memory: lang?.memory.reshaped(B * T, -1, D), memoryMask: lang?.mask.reshaped(B * T, -1))
         let out = h[0..., 0 ..< S, 0...].reshaped(B, T, S, D)
-        return logits(fromDecoder: out)
+        return (logits(fromDecoder: out), aOutStates)
     }
 }
 

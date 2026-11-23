@@ -142,8 +142,11 @@ public final class PolicyStepper {
     /// - text: 768-d instruction embedding, or nil for "no instruction".
     /// - previousAction: what actually happened during the last step (defaults to what the model sampled).
     /// - forced: teacher-forced classes for this step's decoder (parity tests / replay evaluation).
+    /// - observation: the environment's inputs for this step (`[K]` values, slots and presence), for
+    ///   models trained in a game; nil = none.
     public func step(frame: MLXArray, text: [Float]?, previousAction: [Int32]? = nil, forced: [Int32]? = nil,
-                     thinkingExtra: MLXArray? = nil, returnLogits: Bool = false, imageToken: MLXArray? = nil) -> StepResult {
+                     thinkingExtra: MLXArray? = nil, returnLogits: Bool = false, imageToken: MLXArray? = nil,
+                     observation: ObservationInputs? = nil) -> StepResult {
         rebaseIfNeeded()
         let m = model
         let D = m.width, S = m.actions.slotCount
@@ -155,6 +158,10 @@ public final class PolicyStepper {
         let langTokens = m.languageTokens(lang, leading: [1])
         var thinkingExtra = thinkingExtra
         if let s = langTokens?.summary { thinkingExtra = thinkingExtra.map { $0.reshaped(1, -1) + s } ?? s }
+        if let o = observation, let e = m.observationExtra(ObservationInputs(values: o.values.reshaped(1, -1), slots: o.slots.reshaped(1, -1),
+                                                                             present: o.present.reshaped(1, -1))) {
+            thinkingExtra = thinkingExtra.map { $0.reshaped(1, -1) + e } ?? e
+        }
         if let p = previousAction { previous = MLXArray(p).reshaped(1, S) }
 
         // Tokens: actions(t-1) then [text, image, thinking, a_out](t).

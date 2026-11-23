@@ -28,7 +28,8 @@ extension PolicyModel {
         let optional: Set<String> = ["action_unknown"]
         for (k, v) in current {
             guard let w = loaded[k] else {
-                if optional.contains(k) { continue }
+                // Reinforcement-learning parts are added the first time a model trains in a game.
+                if optional.contains(k) || k.hasPrefix("rl_") { continue }
                 throw WeightIOError.mismatch("missing \(k)")
             }
             guard w.shape == v.shape else { throw WeightIOError.mismatch("\(k) is \(w.shape), expected \(v.shape)") }

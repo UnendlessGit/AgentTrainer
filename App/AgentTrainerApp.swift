@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await RunSelfTest.runIfRequested()
             await EngineTrainSelfTest.runIfRequested(app: app)
             await LabelSelfTest.runIfRequested(app: app)
+            await RLSelfTest.runIfRequested(app: app)
         }
     }
 
@@ -145,8 +146,9 @@ enum UISnapshotter {
             NSApp.sendAction(Selector(("newWindowForTab:")), to: nil, from: nil)
         }
         let only = CommandLine.arguments.firstIndex(of: "--tab").map { CommandLine.arguments[$0 + 1] }
+        if CommandLine.arguments.contains("--training-game") { app.trainingMode = .rl }
         if let j = CommandLine.arguments.firstIndex(of: "--model-section"), j + 1 < CommandLine.arguments.count {
-            app.pendingModelSection = ModelSection.allCases.first { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }
+            if let s = ModelSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) { app.modelSection = s }
         }
         if CommandLine.arguments.contains("--fullscreen"), let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) {
             // Full-screen check: the title bar lives in a separate window there, so capture the display.
@@ -241,6 +243,20 @@ enum HUDSnapshotter {
             m.notice = "Correction saved · My Agent correction Nov 20 at 14:02"
             for k in ["w", "a", "d", "space"] { m.push(.init(keys: [k])) }
             m.push(.init())
+        }
+        render("rl") { m in
+            m.mode = .rl
+            m.rl = RLHUDStats(status: "Playing", update: 42, episode: 318, rate: 29.8, episodeReward: 14.2, timeLeft: 21, average: 9.8,
+                              rewards: (0 ..< 60).map { i in Double(i) * 0.25 + sin(Double(i) * 1.7) * 3 - 2 }, best: 21.6, bestEpisode: 301,
+                              bestCheckpoint: 40, note: nil, updating: false, active: true)
+            for k in ["w", "a", "s", "d", "space"] { m.push(.init(keys: [k])) }
+            m.push(.init(keys: ["w", "d"], velocity: CGVector(dx: 280, dy: -30)))
+        }
+        render("rl-updating") { m in
+            m.mode = .rl
+            m.rl = RLHUDStats(status: "Updating the model · 12 s", update: 42, episode: 318, rate: 0, episodeReward: 3.1, timeLeft: nil, average: 9.8,
+                              rewards: [], best: nil, bestEpisode: nil, bestCheckpoint: nil, note: nil, updating: true, active: false)
+            m.options.mouse = false
         }
         render("replay") { m in
             m.mode = .replay

@@ -104,7 +104,8 @@ public final class Trainer: @unchecked Sendable {
 
         // Model: fp32 master weights for the optimizer, a compute copy (bf16) for forward/backward.
         emit(.phase(.preparing, "Loading weights"))
-        let master = PolicyModel(architecture: a, actions: def.actions)
+        let rl = def.reinforcement != nil
+        let master = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl)
         let computeType: DType = hp.bf16 ? .bfloat16 : .float32
         let opt = FusedAdamW(learningRate: Float(hp.learningRate), betas: (Float(hp.beta1), Float(hp.beta2)), eps: 1e-8,
                              weightDecay: Float(hp.weightDecay), computeType: computeType)
@@ -138,10 +139,12 @@ public final class Trainer: @unchecked Sendable {
             if def.initialization != .blank { throw TrainerError.missingPretrained(def.initialization.label) }
         }
         master.freezeBatchNormStatistics()
-        let compute = PolicyModel(architecture: a, actions: def.actions)
+        let compute = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl)
         compute.update(parameters: ModuleParameters.unflattened(master.parameters().flattened().map { ($0.0, $0.1.asType(PolicyModel.keepsFP32($0.0) ? .float32 : computeType)) }))
         compute.setTraining()
         compute.freezeBatchNormStatistics()
+        // Recordings have no environment inputs or rewards: leave the reinforcement parts as they are.
+        if rl { compute.freezeReinforcementParts(); master.freezeReinforcementParts() }
         compute.visionGradientFrames = min(32, length)
         eval(master, compute)
 
@@ -294,7 +297,7 @@ public final class Trainer: @unchecked Sendable {
                     }
                     if computeType != .float32 {
                         // fp32 reference with the same weights: how far is each bf16 path from it?
-                        let ref = PolicyModel(architecture: a, actions: def.actions)
+                        let ref = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl)
                         ref.update(parameters: ModuleParameters.unflattened(master.parameters().flattened()))
                         ref.setTraining(); ref.freezeBatchNormStatistics(); ref.visionGradientFrames = compute.visionGradientFrames; ref.recordsDebug = false
                         let vgRef = valueAndGrad(model: ref) { (m: PolicyModel, b: [MLXArray]) -> [MLXArray] in

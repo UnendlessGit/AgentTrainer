@@ -256,3 +256,97 @@ enum LabelSelfTest {
         report.append(ok ? "PASS" : "FAIL: expected instructions with variations inside the first 25 s, each reported live")
     }
 }
+
+/// `--selftest-rl <window title part> <dir> [minutes]`: reinforcement learning end to end in a real
+/// game window (e.g. Roblox Studio playing the PadTrainer scene). Creates "RL Pad Walker (test)",
+/// plays keyboard-only for the given minutes (default 10), stops and saves, and writes report.txt.
+/// Your Run tab settings are restored afterwards.
+@MainActor
+enum RLSelfTest {
+    static func runIfRequested(app: AppModel) async {
+        guard let i = CommandLine.arguments.firstIndex(of: "--selftest-rl"), i + 2 < CommandLine.arguments.count else { return }
+        let match = CommandLine.arguments[i + 1].lowercased()
+        let out = URL(fileURLWithPath: CommandLine.arguments[i + 2])
+        let minutes = i + 3 < CommandLine.arguments.count ? Double(CommandLine.arguments[i + 3]) ?? 10 : 10
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var report: [String] = []
+        func write() { try? report.joined(separator: "\n").write(to: out.appendingPathComponent("report.txt"), atomically: true, encoding: .utf8) }
+        let savedPrefs = app.runner.prefs
+        let savedTarget = app.runner.selectedTargetID
+        defer {
+            app.runner.prefs = savedPrefs
+            app.runner.selectedTargetID = savedTarget
+            write()
+            NSApp.terminate(nil)
+        }
+        // window
+        await app.runner.refreshTargets()
+        guard let target = app.runner.targets.filter({ !$0.isDisplay && (($0.info.title ?? "") + " " + ($0.info.appName ?? "")).lowercased().contains(match) })
+            .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+            report.append("FAIL: no window matching \"\(match)\" among \(app.runner.targets.count)"); return
+        }
+        app.runner.selectedTargetID = target.id
+        report.append("window: \(target.info.appName ?? "?") — \(target.info.title ?? "?") \(Int(target.frame.width))x\(Int(target.frame.height))")
+        // keyboard only: nothing that could click Studio's own interface
+        var p = savedPrefs
+        p.permissions.mouseMovement = false; p.permissions.mouseButtons = false; p.permissions.scroll = false
+        p.focusGuard = true
+        app.runner.prefs = p
+        // model
+        let name = "RL Pad Walker (test)"
+        // Only what the pad scene needs: walking and jumping. No chat key, no mouse.
+        let keys = ["w", "a", "s", "d", "space"]
+        var entry = app.models.models.first { $0.definition.name == name }
+        if let e = entry, e.definition.actions.keys != keys {
+            app.models.trash(e)
+            entry = nil
+        }
+        if entry == nil {
+            var def = ModelDefinition.make(.tiny, name: name)
+            def.actions = ActionSpaceConfig(keys: keys, keySlots: 2, pointerEvents: [], pointerSlots: 1)
+            def.actions.movesMouse = false
+            def.usesInstructions = false
+            var r = ReinforcementSettings()
+            r.hyperparameters = .forNewModel
+            r.hyperparameters.stepsPerUpdate = 1024
+            r.hyperparameters.learningRate = 3e-5
+            def.reinforcement = r
+            entry = app.models.create(def)
+        }
+        guard let entry else { report.append("FAIL: couldn't create the model"); return }
+        report.append("model: \(entry.definition.name), \(entry.definition.architecture.stepRateHz) Hz, \(entry.definition.architecture.frameSize) px, keys \(entry.definition.actions.keys.joined(separator: " "))")
+        if let pid = target.processID { NSRunningApplication(processIdentifier: pid)?.activate() }
+        try? await Task.sleep(for: .seconds(1.5))
+        let rl = app.reinforce
+        await rl.start(model: entry)
+        let t0 = Date()
+        var lastLog = Date.distantPast
+        while Date().timeIntervalSince(t0) < minutes * 60 {
+            try? await Task.sleep(for: .seconds(1))
+            if !rl.isActive, rl.phase == .idle { report.append("stopped early: \(rl.errorMessage ?? "?")"); break }
+            if Date().timeIntervalSince(lastLog) > 30 {
+                lastLog = Date()
+                let s = rl.env
+                report.append(String(format: "%4.0f s  %@ · bar %@ · episodes %d · updates %d · avg20 %@ · paused %@", Date().timeIntervalSince(t0), rl.statusLine,
+                                     s.phase.rawValue, rl.episodes.count, rl.updates.count, rl.recentAverage.map { String(format: "%.2f", $0) } ?? "-",
+                                     rl.isPaused ? "yes" : "no"))
+                write()
+            }
+        }
+        rl.stop()
+        let t1 = Date()
+        while rl.isActive, Date().timeIntervalSince(t1) < 180 { try? await Task.sleep(for: .milliseconds(500)) }
+        let eps = rl.episodes
+        report.append("episodes: \(eps.count) · successes \(eps.filter { $0.endReason == .success }.count) · failures \(eps.filter { $0.endReason == .failure }.count) · time-ups \(eps.filter { $0.endReason == .timeout }.count)")
+        for chunk in stride(from: 0, to: eps.count, by: 20) {
+            let part = eps[chunk ..< min(eps.count, chunk + 20)]
+            report.append(String(format: "  episodes %d-%d: avg reward %.2f, success %d/%d, avg %.1f s", chunk + 1, chunk + part.count,
+                                 part.map(\.reward).reduce(0, +) / Double(part.count), part.filter { $0.endReason == .success }.count, part.count,
+                                 part.map(\.seconds).reduce(0, +) / Double(part.count)))
+        }
+        for u in rl.updates { report.append(String(format: "  update %d: %d episodes, reward %.2f, kl %.4f, clip %.2f, ev %.2f, %.0f s%@", u.update, u.episodes, u.meanReward, u.kl, u.clipFraction, u.explainedVariance, u.seconds, u.valueWarmup ? " (value warm-up)" : "")) }
+        if let e = rl.errorMessage { report.append("error: \(e)") }
+        report.append(contentsOf: rl.logs.suffix(10).map { "log: \($0)" })
+        report.append(eps.isEmpty ? "FAIL: no episodes" : "DONE")
+    }
+}

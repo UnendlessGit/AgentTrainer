@@ -95,6 +95,9 @@ struct StatusCluster: View {
             if app.runner.isRunning {
                 Button { app.tab = .run } label: { status(color: Theme.live, app.runner.footerLine) }.buttonStyle(.plain)
             }
+            if let line = app.reinforce.footerLine {
+                Button { app.tab = .training; app.trainingMode = .rl } label: { status(color: Theme.ai, line) }.buttonStyle(.plain)
+            }
             if app.labels.running {
                 Button {
                     app.tab = .library
@@ -105,7 +108,7 @@ struct StatusCluster: View {
                 .buttonStyle(.plain)
                 .help(app.labels.progress.status)
             }
-            if app.recorder.phase != .recording, app.training.footerLine == nil, !app.runner.isRunning, !app.labels.running {
+            if app.recorder.phase != .recording, app.training.footerLine == nil, !app.runner.isRunning, !app.labels.running, !app.reinforce.isActive {
                 Text(verbatim: "\(SystemInfo.chipName) · \(ProcessInfo.processInfo.physicalMemory / 1_073_741_824) GB").font(Theme.font(12.5)).foregroundStyle(Theme.muted)
             }
             Rectangle().fill(Theme.hairlineStrong).frame(width: 1, height: 16)

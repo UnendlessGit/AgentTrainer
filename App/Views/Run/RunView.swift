@@ -61,6 +61,10 @@ struct RunView: View {
                             .toggleStyle(.oled)
                             .disabled(!run.prefs.useActionHistory)
                             .padding(.leading, 14)
+                            Toggle(isOn: $run.prefs.startGameEpisodes) {
+                                Row(title: "Start game episodes", detail: "For models from RL Training: press the game's go key (F8) when it waits for the next episode.")
+                            }
+                            .toggleStyle(.oled)
                             Toggle("Black out Elkborn's replay corner", isOn: $run.prefs.maskElkbornCorner).toggleStyle(.oled)
                                 .help("For models trained on Elkborn replays: those recordings have the timecode corner (bottom left) blacked out, so the model should see it blacked out when it plays too.")
                             Toggle("Dry run · show actions, send nothing", isOn: $run.prefs.dryRun).toggleStyle(.oled)

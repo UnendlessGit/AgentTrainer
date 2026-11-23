@@ -127,6 +127,9 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
     /// Each folder means the recordings directly inside it, so new recordings there are included
     /// automatically. nil for models saved before folders were chosen per model.
     public var dataFolders: [String]?
+    /// Reinforcement learning (nil until the model is first trained in a game). Models with it have
+    /// an input encoder and a value head.
+    public var reinforcement: ReinforcementSettings?
 
     public init(name: String, initialization: ModelInitialization, architecture: PolicyArchitecture,
                 actions: ActionSpaceConfig, training: TrainingHyperparameters) {

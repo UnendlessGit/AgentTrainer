@@ -105,6 +105,10 @@ public enum TrainingEvent: Codable, Sendable {
     /// Chat with the labelling model: more of its reply, or the end of it.
     case chatDelta(String)
     case chatDone(String?)
+    /// Reinforcement learning: the model is loaded and ready for episodes (weights to play with).
+    case rlReady(weights: URL, update: Int)
+    /// Reinforcement learning: an update finished.
+    case rlUpdate(RLUpdateStats)
 
     public func encoded() -> Data { (try? TrainingJSON.encoder().encode(self)) ?? Data() }
     public static func decode(_ d: Data) -> TrainingEvent? { try? TrainingJSON.decoder().decode(TrainingEvent.self, from: d) }
@@ -130,5 +134,9 @@ public struct TrainingLogLine: Codable, Sendable {
     public var date = Date()
     public var progress: TrainingProgress?
     public var validation: ValidationMetrics?
-    public init(progress: TrainingProgress? = nil, validation: ValidationMetrics? = nil) { self.progress = progress; self.validation = validation }
+    /// A reinforcement-learning update.
+    public var rl: RLUpdateStats?
+    public init(progress: TrainingProgress? = nil, validation: ValidationMetrics? = nil, rl: RLUpdateStats? = nil) {
+        self.progress = progress; self.validation = validation; self.rl = rl
+    }
 }

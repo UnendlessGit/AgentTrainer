@@ -8,7 +8,7 @@ import Observation
 @MainActor @Observable
 final class HUDModel {
     /// record: your input · run: the model's output · replay: a recording played back into a window.
-    enum Mode { case record, run, replay }
+    enum Mode { case record, run, replay, rl }
     var mode = Mode.record
     var options = HUDOptions()
     var snapshot = LiveInputState.Snapshot()
@@ -19,6 +19,8 @@ final class HUDModel {
     var statusLine = ""
     var instruction: String?
     var paused = false
+    /// RL Training stats (mode `.rl`).
+    var rl: RLHUDStats?
     /// Run mode: you took over with the correction shortcut.
     var correcting = false
     /// A short message (e.g. "Correction saved") shown under the status for a few seconds.

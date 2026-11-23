@@ -19,6 +19,12 @@ struct TrainingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let entry = app.models.entry(app.selectedModelID) ?? app.models.models.first {
                 VStack(alignment: .leading, spacing: 24) {
+                    Segmented(options: TrainingMode.allCases.map { ($0, $0.title) }, selection: $app.trainingMode, compact: true)
+                        .fixedSize()
+                        .riseIn()
+                    if app.trainingMode == .rl {
+                        ReinforceView(app: app, entry: entry).riseIn(0.05)
+                    } else {
                     header(entry).riseIn()
                     if let e = tc.errorMessage { InlineError(message: e) }
                     // Fixed height, so the space below goes to the chart row and its scrolling side column.
@@ -48,8 +54,10 @@ struct TrainingView: View {
                     }
                     .frame(maxHeight: .infinity, alignment: .top)
                     .riseIn(0.1)
+                    }
                 }
                 .padding([.horizontal, .top], 32)
+                .animation(Theme.spring, value: app.trainingMode)
             }
         }
         .animation(Theme.spring, value: tc.phase)
@@ -420,11 +428,17 @@ struct ValidationCard: View {
 struct CheckpointsCard: View {
     let app: AppModel
     let entry: ModelEntry
+    /// Shown in RL Training: resuming continues RL Training from that checkpoint.
+    var rl = false
 
     static func label(_ name: String, url: URL) -> String {
         if name == "best" {
             guard let st = ModelPackage.checkpointState(url, name: name) else { return "Best" }
             return "Best · step \(st.step)"
+        }
+        if name == RLCheckpoints.best {
+            guard let st = ModelPackage.checkpointState(url, name: name) else { return "RL best" }
+            return "RL best · step \(st.step)"
         }
         guard let n = Int(name.replacingOccurrences(of: "step-", with: "")) else { return name }
         return "Step \(n.formatted())"
@@ -435,7 +449,8 @@ struct CheckpointsCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Checkpoints").font(Theme.font(14, .semibold)).padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 6)
                 if entry.checkpoints.isEmpty {
-                    Text("Saved every \(Int(entry.definition.training.checkpointEveryMinutes)) min, on pause, at the end, and whenever validation improves.")
+                    Text(rl ? "Saved every \(entry.definition.reinforcement?.hyperparameters.saveEveryUpdates ?? 5) updates, when you stop, and whenever an update beats the best average reward (“RL best”)."
+                            : "Saved every \(Int(entry.definition.training.checkpointEveryMinutes)) min, on pause, at the end, and whenever validation improves.")
                         .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.horizontal, 10).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(ordered, id: \.self) { name in
@@ -443,8 +458,8 @@ struct CheckpointsCard: View {
                     let st = ModelPackage.checkpointState(entry.url, name: name)
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(Self.label(name, url: entry.url)).font(Theme.font(14, .semibold)).foregroundStyle(name == "best" ? Theme.live : Theme.text).lineLimit(1)
-                            Text(subtitle(st, active: active)).font(Theme.font(11.5)).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text(Self.label(name, url: entry.url)).font(Theme.font(14, .semibold)).foregroundStyle(name == "best" || name == RLCheckpoints.best ? Theme.live : Theme.text).lineLimit(1)
+                            Text(subtitle(name, st, active: active)).font(Theme.font(11.5)).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         .layoutPriority(1)
                         Spacer(minLength: 4)
@@ -454,8 +469,17 @@ struct CheckpointsCard: View {
                             Button { var d = entry.definition; d.activeCheckpoint = name; app.models.save(d) } label: { Image(systemName: "play.circle") }
                                 .buttonStyle(.atQuiet).help("Use for Run")
                         }
-                        Button { app.training.start(model: entry, resumeFrom: name) } label: { Image(systemName: "arrow.clockwise") }
-                            .buttonStyle(.atQuiet).help("Resume training from here").disabled(app.training.isActive)
+                        if rl {
+                            Button {
+                                var d = entry.definition; d.activeCheckpoint = name; app.models.save(d)
+                                if let e = app.models.entry(entry.id) { Task { await app.reinforce.start(model: e) } }
+                            } label: { Image(systemName: "arrow.clockwise") }
+                                .buttonStyle(.atQuiet).help("Continue RL Training from here")
+                                .disabled(app.reinforce.isActive || app.training.isActive || app.runner.isRunning)
+                        } else {
+                            Button { app.training.start(model: entry, resumeFrom: name) } label: { Image(systemName: "arrow.clockwise") }
+                                .buttonStyle(.atQuiet).help("Resume training from here").disabled(app.training.isActive)
+                        }
                     }
                     .padding(.horizontal, 10).padding(.vertical, 8)
                 }
@@ -464,13 +488,16 @@ struct CheckpointsCard: View {
     }
 
     var ordered: [String] {
-        let steps = entry.checkpoints.filter { $0 != "best" }.reversed()
-        return (entry.checkpoints.contains("best") ? ["best"] : []) + Array(steps.prefix(4))
+        let pinned = (rl ? [RLCheckpoints.best, "best"] : ["best", RLCheckpoints.best]).filter(entry.checkpoints.contains)
+        let steps = entry.checkpoints.filter { !pinned.contains($0) }.reversed()
+        return pinned + Array(steps.prefix(4))
     }
 
-    func subtitle(_ st: CheckpointState?, active: Bool) -> String {
+    func subtitle(_ name: String, _ st: CheckpointState?, active: Bool) -> String {
         var parts: [String] = []
         if let v = st?.validationLoss { parts.append(String(format: "held-out %.3f", v)) }
+        // RL checkpoints keep the average reward of their update (stored negated, as a loss).
+        if name == RLCheckpoints.best, let l = st?.trainLoss { parts.append("reward " + RLHUDView.signed(-l)) }
         if let d = st?.savedAt { parts.append(d.formatted(.relative(presentation: .named))) }
         if active { parts.append("used by Run") }
         return parts.joined(separator: " · ")

@@ -83,4 +83,5 @@ public enum EngineJob: Codable, Sendable {
     case train(TrainingRequest)
     case autoLabel(AutoLabelRequest)
     case labelChat(LabelChatRequest)
+    case reinforce(RLSessionRequest)
 }

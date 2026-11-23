@@ -60,7 +60,7 @@ final class HUDPanelController {
     private func layout() {
         guard let p = panel, let s = screenFrame else { return }
         // Fixed size: the HUD grows inside the panel towards its corner, so the window itself never jumps.
-        let size = HUDView.panelSize(scale: model.options.scale)
+        let size = HUDView.panelSize(scale: model.options.scale, mode: model.mode)
         let m: CGFloat = 2
         let o: CGPoint
         switch model.options.corner {

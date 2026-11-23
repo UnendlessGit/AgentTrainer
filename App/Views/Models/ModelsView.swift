@@ -133,13 +133,12 @@ struct NewModelSheet: View {
 
 // MARK: Editor
 
-enum ModelSection: String, CaseIterable { case general = "General", data = "Data", network = "Network", visionLanguage = "Vision & language", actions = "Actions", training = "Training" }
+enum ModelSection: String, CaseIterable { case general = "General", data = "Data", network = "Network", visionLanguage = "Vision & language", actions = "Actions", training = "Behaviour Training", rl = "RL Training" }
 
 struct ModelEditor: View {
     let app: AppModel
     let entry: ModelEntry
     @State private var def: ModelDefinition
-    @State private var section = ModelSection.general
     @State private var bench: String?
     @State private var benchmarking = false
     @State private var confirmReset = false
@@ -156,35 +155,33 @@ struct ModelEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 40).padding(.top, 28)
-            Segmented(options: ModelSection.allCases.map { ($0, $0.rawValue) }, selection: $section)
+            Segmented(options: ModelSection.allCases.map { ($0, $0.rawValue) }, selection: Bindable(app).modelSection)
                 .padding(.horizontal, 40).padding(.top, 22).padding(.bottom, 4)
             ScrollView {
                 Group {
-                    switch section {
+                    switch app.modelSection {
                     case .general: general
                     case .data: TrainingDataSection(app: app, folders: $def.dataFolders, validationFraction: def.training.validationFraction)
                     case .network: network
                     case .visionLanguage: visionLanguage
                     case .actions: actionsSection
                     case .training: TrainingPanels(training: $def.training)
+                    case .rl: RLTrainingSection(app: app, entry: entry, def: $def)
                     }
                 }
-                .id(section)
+                .id(app.modelSection)
                 .transition(.opacity.combined(with: .offset(y: 8)))
                 .padding(.horizontal, 40).padding(.top, 18).padding(.bottom, 40)
             }
             .scrollIndicators(.never)
-            .animation(Theme.spring, value: section)
+            .animation(Theme.spring, value: app.modelSection)
         }
-        .onChange(of: def) { _, d in app.models.save(d) }
+        .onChange(of: def) { _, d in app.models.saveEdits(d) }
         .confirmationDialog("Reset \(def.name)'s brain?", isPresented: $confirmReset) {
             Button("Reset Brain", role: .destructive) { resetBrain() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Everything it learned (\(def.trainedSteps) steps, \(entry.checkpoints.count) checkpoint\(entry.checkpoints.count == 1 ? "" : "s")) goes to the Trash, and every setting becomes editable again. Its settings and training folders stay.")
-        }
-        .onAppear {
-            if let s = app.pendingModelSection { section = s; app.pendingModelSection = nil }
         }
     }
 

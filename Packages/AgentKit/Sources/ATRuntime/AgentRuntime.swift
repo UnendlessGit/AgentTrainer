@@ -60,7 +60,7 @@ public struct RuntimeStats: Sendable, Equatable {
 
 /// Runs a model live against a window or display.
 public final class AgentRuntime: @unchecked Sendable {
-    public let model: PolicyModel
+    public private(set) var model: PolicyModel
     public let definition: ModelDefinition
     public let target: CaptureTarget
     public let output = LiveInputState()
@@ -79,6 +79,13 @@ public final class AgentRuntime: @unchecked Sendable {
     private var frontmostPID: pid_t = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
     private var workspaceObserver: NSObjectProtocol?
     public var onStop: ((String?) -> Void)?
+    /// Game environment (data bar): reads rewards and inputs, blacks the bar out and, when training,
+    /// records episodes. Set before `start`.
+    public var rl: RLCollector?
+    /// New weights to switch to at the next moment the model isn't acting (between episodes).
+    private var pendingWeights: URL?
+    /// Called on the loop thread once new weights are in use (or failed to load).
+    public var onWeightsLoaded: ((URL, Error?) -> Void)?
 
     /// Created on the loop thread itself: MLX work stays on that thread's stream.
     private var stepper: PolicyStepper!
@@ -124,6 +131,10 @@ public final class AgentRuntime: @unchecked Sendable {
     /// Sets the instruction embedding (nil = no instruction). Takes effect on the next step.
     public func setInstruction(_ embedding: [Float]?, text: String? = nil) { lock.lock(); self.text = embedding; instructionText = text; lock.unlock() }
     public func setThinkingExtra(_ v: MLXArray?) { lock.lock(); thinkingExtra = v; lock.unlock() }
+    /// Switches to the weights in `url` between episodes (or right away when not in a game environment).
+    public func loadWeights(_ url: URL) { lock.lock(); pendingWeights = url; lock.unlock() }
+    /// Presses and releases a key (an environment's go key), marked as synthetic. Loop thread only.
+    public func tapKey(_ code: UInt16) { executor.tap(keyCode: code) }
     public func latestFrame() -> CapturedFrame? { lock.lock(); defer { lock.unlock() }; return latest }
 
     public func start(excluding own: [SCRunningApplication]) async throws {
@@ -316,6 +327,7 @@ public final class AgentRuntime: @unchecked Sendable {
         if !space.movesMouse { permissions.mouseMovement = false }
         let area = target.frame
         let masks = options.masks
+        let rl = self.rl
         var next = HostClock.now()
         var tickTimes: [UInt64] = []
         var actionCount = 0
@@ -336,27 +348,52 @@ public final class AgentRuntime: @unchecked Sendable {
             guard let frame = latestFrame() else { continue }
             let t0 = HostClock.now()
 
+            lock.lock(); let text = self.text, extra = self.thinkingExtra, isPaused = paused, prev = previous
+            let items = screenItems, insText = instructionText, front = frontmostPID, newWeights = pendingWeights; lock.unlock()
+            let focusOK = !options.focusGuard || target.isDisplay || front == target.processID
+
+            // Game environment: what the bar says decides whether the model acts this tick.
+            var tick: RLCollector.Tick?
+            if let rl {
+                let t = rl.tick(frame: frame.pixelBuffer, controllable: !isPaused && focusOK)
+                tick = t
+                if let url = newWeights, !t.act || t.newEpisode { swapWeights(url) }
+                if t.newEpisode {
+                    stepper.reset()
+                    lock.lock(); previous = nil; lock.unlock()
+                }
+                if !t.act {
+                    executor.releaseAll()
+                    _ = drainHuman(area: area)
+                    output.set(keys: [], buttons: [], velocity: .zero, scroll: .zero)
+                    warmer?.fill(until: next + period)
+                    continue
+                }
+            } else if let url = newWeights {
+                swapWeights(url)
+            }
+            let frameMasks = masks + (tick?.masks ?? [])
+
             let loc = CGEvent(source: nil)?.location ?? .zero
             let cursor = absolute ? CGPoint(x: (loc.x - area.minX) / max(area.width, 1), y: (loc.y - area.minY) / max(area.height, 1)) : nil
             var rgb = Data()
             let input: MLXArray? = resizer.resize(frame.pixelBuffer, size: size, cursor: cursor) { buf in
                 rgb = Data(buf)
-                if !masks.isEmpty { Self.blackOut(&rgb, size: size, masks) }
+                if !frameMasks.isEmpty { Self.blackOut(&rgb, size: size, frameMasks) }
                 return MLXArray(rgb, [size, size, 3], dtype: .uint8)
             }
             guard let input else { continue }
             let t1 = HostClock.now()
-
-            lock.lock(); let text = self.text, extra = self.thinkingExtra, isPaused = paused, prev = previous
-            let items = screenItems, insText = instructionText, front = frontmostPID; lock.unlock()
+            let prevAction = tick?.newEpisode == true ? nil : prev
             if let feed {
                 feed.setInstruction(insText)
                 if let items { feed.setScreenText(items) }
                 if case .some(let l) = feed.update() { stepper.setLanguage(l) }
             }
-            let focusOK = !options.focusGuard || target.isDisplay || front == target.processID
             let tm = HostClock.now()
-            let result = stepper.step(frame: input, text: text, previousAction: prev, thinkingExtra: extra)
+            let result = stepper.step(frame: input, text: text, previousAction: prevAction, thinkingExtra: extra, observation: tick?.observation)
+            // Training in a game: keep exactly what the model saw and chose.
+            if tick != nil { rl?.record(frame: rgb, classes: result.classes) }
             let t2 = HostClock.now()
             var action = space.decode(result.classes)
 
@@ -398,7 +435,8 @@ public final class AgentRuntime: @unchecked Sendable {
             tickTimes.append(t3)
             if tickTimes.count > rate { tickTimes.removeFirst(tickTimes.count - rate) }
             lock.lock()
-            previous = enc
+            // In a game environment the model's history is what it chose (as training replays it).
+            previous = rl != nil ? result.classes : enc
             stats.steps += 1
             stats.preprocessMs = stats.preprocessMs * 0.9 + Double(t1 - t0) / 1e6 * 0.1
             stats.modelMs = stats.modelMs * 0.9 + Double(t2 - tm) / 1e6 * 0.1
@@ -415,6 +453,22 @@ public final class AgentRuntime: @unchecked Sendable {
         }
         executor.releaseAll()
         output.clear()
+    }
+
+    /// Loads new weights into the model and rebuilds the stepper (its compiled steps hold the old ones).
+    private func swapWeights(_ url: URL) {
+        lock.lock(); pendingWeights = nil; lock.unlock()
+        do {
+            try model.loadWeights(from: url)
+            let fresh = PolicyStepper(model: model)
+            fresh.temperature = stepper.temperature
+            fresh.useActionHistory = stepper.useActionHistory
+            stepper = fresh
+            lock.lock(); previous = nil; lock.unlock()
+            onWeightsLoaded?(url, nil)
+        } catch {
+            onWeightsLoaded?(url, error)
+        }
     }
 
     static func image(_ rgb: Data, size: Int, gray: Bool) -> CGImage? {

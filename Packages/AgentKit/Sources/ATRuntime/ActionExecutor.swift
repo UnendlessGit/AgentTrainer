@@ -48,6 +48,14 @@ public final class ActionExecutor: @unchecked Sendable {
         e.post(tap: .cghidEventTap)
     }
 
+    /// Presses and releases a key by its macOS key code (e.g. an environment's go key), marked as
+    /// synthetic so it never counts as the person taking over.
+    public func tap(keyCode: UInt16) {
+        post(CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true))
+        usleep(45_000)
+        post(CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false))
+    }
+
     private var modifierFlags: CGEventFlags {
         var f = CGEventFlags()
         for k in heldKeys {

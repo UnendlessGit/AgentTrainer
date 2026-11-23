@@ -15,10 +15,36 @@ struct HUDView: View {
     private var right: Bool { model.options.corner == .bottomRight || model.options.corner == .topRight }
 
     /// Fixed panel size: the HUD grows inside it towards its corner, so the window never jumps.
-    static func panelSize(scale s: CGFloat) -> CGSize { CGSize(width: 680 * s, height: 280 * s) }
+    /// RL Training stacks its stats above the keys and mouse, so its panel is taller.
+    static func panelSize(scale s: CGFloat, mode: HUDModel.Mode = .run) -> CGSize {
+        CGSize(width: 680 * s, height: (mode == .rl ? 440 : 280) * s)
+    }
 
     var body: some View {
-        let size = Self.panelSize(scale: s)
+        let size = Self.panelSize(scale: s, mode: model.mode)
+        Group {
+            if model.mode == .rl {
+                RLHUDView(model: model, right: right)
+            } else {
+                standard
+            }
+        }
+        .padding(.horizontal, 16 * s).padding(.vertical, 14 * s)
+        .background(RoundedRectangle(cornerRadius: 16 * s, style: .continuous).fill(Color.black.opacity(0.74)))
+        .overlay(RoundedRectangle(cornerRadius: 16 * s, style: .continuous).strokeBorder(Color.white.opacity(0.1)))
+        .fixedSize()
+        // New keys widen the layout; the panel follows smoothly.
+        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: model.seen)
+        .animation(Theme.snappy, value: model.notice)
+        .animation(Theme.snappy, value: model.correcting)
+        .foregroundStyle(Theme.text)
+        .opacity(model.options.opacity)
+        .padding(14 * s)
+        .frame(width: size.width, height: size.height, alignment: alignment)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var standard: some View {
         VStack(alignment: right ? .trailing : .leading, spacing: 10 * s) {
             if model.options.stats { status }
             if let n = model.notice {
@@ -44,19 +70,6 @@ struct HUDView: View {
                 }
             }
         }
-        .padding(.horizontal, 16 * s).padding(.vertical, 14 * s)
-        .background(RoundedRectangle(cornerRadius: 16 * s, style: .continuous).fill(Color.black.opacity(0.74)))
-        .overlay(RoundedRectangle(cornerRadius: 16 * s, style: .continuous).strokeBorder(Color.white.opacity(0.1)))
-        .fixedSize()
-        // New keys widen the layout; the panel follows smoothly.
-        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: model.seen)
-        .animation(Theme.snappy, value: model.notice)
-        .animation(Theme.snappy, value: model.correcting)
-        .foregroundStyle(Theme.text)
-        .opacity(model.options.opacity)
-        .padding(14 * s)
-        .frame(width: size.width, height: size.height, alignment: alignment)
-        .environment(\.colorScheme, .dark)
     }
 
     private var alignment: Alignment {
@@ -75,6 +88,7 @@ struct HUDView: View {
         case .record: "REC"
         case .run: correcting ? "CORRECTING" : model.paused ? "AI PAUSED" : "AI"
         case .replay: model.paused ? "REPLAY PAUSED" : "REPLAY"
+        case .rl: "RL"
         }
         return HStack(spacing: 8 * s) {
             LiveDot(color: color, size: 7 * s)

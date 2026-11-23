@@ -166,7 +166,7 @@ struct TrainingDataSummary: View {
                     Spacer()
                     Button("Choose folders…") {
                         app.selectedModelID = entry.id
-                        app.pendingModelSection = .data
+                        app.modelSection = .data
                         app.tab = .models
                     }
                     .buttonStyle(.atSmall)
