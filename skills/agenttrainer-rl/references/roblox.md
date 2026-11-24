@@ -11,14 +11,12 @@
 
 ## 1. Install the module
 
-The module is `AgentTrainerEnv`, a **ModuleScript in ReplicatedStorage**. Get its source, newest first:
-
-1. `/Applications/AgentTrainer.app/Contents/Resources/AgentTrainerEnv.lua` (matches the installed app);
-2. this skill's `assets/roblox/AgentTrainerEnv.lua`.
+The module is `AgentTrainerEnv`, a **ModuleScript in ReplicatedStorage**. Its source is this
+skill's `assets/roblox/AgentTrainerEnv.lua`.
 
 Never edit the module for one game; put all game logic in the environment script. If the game
-already has `ReplicatedStorage.AgentTrainerEnv`, compare it with the app's copy and update it if
-it's older. A complete small example is in `assets/roblox/PadTrainer.client.lua` (walk to a random
+already has `ReplicatedStorage.AgentTrainerEnv`, compare it with the skill's copy and replace it
+if it differs. The skill's copy is the current one. A complete small example is in `assets/roblox/PadTrainer.client.lua` (walk to a random
 pad). Read it before writing a new environment.
 
 The environment script is usually a **LocalScript in StarterPlayer.StarterPlayerScripts**. It
@@ -48,10 +46,10 @@ Env.configure({ autoStart = true })      -- testing by hand ONLY; remove before 
 Env.configure({ cell = 8, showStatus = true })
 ```
 
-- `onReset` should **not yield for long**. AgentTrainer presses F8 again after about 0.8 s if it
-  still sees `waiting`, and a second press during a slow reset starts the episode twice. Teleport
-  and reset values directly. If you must wait for a respawn, use server rules (section 3),
-  which block repeat presses while the server resets.
+- `onReset` may yield, e.g. to wait for a respawn. AgentTrainer presses F8 again every ~0.8 s
+  while it still sees `waiting`, and the module ignores those presses until the reset returns.
+  The episode timer starts when it returns. Keep resets quick anyway: every second spent
+  resetting is a second not training.
 - Gate per-frame rewards on `Env.state() == "playing"` and clear "previous value" trackers
   otherwise, like `lastDistance` in PadTrainer. Otherwise the first delta of an episode
   includes the teleport jump.

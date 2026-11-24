@@ -6,7 +6,7 @@ fixed canvas along the bottom of the page. Plain JavaScript, no dependencies.
     <script>
       const Env = AgentTrainerEnv.create();          // or AgentTrainerEnv.create({ autoStart: true }) to test by hand
       Env.defineInputs([{ name: "player.dx", min: -400, max: 400 }]);
-      Env.onReset((episode) => { resetGame(); return 30; });   // returns the time limit (s) or null
+      Env.onReset((episode) => { resetGame(); return 30; });   // time limit (s) or null; may be async
       // each frame:  Env.setInput("player.dx", dx);  Env.addReward(points);  Env.endEpisode("failure");
     </script>
 
@@ -90,6 +90,7 @@ Protocol: see the agenttrainer-rl skill, references/protocol.md.
     let inputs = [], index = new Map(), values = [], schema = schemaBytes([]);
     let state = "waiting", reason = "none", episode = 0, reward = 0, limit = null;
     let started = 0, endedAt = 0, counter = 0, resetFn = null, canvas = null, statusEl = null;
+    let resetting = false; // an async onReset is running: further go presses are ignored
     const now = () => performance.now() / 1000;
 
     const Env = {
@@ -114,13 +115,17 @@ Protocol: see the agenttrainer-rl skill, references/protocol.md.
       onReset(fn) { resetFn = fn; },
       configure(o) { Object.assign(config, o); },
       state() { return { state, episode, reward }; },
-      /** Starts an episode (what F8 does). */
+      /** Starts an episode (what F8 does). onReset may return the limit or a Promise of it. */
       go() {
-        if (state !== "waiting") return;
+        if (state !== "waiting" || resetting) return;
         episode = (episode + 1) % 65536; reward = 0; reason = "none";
-        const l = resetFn ? resetFn(episode) : null;
-        limit = l ?? limit;
-        started = now(); state = "playing";
+        const begin = (l) => { resetting = false; limit = l ?? limit; started = now(); state = "playing"; };
+        let l = null;
+        try { l = resetFn ? resetFn(episode) : null; } catch (e) { console.warn("AgentTrainerEnv: onReset failed", e); }
+        if (l && typeof l.then === "function") {
+          resetting = true;
+          l.then(begin, (e) => { console.warn("AgentTrainerEnv: onReset failed", e); begin(null); });
+        } else begin(l);
       },
       _encodeForTest: encodeFrame, _schemaBytes: schemaBytes, _crc16: crc16,
     };
@@ -183,7 +188,7 @@ Protocol: see the agenttrainer-rl skill, references/protocol.md.
       }
       statusEl.style.bottom = heightPx / dpr + 6 + "px";
       statusEl.style.display = config.showStatus && state === "waiting" ? "block" : "none";
-      statusEl.textContent = "Waiting for AgentTrainer · " + config.goKey + " starts an episode";
+      statusEl.textContent = resetting ? "Resetting…" : "Waiting for AgentTrainer · " + config.goKey + " starts an episode";
     }
 
     requestAnimationFrame(frame);

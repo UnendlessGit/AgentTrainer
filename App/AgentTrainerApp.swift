@@ -150,6 +150,10 @@ enum UISnapshotter {
         if let j = CommandLine.arguments.firstIndex(of: "--model-section"), j + 1 < CommandLine.arguments.count {
             if let s = ModelSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) { app.modelSection = s }
         }
+        if let j = CommandLine.arguments.firstIndex(of: "--settings-section"), j + 1 < CommandLine.arguments.count,
+           let s = SettingsSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) {
+            app.settingsSection = s
+        }
         if CommandLine.arguments.contains("--fullscreen"), let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) {
             // Full-screen check: the title bar lives in a separate window there, so capture the display.
             if let t = only.flatMap(AppTab.init(rawValue:)) { app.tab = t }

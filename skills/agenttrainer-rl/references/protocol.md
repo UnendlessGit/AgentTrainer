@@ -1,8 +1,8 @@
 # The AgentTrainer data bar: exact protocol
 
-The source of truth is `Packages/AgentKit/Sources/ATCore/RL/RLBar.swift` (decoder) and
-`ATRuntime/RLCollector.swift` (episode rules) in the AgentTrainer repo. The Roblox module
-`AgentTrainerEnv.lua` is the reference encoder: when porting, follow it line by line.
+AgentTrainer's decoder (RLBar.swift) and episode rules (RLCollector.swift) define this. The
+skill's `assets/roblox/AgentTrainerEnv.lua` and `assets/web/agenttrainer-env.js` are reference
+encoders: when porting, follow one line by line.
 `scripts/rlbar.py` encodes and decodes the same way. Run `rlbar.py vector` for a test vector.
 
 ## Contents
@@ -113,7 +113,8 @@ waiting ──(go key F8)──► playing ──(endEpisode / time runs out)─
   back while it updates the model, so a game that starts episodes by itself breaks training.
   An auto-start option for testing by hand is fine, but it must be off during training.
 - **Go:** when F8 is pressed in `waiting`, run the game's reset, increment the episode number,
-  zero the reward and switch to `playing` with the new time limit. Ignore F8 in any other state.
+  zero the reward and switch to `playing` with the new time limit. Ignore F8 in any other state,
+  and while a reset is still running: AgentTrainer presses again every ~0.8 s while it sees `waiting`.
 - An episode is only used if AgentTrainer saw `waiting` or `ended` before it. Its first
   `playing` frame must also show time left ≥ limit − 2 s. Start the timer when play starts,
   not before a long reset.

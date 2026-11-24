@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG=${1:-Release}
+scripts/package-skill.sh
 xcodebuild -project AgentTrainer.xcodeproj -scheme AgentTrainer -configuration "$CONFIG" \
   -derivedDataPath build/DerivedData -destination 'platform=macOS' build -quiet \
   2> >(grep -E "error:|BUILD FAILED" >&2)

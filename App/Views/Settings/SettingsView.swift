@@ -3,7 +3,7 @@ import ATCore
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable {
-    case shortcuts = "Shortcuts", recording = "Recording", performance = "Performance", storage = "Storage", downloads = "Downloads", permissions = "Permissions", about = "About"
+    case shortcuts = "Shortcuts", recording = "Recording", performance = "Performance", storage = "Storage", downloads = "Downloads", permissions = "Permissions", skill = "AI Skill", about = "About"
     var symbol: String {
         switch self {
         case .shortcuts: "command"
@@ -12,6 +12,7 @@ enum SettingsSection: String, CaseIterable {
         case .storage: "externaldrive"
         case .downloads: "arrow.down.circle"
         case .permissions: "lock.shield"
+        case .skill: "sparkles"
         case .about: "info.circle"
         }
     }
@@ -20,15 +21,14 @@ enum SettingsSection: String, CaseIterable {
 struct SettingsView: View {
     @Bindable var app: AppModel
     @State private var permissions: [PrivacyPermission: Bool] = [:]
-    @State private var section = SettingsSection.shortcuts
     @Namespace private var ns
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(SettingsSection.allCases, id: \.self) { s in
-                    let on = section == s
-                    Button { withAnimation(Theme.spring) { section = s } } label: {
+                    let on = app.settingsSection == s
+                    Button { withAnimation(Theme.spring) { app.settingsSection = s } } label: {
                         HStack(spacing: 10) {
                             Image(systemName: s.symbol).font(.system(size: 13)).frame(width: 18)
                             Text(s.rawValue).font(Theme.font(14, on ? .semibold : .medium))
@@ -51,16 +51,16 @@ struct SettingsView: View {
             Rectangle().fill(Theme.hairline).frame(width: 1)
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    Text(section.rawValue).displayStyle(42)
+                    Text(app.settingsSection.rawValue).displayStyle(42)
                     content.frame(maxWidth: 720, alignment: .leading)
                 }
-                .id(section)
+                .id(app.settingsSection)
                 .transition(.opacity.combined(with: .offset(y: 8)))
                 .padding(.horizontal, 52).padding(.vertical, 32)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.never)
-            .animation(Theme.spring, value: section)
+            .animation(Theme.spring, value: app.settingsSection)
         }
         .onAppear { refreshPermissions() }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in refreshPermissions() }
@@ -69,7 +69,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var content: some View {
         @Bindable var settings = app.settings
-        switch section {
+        switch app.settingsSection {
         case .shortcuts:
             Rows(footer: "Shortcuts work everywhere, even in full-screen games. Click one, then press the new keys (with at least one of ⌘ ⌥ ⌃).") {
                 HotkeyRow(title: "Start / stop recording (saves it)", hotkey: $settings.stored.recordHotkey) { app.registerHotkeys() }
@@ -146,6 +146,8 @@ struct SettingsView: View {
                 }
             }
             Text("Permissions belong to AgentTrainer's signing identity, so they stay granted when the app is rebuilt or updated.").font(Theme.font(12)).foregroundStyle(Theme.muted)
+        case .skill:
+            SkillSettings()
         case .about:
             Rows {
                 Row(title: "Version") { value(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–") }

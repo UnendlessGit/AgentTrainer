@@ -23,9 +23,10 @@ setInput(name, v)     store a raw value
 addReward(x)          only if playing and x is finite: reward += x
 endEpisode(why)       only if playing: state = ended, reason = why (default failure), endedAt = now
 onReset(fn)           fn(episode) -> time limit seconds | null
-on go key (F8) pressed while waiting:
+on go key (F8) pressed while waiting and not already resetting:
     episode += 1 (wrap 65536); reward = 0; reason = none
-    limit = fn(episode) ?? limit; started = now; state = playing
+    resetting = true; limit = fn(episode) ?? limit (may take a while); resetting = false
+    started = now; state = playing
 
 every rendered frame, after game logic, on top of everything:
     if playing and limit: timeLeft = max(0, limit - (now - started)); if 0 → endEpisode(timeout)

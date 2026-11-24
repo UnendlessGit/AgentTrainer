@@ -51,6 +51,8 @@ final class AppModel {
     /// Opens the model editor on this section next time it appears (e.g. Training → Choose folders).
     /// The section open in Models (kept when switching models, set by links from other tabs).
     var modelSection = ModelSection.general
+    /// The section open in Settings.
+    var settingsSection = SettingsSection.shortcuts
     /// Recordings the Auto Label sheet is open for (nil = closed).
     var autoLabelTarget: AutoLabelTarget?
     /// Library tab state kept here so it survives switching tabs.

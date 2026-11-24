@@ -34,7 +34,6 @@ struct ReinforceView: View {
                         CheckpointsCard(app: app, entry: entry, rl: true)
                         RLLearningCard(app: app, entry: entry)
                         resources
-                        RobloxModulePanel()
                         if session, !rl.logs.isEmpty { logPanel }
                     }
                     .padding(.bottom, 32)
@@ -322,8 +321,10 @@ struct GameConnectionPanel: View {
                         }
                     }
                 } else {
-                    Text("The game needs the AgentTrainerEnv module (below). Once training starts, its inputs show here with their live values.")
+                    Text("The game needs AgentTrainer's data bar. The AI skill sets it up for you: tell Claude or Codex what the AI should be rewarded and punished for. Once training starts, the game's inputs show here with their live values.")
                         .font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    Button { app.settingsSection = .skill; app.tab = .settings } label: { Label("Get the AI skill", systemImage: "sparkles") }
+                        .buttonStyle(.atSmall)
                 }
             }
         }
@@ -388,38 +389,4 @@ struct RLLearningCard: View {
     }
 
     private func value(_ s: String) -> some View { Text(s).font(Theme.font(13)).monospacedDigit().foregroundStyle(Theme.text2) }
-}
-
-// MARK: Roblox module
-
-/// Gets AgentTrainerEnv into a game.
-struct RobloxModulePanel: View {
-    @State private var copied: String?
-
-    var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Roblox module").font(Theme.font(14, .semibold))
-                Text("Put AgentTrainerEnv in ReplicatedStorage. Your game decides the rewards, when an episode ends and its time limit, and which inputs the AI gets; the module shows them to AgentTrainer in a bar along the bottom of the screen.")
-                    .font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                Text("Env.defineInputs({ {name = \"speed\", min = 0, max = 100} })\nEnv.onReset(function() … return 30 end)\nEnv.setInput(\"speed\", v)\nEnv.addReward(1)\nEnv.endEpisode(\"success\")")
-                    .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.text2)
-                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                HStack(spacing: 8) {
-                    Button(copied == "module" ? "Copied" : "Copy module") { copy("AgentTrainerEnv", tag: "module") }.buttonStyle(.atSmallPrimary)
-                    Button(copied == "example" ? "Copied" : "Copy example") { copy("PadTrainer.client", tag: "example") }.buttonStyle(.atSmall)
-                        .help("A LocalScript where the character learns to walk to a pad: a complete small environment")
-                }
-            }
-        }
-    }
-
-    private func copy(_ name: String, tag: String) {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "lua"), let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        withAnimation(Theme.snappy) { copied = tag }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withAnimation(Theme.snappy) { if copied == tag { copied = nil } } }
-    }
 }

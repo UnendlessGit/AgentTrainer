@@ -1,6 +1,6 @@
 ---
 name: agenttrainer-rl
-description: Turn any game into an AgentTrainer RL Training environment from a plain description of what the AI should be rewarded for, not rewarded for, and punished for. Designs the reward function (progress shaping, milestones, penalties, episode ends, time limits, curriculum, exploit checks), picks the inputs the AI gets, writes the code in the game's engine (Roblox via the AgentTrainerEnv module and Studio MCP; Unity, Unreal, Godot, browser/web or anything else by porting the data-bar protocol), verifies the bar decodes from a screenshot, and tells the user which AgentTrainer settings to use. Use whenever the user wants to train an AI or agent by reinforcement learning or rewards in a game ("reward the AI for...", "punish it when...", "make an RL environment", "teach the AI to drive/race/parkour/fight/collect", "set up RL training for my game"), mentions AgentTrainer, RL Training, the data bar or AgentTrainerEnv, or wants to fix rewards that the AI exploits or that don't learn, even if they don't say "skill".
+description: Turn any game into an AgentTrainer RL Training environment from a plain description of what the AI should be rewarded or punished for. Designs the rewards, episode ends and inputs, writes the code (Roblox, web, Unity, Unreal, Godot or anything else), checks the data bar decodes from a screenshot and gives AgentTrainer settings. Use when the user wants to train a game AI with rewards, mentions AgentTrainer or RL Training, or the AI exploits its rewards.
 ---
 
 # AgentTrainer RL environments
@@ -11,7 +11,7 @@ The user describes **what the AI should want**. You do everything else:
 - prove AgentTrainer can read it;
 - tell them how to train.
 
-How it works: AgentTrainer is a macOS app that plays games through screen capture plus
+How it works: AgentTrainer is a macOS app (it ships this skill under Settings › AI Skill) that plays games through screen capture plus
 keyboard and mouse. In **RL Training** it learns from rewards (PPO). Everything learning needs
 comes from the game itself, through a black and white **data bar** drawn along the bottom of the
 game's screen:
@@ -162,9 +162,8 @@ Tell the user, briefly:
 - `references/porting.md`: module shape, Unity, Unreal, Godot, web and other engine notes; port
   verification.
 - `references/protocol.md`: exact bar layout, bytes, schema, CRC, episode timing rules.
-- `assets/roblox/AgentTrainerEnv.lua` and `PadTrainer.client.lua`: the Roblox module and a
-  complete example. Prefer `/Applications/AgentTrainer.app/Contents/Resources/AgentTrainerEnv.lua`
-  when it exists, since it matches the installed app.
+- `assets/roblox/AgentTrainerEnv.lua` and `PadTrainer.client.lua`: the Roblox module (the only
+  copy; AgentTrainer ships it inside this skill) and a complete example.
 - `assets/web/agenttrainer-env.js`: ready-to-use web module (same API).
 - `scripts/rlbar.py`: `decode` screenshots, `vector` (port test vector), `render`, `selftest`.
   Pure Python 3.
