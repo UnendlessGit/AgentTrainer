@@ -57,6 +57,10 @@ final class RunController {
     var targets: [CaptureTarget] = []
     var thumbnails: [String: NSImage] = [:]
     var selectedTargetID: String?
+    /// The model's camera views and their windows (set by AppModel).
+    var cameraViews: ((ModelDefinition, UUID, CaptureTarget) -> [ViewFeed.View])?
+    /// What each camera view last fed the model (view id → picture), for the HUD.
+    var viewImages: [String: CGImage] = [:]
     var prefs: RunPreferences { didSet { if let d = try? JSONEncoder().encode(prefs) { UserDefaults.standard.set(d, forKey: "runPrefs") } } }
     var instruction = ""
     var appliedInstruction: String?
@@ -122,6 +126,7 @@ final class RunController {
             let (model, def, ckpt) = try await Task.detached(priority: .userInitiated) { try ModelLoader.load(url, quantized: q) }.value
             var o = runtimeOptions(target: target)
             o.humanInputAsHistory = prefs.correctionsAsHistory
+            o.views = cameraViews?(def, entry.id, target) ?? []
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
             // A model trained in a game reads the game's data bar: its inputs, and the bar blacked out.
             if let r = def.reinforcement {
@@ -135,6 +140,8 @@ final class RunController {
                 rt.rl = c
             }
             rt.onVision = { [weak self] img in DispatchQueue.main.async { MainActor.assumeIsolated { self?.visionImage = img } } }
+            viewImages = [:]
+            rt.onViews = { [weak self] imgs in DispatchQueue.main.async { MainActor.assumeIsolated { self?.viewImages = imgs } } }
             rt.onStop = { [weak self] reason in MainActor.assumeIsolated { if let reason { self?.errorMessage = reason }; self?.stop() } }
             if def.usesInstructions || def.architecture.usesDecoderMemory { prepareEncoder() }
             rt.encoder = encoder
@@ -152,6 +159,7 @@ final class RunController {
                 guard let self, let rt = self.runtime else { return }
                 self.hud.model.push(rt.output.snapshot)
                 self.hud.model.vision = self.visionImage
+                self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: v.name, image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
                 let a = def.architecture
                 self.hud.model.visionCaption = "\(a.frameSize)×\(a.frameSize) \(a.grayscale ? "gray" : "RGB")"
                 self.hud.model.paused = rt.isPaused

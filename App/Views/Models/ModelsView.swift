@@ -364,6 +364,7 @@ struct ModelEditor: View {
     // MARK: Vision & language
 
     private var visionLanguage: some View {
+        VStack(alignment: .leading, spacing: 18) {
         HStack(alignment: .top, spacing: 18) {
             Rows(title: "Vision", footer: "Frames are squashed to a square like Pixel2Play; the same GPU resize is used for training and running.") {
                 Row(title: "Input size") {
@@ -383,6 +384,9 @@ struct ModelEditor: View {
                 }
                 Toggle("Type text from instructions", isOn: $def.architecture.literalTyping).toggleStyle(.oled).disabled(locked)
             }
+        }
+        // Camera views stay editable after training (new ones start switched off).
+        CameraViewsPanel(views: $def.architecture.views, frameSize: def.architecture.frameSize, trained: def.isTrained)
         }
     }
 

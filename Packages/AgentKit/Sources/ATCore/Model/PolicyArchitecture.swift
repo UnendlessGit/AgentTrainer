@@ -27,6 +27,8 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
     public var screenTextItems = 8
     public var literalTyping = false
     public var typingBytes = 64
+    /// Extra camera views (see ViewsConfig). Optional so older model files still decode.
+    public var views: ViewsConfig? = nil
 
     public init() {}
 
@@ -37,7 +39,7 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
     public var decoderHeadDim: Int { width / decoderHeads }
     public var ffnHidden: Int { Self.swigluHidden(width) }
     public static func swigluHidden(_ d: Int) -> Int { 8 * ((Int(2 * (4 * d) / 3) + 7) / 8) }
-    public func tokensPerStep(slots: Int) -> Int { 1 + 1 + thinkingTokens + 1 + slots }
+    public func tokensPerStep(slots: Int) -> Int { 1 + 1 + perStepThinkingAndViews + 1 + slots }
     public var usesDecoderMemory: Bool { screenText || literalTyping }
 
     /// Approximate parameter count for display.
@@ -48,7 +50,8 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
         let stem = 850_000 + 112 * (frameSize / 16) * (frameSize / 16) * d + 2 * d
         let tables = (actions.keyClasses + actions.pointerClasses + actions.xClasses + actions.yClasses) * d * 2
         let tokens = d * (4 + thinkingTokens + actions.slotCount) + 768 * d + d * d + (actions.slotCount + 1) * d
-        return layers * block + decoderLayers * decBlock + stem + tables + tokens
+        let viewTokens = (views?.mode == .tokens ? extraViews : []).reduce(0) { $0 + 112 * ($1.size / 16) * ($1.size / 16) * d + 4 * d }
+        return layers * block + decoderLayers * decBlock + stem + tables + tokens + viewTokens
     }
 
     public static var p2p150M: PolicyArchitecture { PolicyArchitecture() }

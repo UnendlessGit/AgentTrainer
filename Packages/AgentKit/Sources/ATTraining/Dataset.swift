@@ -1,7 +1,9 @@
 import ATCapture
 import ATCore
 import ATLanguage
+import ATModel
 import Foundation
+import MLX
 
 /// One recording prepared for a specific model: per-step frames, action classes, loss mask, text.
 final class PreparedRecording {
@@ -17,6 +19,9 @@ final class PreparedRecording {
     var screenSample: [Int32] = []
     /// OCR samples: (text id, x, y, w, h, confidence) per item.
     var screenItems: [[(Int32, [Float])]] = []
+    /// Extra camera views (by model view id): the view's proxy at the view's size and, per step,
+    /// its newest frame at or before the main frame (-1 = no picture yet: missing).
+    var views: [String: (proxy: URL, frameIndex: [Int32])] = [:]
     var stepCount: Int { frameIndex.count }
 
     init(url: URL, meta: RecordingMeta, proxyURL: URL, frameIndex: [Int32], classes: [[Int32]], lossMask: [Bool], text: [Int32], cursor: [(Double, Double)]) {
@@ -38,6 +43,10 @@ final class TrainingDataset {
     /// Instruction wordings to pick from per clip (main id → every wording's id); empty for validation,
     /// which always uses the main wording so its numbers stay comparable.
     var wordings: [Int32: [Int32]] = [:]
+    /// The model's extra camera views (token or tiled mode); empty without views.
+    var views: [ExtraView] = []
+    /// Chance that a view is left out of a whole training clip, so the model copes with a lost view.
+    var viewDropout = 0.0
 
     init(recordings: [PreparedRecording], length: Int, frameSize: Int, slots: Int, absoluteCursor: Bool) {
         self.recordings = recordings; self.length = length; self.frameSize = frameSize; self.slots = slots; self.absoluteCursor = absoluteCursor
@@ -120,7 +129,33 @@ enum DatasetBuilder {
                 cursor: cursor)
             prepared.screenSample = screenSample
             prepared.screenItems = screenItems
+            prepared.views = try viewIndexes(recording: url, meta: meta, mainFrames: frames, steps: steps.map(\.frameIndex), model: model, cacheRoot: cacheRoot, log: log)
             out.append(prepared)
+        }
+        return out
+    }
+
+    /// For each of the model's extra views that this recording has (matched by id, then by name):
+    /// the view's proxy at its size and, per step, the newest view frame captured at or before the
+    /// step's main frame (host clock). Views the recording lacks are left out (missing in training).
+    static func viewIndexes(recording url: URL, meta: RecordingMeta, mainFrames: [FrameRecord], steps: [Int], model: ModelDefinition,
+                            cacheRoot: URL, log: (String) -> Void) throws -> [String: (proxy: URL, frameIndex: [Int32])] {
+        let specs = model.architecture.extraViews
+        guard !specs.isEmpty, let recorded = meta.views, !recorded.isEmpty else { return [:] }
+        var out: [String: (proxy: URL, frameIndex: [Int32])] = [:]
+        for v in specs {
+            guard let r = recorded.first(where: { $0.id == v.id }) ?? recorded.first(where: { $0.name.lowercased() == v.name.lowercased() }) else { continue }
+            let pkg = RecordingPackage.view(url, id: r.id)
+            guard let vmeta = try? RecordingIO.readMeta(pkg), let vframes = try? RecordingIO.readFrames(pkg), !vframes.isEmpty else { continue }
+            let proxy = try proxyURL(for: pkg, meta: vmeta, size: v.size, cacheRoot: cacheRoot, log: log)
+            let times = vframes.map(\.hostNs)
+            var j = -1
+            let idx = steps.map { fi -> Int32 in
+                let t = mainFrames[min(fi, mainFrames.count - 1)].hostNs
+                while j + 1 < times.count, times[j + 1] <= t { j += 1 }
+                return Int32(j)
+            }
+            out[v.id] = (proxy, idx)
         }
         return out
     }
@@ -170,6 +205,38 @@ struct ClipData {
     var text: [Int32]      // T (-1 = none)
     var screenIds: [Int32] = []    // T × K (-1 = none)
     var screenBoxes: [Float] = []  // T × K × 5
+    /// Extra views (by id): T × s × s × 3 uint8 frames and T presence flags.
+    var views: [String: (frames: Data, present: [Float])] = [:]
+}
+
+extension Array where Element == ClipData {
+    /// The clips' extra views as model inputs (`[B, T, s, s, 3]` frames and `[B, T]` presence), or
+    /// nil without views.
+    func viewInputs(_ views: [ExtraView], length T: Int) -> ViewInputsArrays? {
+        guard !views.isEmpty, !isEmpty else { return nil }
+        var out = ViewInputsArrays()
+        for v in views {
+            let vb = v.size * v.size * 3
+            var data = Data(), present = [Float]()
+            for c in self {
+                if let x = c.views[v.id] { data += x.frames; present += x.present } else { data += Data(count: T * vb); present += [Float](repeating: 0, count: T) }
+            }
+            out.ids.append(v.id)
+            out.arrays += [MLXArray(data, [count, T, v.size, v.size, 3], dtype: .uint8), MLXArray(present, [count, T])]
+        }
+        return out
+    }
+}
+
+/// View inputs flattened for compiled steps: [frames, presence] per view, in `ids` order.
+struct ViewInputsArrays {
+    var ids: [String] = []
+    var arrays: [MLXArray] = []
+    func inputs(from a: [MLXArray]) -> ViewInputs {
+        var v = ViewInputs()
+        for (j, id) in ids.enumerated() { v.frames[id] = a[2 * j]; v.present[id] = a[2 * j + 1] }
+        return v
+    }
 }
 
 /// Background loader: decodes proxy frames and assembles clips ahead of the trainer.
@@ -181,6 +248,7 @@ final class ClipLoader: @unchecked Sendable {
     private var pending: [ClipRef] = []
     private var inFlight = 0
     private var readers: [Int: [ProxyReader]] = [:]
+    private var viewReaders: [String: [ProxyReader]] = [:]
     private let readerLock = NSLock()
     private let capacity: Int
     private(set) var epoch = 0
@@ -244,6 +312,39 @@ final class ClipLoader: @unchecked Sendable {
         readerLock.lock(); readers[r, default: []].append(x); readerLock.unlock()
     }
 
+    private func viewReader(_ url: URL) throws -> ProxyReader {
+        readerLock.lock()
+        if var list = viewReaders[url.path], !list.isEmpty {
+            let x = list.removeLast(); viewReaders[url.path] = list; readerLock.unlock(); return x
+        }
+        readerLock.unlock()
+        return try ProxyReader(url: url)
+    }
+
+    private func giveView(_ url: URL, _ x: ProxyReader) {
+        readerLock.lock(); viewReaders[url.path, default: []].append(x); readerLock.unlock()
+    }
+
+    /// One view's frames for a clip (missing steps black, presence 0).
+    private func loadView(_ v: ExtraView, _ rec: PreparedRecording, start: Int) throws -> (frames: Data, present: [Float])? {
+        guard let src = rec.views[v.id] else { return nil }
+        if dataset.viewDropout > 0, Double.random(in: 0 ..< 1) < dataset.viewDropout { return nil }
+        let T = dataset.length, vb = v.size * v.size * 3
+        let rd = try viewReader(src.proxy)
+        defer { giveView(src.proxy, rd) }
+        var data = Data(count: T * vb), present = [Float](repeating: 0, count: T)
+        try data.withUnsafeMutableBytes { buf in
+            for t in 0 ..< T {
+                let i = min(start + t, rec.stepCount - 1)
+                let fi = Int(src.frameIndex[i])
+                guard fi >= 0 else { continue }
+                try rd.read(frame: min(fi, rd.frameCount - 1), into: buf.baseAddress! + t * vb)
+                present[t] = 1
+            }
+        }
+        return (data, present)
+    }
+
     func load(_ ref: ClipRef) throws -> ClipData {
         let rec = dataset.recordings[ref.recording]
         let T = dataset.length, S = dataset.frameSize, fb = S * S * 3
@@ -287,7 +388,9 @@ final class ClipLoader: @unchecked Sendable {
                 return p
             }
         }
-        return ClipData(frames: frames, classes: classes, mask: mask, text: text, screenIds: sIds, screenBoxes: sBoxes)
+        var clip = ClipData(frames: frames, classes: classes, mask: mask, text: text, screenIds: sIds, screenBoxes: sBoxes)
+        for v in dataset.views { if let x = try loadView(v, rec, start: ref.start) { clip.views[v.id] = x } }
+        return clip
     }
 }
 
@@ -301,5 +404,23 @@ struct SplitMix: RandomNumberGenerator {
         z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
         z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
+    }
+}
+
+/// Diagnostics: how a recording's extra camera views line up with a model's steps.
+public enum ViewCoverage {
+    public struct Report: Sendable {
+        public var steps: Int
+        /// Per model view id: steps with a picture.
+        public var present: [String: Int]
+    }
+
+    public static func check(recording url: URL, model: ModelDefinition, cacheRoot: URL) throws -> Report {
+        let meta = try RecordingIO.readMeta(url)
+        let frames = try RecordingIO.readFrames(url), events = try RecordingIO.readEvents(url)
+        let steps = TimelineBuilder.build(frames: frames, events: events, meta: meta, annotations: RecordingAnnotations(), rateHz: model.architecture.stepRateHz)
+        let views = try DatasetBuilder.viewIndexes(recording: url, meta: meta, mainFrames: frames, steps: steps.map(\.frameIndex), model: model,
+                                                    cacheRoot: cacheRoot, log: { _ in })
+        return Report(steps: steps.count, present: views.mapValues { $0.frameIndex.filter { $0 >= 0 }.count })
     }
 }

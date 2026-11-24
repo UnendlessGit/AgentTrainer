@@ -16,6 +16,15 @@ final class HUDModel {
     /// Model input image (Run mode) and its description.
     var vision: CGImage?
     var visionCaption = ""
+    /// Extra camera views: what each feeds the model (Run and RL Training).
+    struct ViewThumb: Identifiable {
+        let id: String
+        let name: String
+        let image: CGImage?
+        /// Age of the view's newest picture (nil = none yet).
+        let ageMs: Double?
+    }
+    var views: [ViewThumb] = []
     var statusLine = ""
     var instruction: String?
     var paused = false
@@ -31,6 +40,7 @@ final class HUDModel {
     /// Starts a new session: forgets the keys used so far.
     func reset() {
         seen = []
+        views = []
         snapshot = LiveInputState.Snapshot()
         trail = []
     }

@@ -24,6 +24,7 @@ struct RunView: View {
                             }
                             TargetGrid(targets: run.targets, thumbnails: run.thumbnails, selection: $run.selectedTargetID).disabled(run.isRunning)
                         }
+                        CameraViewsCard(app: app, model: run.selectedModel, targets: run.targets, main: run.selectedTarget, disabled: run.isRunning)
                         if run.selectedModel?.definition.usesInstructions == true { instruction }
                     }
                     .padding(.bottom, 32)

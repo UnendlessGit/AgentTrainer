@@ -90,6 +90,13 @@ public final class Trainer: @unchecked Sendable {
             trainSet.screenItems = a.screenTextItems
             valSet.screenItems = a.screenTextItems
         }
+        // Extra camera views: training sometimes leaves one out of a clip (a view can drop in Run).
+        trainSet.views = a.extraViews; valSet.views = a.extraViews
+        trainSet.viewDropout = a.extraViews.isEmpty ? 0 : 0.15
+        if !a.extraViews.isEmpty {
+            let have = trainRecs.map { r in a.extraViews.filter { r.views[$0.id] != nil }.count }
+            log("Camera views: \(a.extraViews.map(\.name).joined(separator: ", ")) · \(have.filter { $0 == a.extraViews.count }.count) of \(trainRecs.count) recordings have all of them (missing views train as missing)")
+        }
         let batch = hp.batchSize > 0 ? hp.batchSize : Self.autoBatch(a, limitGB: request.memoryLimitGB, bf16: hp.bf16)
         let accumulation = max(1, hp.gradientAccumulation)
         let loader = ClipLoader(dataset: trainSet, seed: UInt64(hp.seed) &+ 17)
@@ -192,13 +199,18 @@ public final class Trainer: @unchecked Sendable {
             return l
         }
 
+        // inputs: frames, actions, mask, text, present, keep, [language ×4], [view frames, presence]×views
+        let hasLanguage = a.usesDecoderMemory
+        let viewIDs = a.extraViews.map(\.id)
         let vgPlain = valueAndGrad(model: compute) { (m: PolicyModel, b: [MLXArray]) -> [MLXArray] in
             var lang: LanguageInputs?
-            if b.count > 6 {
+            if hasLanguage {
                 lang = LanguageInputs(screenEmbeddings: b[6].size > 0 ? b[6] : nil, screenBoxes: b[7].size > 0 ? b[7] : nil,
                                       screenMask: b[8].size > 0 ? b[8] : nil, typingBytes: b[9].size > 0 ? b[9] : nil)
             }
-            let logits = m(frames: b[0], actionsIn: b[1], text: b[3], textPresent: b[4], historyKeep: b[5], language: lang)
+            let v0 = hasLanguage ? 10 : 6
+            let views = viewIDs.isEmpty ? nil : ViewInputsArrays(ids: viewIDs, arrays: []).inputs(from: Array(b[v0...]))
+            let logits = m(frames: b[0], actionsIn: b[1], text: b[3], textPresent: b[4], historyKeep: b[5], language: lang, views: views)
             let p = PolicyLoss.compute(logits, actions: b[1], mask: b[2], space: space, zWeight: Float(hp.zLossWeight))
             return [p.total] + p.perHead
         }
@@ -273,6 +285,7 @@ public final class Trainer: @unchecked Sendable {
                     let empty = MLXArray.zeros([0])
                     inputs += [l.screenEmbeddings ?? empty, l.screenBoxes ?? empty, l.screenMask ?? empty, l.typingBytes ?? empty]
                 }
+                if let v = clips.viewInputs(a.extraViews, length: T) { inputs += v.arrays }
                 if profile { eval(inputs); mark("2 upload + augment") }
                 if profile && profSteps == 3 {
                     let f = inputs[0]
@@ -412,7 +425,7 @@ public final class Trainer: @unchecked Sendable {
 
             if let v = validator, step % hp.validateEverySteps == 0 || step == hp.totalSteps {
                 emit(.phase(.validating, "Validating"))
-                if let m = v.run(model: compute, embed: { c in textArrays([c], dropout: false) }, language: { c in languageInputs([c]) }, step: step) {
+                if let m = v.run(model: compute, embed: { c in textArrays([c], dropout: false) }, language: { c in languageInputs([c]) }, views: { c in [c].viewInputs(a.extraViews, length: length).map { $0.inputs(from: $0.arrays) } }, step: step) {
                     emit(.validation(m))
                     Self.append(logHandle, TrainingLogLine(validation: m))
                     let total = m.nll.enumerated().map { $0.element * ActionSpaceConfig.lossScale(classes: [space.keyClasses, space.pointerClasses, space.xClasses, space.yClasses][$0.offset]) }.reduce(0, +)

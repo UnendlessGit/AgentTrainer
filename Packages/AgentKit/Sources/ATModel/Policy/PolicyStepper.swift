@@ -50,6 +50,25 @@ public final class PolicyStepper {
         return compile { a in [m.imageTokens(a[0])] }
     }()
 
+    /// One compiled token function per extra camera view (fixed shapes).
+    private var compiledViews: [String: ([MLXArray]) -> [MLXArray]] = [:]
+
+    /// Extra views' tokens `[1, V, D]` for this step (token mode), nil without token views.
+    /// `frames`: uint8 `[s, s, 3]` per view id; a view without a picture uses its "missing" token.
+    public func viewTokens(_ frames: [String: MLXArray]?) -> MLXArray? {
+        let m = model
+        let views = m.tokenViews
+        guard !views.isEmpty else { return nil }
+        let toks = views.map { v -> MLXArray in
+            guard let f = frames?[v.id], f.dim(0) == v.size else { return m.viewToken(v.id, frames: nil, present: nil, count: 1) }
+            let id = v.id
+            let fn = compiledViews[id] ?? compile { a in [m.viewToken(id, frames: a[0], present: nil, count: 1)] }
+            compiledViews[id] = fn
+            return fn([f.reshaped(1, f.dim(0), f.dim(1), f.dim(2))])[0]
+        }
+        return concatenated(toks, axis: 0).reshaped(1, views.count, m.width)
+    }
+
     private lazy var compiledMask: ([MLXArray]) -> [MLXArray] = {
         let tps = self.tps, img = Int32(layout.imageTypeCount), aOut = Int32(layout.aOutIndex), hist = Int32(contextSteps - 1)
         return compile { a in
@@ -146,7 +165,7 @@ public final class PolicyStepper {
     ///   models trained in a game; nil = none.
     public func step(frame: MLXArray, text: [Float]?, previousAction: [Int32]? = nil, forced: [Int32]? = nil,
                      thinkingExtra: MLXArray? = nil, returnLogits: Bool = false, imageToken: MLXArray? = nil,
-                     observation: ObservationInputs? = nil) -> StepResult {
+                     observation: ObservationInputs? = nil, views: [String: MLXArray]? = nil) -> StepResult {
         rebaseIfNeeded()
         let m = model
         let D = m.width, S = m.actions.slotCount
@@ -173,6 +192,7 @@ public final class PolicyStepper {
             let first = think[0..., 0 ..< 1, 0...] + extra.reshaped(1, 1, D).asType(think.dtype)
             think = m.architecture.thinkingTokens > 1 ? concatenated([first, think[0..., 1..., 0...]], axis: 1) : first
         }
+        if let vt = viewTokens(views) { think = concatenated([think, vt.asType(think.dtype)], axis: 1) }
         let aOut = m.actionOut.expandedDimensions(axis: 0)
         var x = concatenated([act.reshaped(1, S, D), txt.reshaped(1, 1, D), img, think, aOut], axis: 1)
 

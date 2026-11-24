@@ -60,6 +60,7 @@ struct HUDView: View {
             }
             HStack(alignment: .bottom, spacing: 16 * s) {
                 if isRun, model.options.vision, let v = model.vision { vision(v) }
+                if isRun, model.options.vision, !model.views.isEmpty { ViewThumbs(views: model.views, scale: s) }
                 if model.options.keyboard {
                     KeyboardHUD(seen: model.seen, pressed: model.snapshot.keys, unit: 22 * s, fill: fill, ink: ink,
                                 anchor: right ? .bottomTrailing : .bottomLeading,
@@ -109,6 +110,36 @@ struct HUDView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 9 * s, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9 * s, style: .continuous).strokeBorder(Theme.hairlineStrong))
             Text(model.visionCaption).font(.system(size: 10 * s, design: .monospaced)).foregroundStyle(Theme.muted)
+        }
+    }
+}
+
+/// Small labelled pictures of what each extra camera view feeds the model.
+struct ViewThumbs: View {
+    let views: [HUDModel.ViewThumb]
+    let scale: CGFloat
+    var body: some View {
+        let s = scale
+        HStack(alignment: .bottom, spacing: 8 * s) {
+            ForEach(views) { v in
+                VStack(spacing: 5 * s) {
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if let img = v.image {
+                                Image(decorative: img, scale: 1).interpolation(.none).resizable()
+                            } else {
+                                Rectangle().fill(Color.black)
+                            }
+                        }
+                        .frame(width: 52 * s, height: 52 * s)
+                        .clipShape(RoundedRectangle(cornerRadius: 7 * s, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7 * s, style: .continuous).strokeBorder(Theme.hairlineStrong))
+                        if v.image == nil { Circle().fill(Theme.warning).frame(width: 7 * s, height: 7 * s).padding(4 * s) }
+                    }
+                    Text(v.name).font(.system(size: 10 * s, design: .monospaced)).foregroundStyle(v.image == nil ? Theme.warning : Theme.muted).lineLimit(1)
+                        .frame(maxWidth: 60 * s)
+                }
+            }
         }
     }
 }

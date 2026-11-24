@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await LabelSelfTest.runIfRequested(app: app)
             await RLSelfTest.runIfRequested(app: app)
             await ViewsSelfTest.runIfRequested()
+            await MultiViewSelfTest.runIfRequested()
         }
     }
 

@@ -118,6 +118,8 @@ public final class PolicyModel: Module {
     // Reinforcement learning (models trained in a game): environment inputs and the value head.
     @ModuleInfo(key: "rl_obs") var rlObs: ObservationEncoder?
     @ModuleInfo(key: "rl_value") var rlValue: ValueHead?
+    // Extra camera views (token mode), keyed by ExtraView.id.
+    @ModuleInfo(key: "view_tokens") var viewTokens: [String: ViewTokenizer]
 
     /// Recompute activations in backward (needed to fit 10 s clips in memory).
     public var gradientCheckpointing = false
@@ -142,7 +144,7 @@ public final class PolicyModel: Module {
     public init(architecture a: PolicyArchitecture, actions: ActionSpaceConfig, reinforcement: Bool = false) {
         self.architecture = a
         self.actions = actions
-        self.layout = PolicyLayout(thinkingTokens: a.thinkingTokens, slots: actions.slotCount)
+        self.layout = PolicyLayout(thinkingTokens: a.perStepThinkingAndViews, slots: actions.slotCount)
         let d = a.width
         let dropout = Float(a.dropout)
         _vision.wrappedValue = ConvTokenizer(frameSize: a.frameSize, width: d, stochasticDepth: Float(a.stochasticDepth))
@@ -176,6 +178,9 @@ public final class PolicyModel: Module {
             _rlObs.wrappedValue = ObservationEncoder(slots: ReinforcementSettings.inputSlots, hidden: min(256, max(64, d / 4)), width: d)
             _rlValue.wrappedValue = ValueHead(width: d)
         }
+        var views: [String: ViewTokenizer] = [:]
+        if a.views?.mode == .tokens { for v in a.extraViews { views[v.id] = ViewTokenizer(size: v.size, width: d) } }
+        _viewTokens.wrappedValue = views
         func emb(_ n: Int) -> Embedding {
             let e = Embedding(embeddingCount: n, dimensions: d)
             e.update(parameters: ModuleParameters.unflattened(["weight": MLXRandom.normal([n, d]) * 0.1]))
@@ -399,22 +404,22 @@ public final class PolicyModel: Module {
 
     public func callAsFunction(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
                                thinkingExtra: MLXArray? = nil, historyKeep: MLXArray? = nil, language: LanguageInputs? = nil,
-                               imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil) -> PolicyLogits {
+                               imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> PolicyLogits {
         forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, thinkingExtra: thinkingExtra,
-                historyKeep: historyKeep, language: language, imageTokens: precomputed, observations: observations).logits
+                historyKeep: historyKeep, language: language, imageTokens: precomputed, observations: observations, views: views).logits
     }
 
     /// The forward pass plus the value head's estimate for every step (`[B, T]`), for reinforcement learning.
     public func forwardWithValues(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
-                                  historyKeep: MLXArray? = nil, observations: ObservationInputs? = nil) -> (logits: PolicyLogits, values: MLXArray) {
-        let r = forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, historyKeep: historyKeep, observations: observations)
+                                  historyKeep: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> (logits: PolicyLogits, values: MLXArray) {
+        let r = forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, historyKeep: historyKeep, observations: observations, views: views)
         guard let head = rlValue else { return (r.logits, MLXArray.zeros([frames.dim(0), frames.dim(1)])) }
         return (r.logits, head(r.aOut))
     }
 
     func forward(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
                  thinkingExtra: MLXArray? = nil, historyKeep: MLXArray? = nil, language: LanguageInputs? = nil,
-                 imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil) -> (logits: PolicyLogits, aOut: MLXArray) {
+                 imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> (logits: PolicyLogits, aOut: MLXArray) {
         let B = frames.dim(0), T = frames.dim(1), D = width, S = actions.slotCount
         let lang = languageTokens(language, leading: [B, T])
         var extras = [MLXArray]()
@@ -422,13 +427,16 @@ public final class PolicyModel: Module {
         if let s = lang?.summary { extras.append(s) }
         if let o = observationExtra(observations) { extras.append(o) }
         let thinkingExtra: MLXArray? = extras.isEmpty ? nil : extras.dropFirst().reduce(extras[0], +)
-        let img = precomputed ?? imageTokens(frames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4))).reshaped(B, T, 1, D)
+        let mainFrames = architecture.views.map { ViewTiling.compose(main: frames, views: $0, inputs: views) } ?? frames
+        let img = precomputed ?? imageTokens(mainFrames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4))).reshaped(B, T, 1, D)
         let txt = textTokens(text.reshaped(B * T, -1), present: textPresent.reshaped(B * T)).reshaped(B, T, 1, D)
         var think = broadcast(thinking.expandedDimensions(axes: [0, 1]), to: [B, T, architecture.thinkingTokens, D])
         if let extra = thinkingExtra {
             let first = think[0..., 0..., 0 ..< 1, 0...] + extra.reshaped(B, T, 1, D).asType(think.dtype)
             think = architecture.thinkingTokens > 1 ? concatenated([first, think[0..., 0..., 1..., 0...]], axis: 2) : first
         }
+        // Extra camera views sit right after the thinking tokens (image-type tokens).
+        if let v = clipViewTokens(views, batch: B, steps: T) { think = concatenated([think, v.asType(think.dtype)], axis: 2) }
         let aOut = broadcast(actionOut.expandedDimensions(axes: [0, 1]), to: [B, T, 1, D])
         let actEmb = actionEmbeddings(actionsIn)
         var act = actEmb + actionPos

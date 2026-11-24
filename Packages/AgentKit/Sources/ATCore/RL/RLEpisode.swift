@@ -8,6 +8,8 @@ import Foundation
 ///     rewards.f32    steps (reward that followed each decision)
 ///     inputs.f32     steps × inputCount (values scaled to -1...1)
 ///     present.u8     steps × inputCount (1 = the value was there)
+///     view-<id>.u8   steps × s × s × 3 per extra camera view (token mode; black when missing)
+///     view-<id>.present.u8  steps (1 = the view had a fresh picture)
 ///
 /// The input slots (where each input goes in the model) are in the meta and the same for every step.
 public struct RLEpisodeMeta: Codable, Sendable, Hashable {
@@ -33,6 +35,8 @@ public struct RLEpisodeMeta: Codable, Sendable, Hashable {
     /// Update number of the weights that played it.
     public var policyVersion: Int
     public var endedAt = Date()
+    /// Extra camera views stored with the episode (id → square size); nil = none.
+    public var viewSizes: [String: Int]?
 
     public init(index: Int, environmentEpisode: Int, steps: Int, reward: Double, endReason: RLBar.EndReason, terminal: Bool, seconds: Double,
                 timeLimit: Double?, frameSize: Int, slots: Int, inputSlots: [Int32], stepRateHz: Int, usedActionHistory: Bool, policyVersion: Int) {
@@ -47,11 +51,14 @@ public final class RLEpisodeWriter {
     public let directory: URL
     private let frames: FileHandle, actions: FileHandle, rewards: FileHandle, inputs: FileHandle, present: FileHandle
     private let slots: Int, inputCount: Int, frameBytes: Int
+    public let viewSizes: [String: Int]
+    private var viewFiles: [String: (frames: FileHandle, present: FileHandle)] = [:]
     public private(set) var steps = 0
     private var pendingReward: Float?
 
-    public init(directory: URL, frameSize: Int, slots: Int, inputCount: Int) throws {
+    public init(directory: URL, frameSize: Int, slots: Int, inputCount: Int, viewSizes: [String: Int] = [:]) throws {
         self.directory = directory
+        self.viewSizes = viewSizes
         self.slots = slots; self.inputCount = inputCount; frameBytes = frameSize * frameSize * 3
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -62,12 +69,17 @@ public final class RLEpisodeWriter {
         }
         frames = try open("frames.u8"); actions = try open("actions.i32"); rewards = try open("rewards.f32")
         inputs = try open("inputs.f32"); present = try open("present.u8")
+        for id in viewSizes.keys { viewFiles[id] = (try open("view-\(id).u8"), try open("view-\(id).present.u8")) }
     }
 
     /// One decision: what the model saw, what it chose and the inputs it had. Its reward comes later
     /// (`reward(_:)`), once the next frame shows what the decision led to.
-    public func append(frame: Data, classes: [Int32], values: [Float], present p: [Bool]) {
+    public func append(frame: Data, classes: [Int32], values: [Float], present p: [Bool], views: [String: Data] = [:]) {
         precondition(frame.count == frameBytes && classes.count == slots)
+        for (id, f) in viewFiles {
+            let s = viewSizes[id]!, n = s * s * 3
+            if let d = views[id], d.count == n { f.frames.write(d); f.present.write(Data([1])) } else { f.frames.write(Data(count: n)); f.present.write(Data([0])) }
+        }
         if let r = pendingReward { write(rewards, [r]) } else if steps > 0 { write(rewards, [Float(0)]) }
         pendingReward = nil
         frames.write(frame)
@@ -88,13 +100,15 @@ public final class RLEpisodeWriter {
     public func finish(_ meta: RLEpisodeMeta) throws {
         if steps > 0 { write(rewards, [pendingReward ?? 0]) }
         pendingReward = nil
-        for h in [frames, actions, rewards, inputs, present] { try h.close() }
-        try JSONEncoder().encode(meta).write(to: directory.appendingPathComponent("meta.json"))
+        for h in [frames, actions, rewards, inputs, present] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try h.close() }
+        var m = meta
+        if !viewSizes.isEmpty { m.viewSizes = viewSizes }
+        try JSONEncoder().encode(m).write(to: directory.appendingPathComponent("meta.json"))
     }
 
     /// Stops without keeping anything.
     public func discard() {
-        for h in [frames, actions, rewards, inputs, present] { try? h.close() }
+        for h in [frames, actions, rewards, inputs, present] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try? h.close() }
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -113,6 +127,9 @@ public struct RLEpisode: Sendable {
     public var rewards: [Float]
     public var inputs: [Float]
     public var present: [Bool]
+    /// Extra views' frames (memory-mapped, `steps × s × s × 3`) and presence, by view id.
+    public var viewFrames: [String: Data] = [:]
+    public var viewPresent: [String: [Bool]] = [:]
 
     public var inputCount: Int { meta.inputSlots.count }
 
@@ -132,6 +149,12 @@ public struct RLEpisode: Sendable {
         guard frames.count == n * meta.frameSize * meta.frameSize * 3, actions.count == n * meta.slots, rewards.count == n,
               inputs.count == n * k, present.count == n * k else {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "Episode \(directory.lastPathComponent) is incomplete"])
+        }
+        for (id, s) in meta.viewSizes ?? [:] {
+            let f = try Data(contentsOf: directory.appendingPathComponent("view-\(id).u8"), options: .alwaysMapped)
+            let p = try Data(contentsOf: directory.appendingPathComponent("view-\(id).present.u8")).map { $0 != 0 }
+            guard f.count == n * s * s * 3, p.count == n else { continue }
+            viewFrames[id] = f; viewPresent[id] = p
         }
     }
 }

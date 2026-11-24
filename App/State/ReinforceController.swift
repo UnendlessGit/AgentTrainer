@@ -30,6 +30,8 @@ final class ReinforceController {
     private(set) var updateStarted: Date?
     private(set) var startedAt: Date?
     private(set) var decisionsPerSecond = 0.0
+    /// What each camera view last fed the model (view id → picture), for the HUD.
+    private(set) var viewImages: [String: CGImage] = [:]
     /// Why the last episode was thrown away (shown for a few seconds).
     private(set) var note: String?
     private var noteTime = Date.distantPast
@@ -175,6 +177,7 @@ final class ReinforceController {
             o.dryRun = false
             o.humanInputAsHistory = false
             o.pauseOnHumanInput = true
+            o.views = runner.cameraViews?(def, entry.id, target) ?? []
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
             let registry = InputRegistry(url: entry.url, settings: def.reinforcement ?? ReinforcementSettings())
             self.registry = registry
@@ -183,6 +186,8 @@ final class ReinforceController {
                                 stepRateHz: def.architecture.stepRateHz, usesActionHistory: o.useActionHistory,
                                 goKeyCode: goKey, assignSlots: { registry.slots(for: $0) }, pressGo: { [weak rt] in rt?.tapKey(goKey) })
             c.setPolicyVersion(update)
+            // token-mode camera views are stored with each episode (tiled ones are in the main frames)
+            if def.architecture.views?.mode == .tokens { c.viewSizes = Dictionary(uniqueKeysWithValues: def.architecture.extraViews.map { ($0.id, $0.size) }) }
             let threshold = (def.reinforcement ?? ReinforcementSettings()).hyperparameters.stepsPerUpdate
             gate.reset(threshold: threshold)
             let gate = self.gate
@@ -194,6 +199,8 @@ final class ReinforceController {
             c.onDiscard = { [weak self] why in DispatchQueue.main.async { MainActor.assumeIsolated { self?.showNote(why) } } }
             c.onStatus = { [weak self] s in DispatchQueue.main.async { MainActor.assumeIsolated { self?.env = s } } }
             rt.rl = c
+            viewImages = [:]
+            rt.onViews = { [weak self] imgs in DispatchQueue.main.async { MainActor.assumeIsolated { self?.viewImages = imgs } } }
             rt.onWeightsLoaded = { [weak self, weak c] _, error in
                 // New weights in use: play on.
                 gate.reset(threshold: threshold)
@@ -269,7 +276,12 @@ final class ReinforceController {
         if let def = model?.definition, !def.actions.movesMouse, def.actions.pointerEvents.isEmpty { options.mouse = false }
         hud.show(mode: .rl, options: options, on: target.frame) { [weak self] in
             guard let self else { return }
-            if let rt = self.runtime { self.hud.model.push(rt.output.snapshot) }
+            if let rt = self.runtime {
+                self.hud.model.push(rt.output.snapshot)
+                if let def = self.model?.definition {
+                    self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: v.name, image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
+                }
+            }
             self.hud.model.rl = self.hudStats
         }
         timer?.invalidate()

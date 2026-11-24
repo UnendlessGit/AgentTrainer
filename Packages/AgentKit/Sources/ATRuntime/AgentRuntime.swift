@@ -35,6 +35,8 @@ public struct RuntimeOptions: Sendable {
     /// anything the person presses that the model could press counts as the model's. Off: the model's history keeps its
     /// own predictions (which are not sent).
     public var humanInputAsHistory = true
+    /// Extra camera views (windows the model watches, never controls), matched to the model's views.
+    public var views: [ViewFeed.View] = []
     public init() {}
 }
 
@@ -55,6 +57,8 @@ public struct RuntimeStats: Sendable, Equatable {
     /// Mean model-step time over steps 50-150 and over the last 100 steps (diagnostics).
     public var earlyStepMs = 0.0
     public var lateStepMs = 0.0
+    /// Age of each extra view's newest picture in ms (by view id; absent = no picture yet).
+    public var viewAgesMs: [String: Double] = [:]
     public init() {}
 }
 
@@ -66,6 +70,9 @@ public final class AgentRuntime: @unchecked Sendable {
     public let output = LiveInputState()
     public var options: RuntimeOptions
     public var onVision: ((CGImage) -> Void)?
+    /// What each extra camera view feeds the model (by view id), a few times a second.
+    public var onViews: (([String: CGImage]) -> Void)?
+    private var viewFeed: ViewFeed?
     /// Instruction / screen-text encoder (EmbeddingGemma) for language-enabled models.
     public var encoder: InstructionEncoder?
     private var feed: LanguageFeed?
@@ -151,6 +158,12 @@ public final class AgentRuntime: @unchecked Sendable {
         let settings = CaptureSettings.fitting(target, maxHeight: options.captureMaxHeight, fps: options.captureFPS,
                                                showsCursor: definition.actions.mouseMode != .absolute)
         try await capturer.start(target, settings: settings, excluding: own)
+        if !options.views.isEmpty {
+            let feed = ViewFeed(views: options.views, findsBars: rl != nil)
+            feed.onStop = { [weak self] why in self?.stop(reason: "A camera view stopped (\(why))") }
+            try await feed.start(excluding: own)
+            viewFeed = feed
+        }
         tap.ignoredHotkeys = options.hotkeys
         tap.onEvent = { [weak self] e in self?.human(e) }
         // The tap feeds takeover detection and the person's input as history while they're in
@@ -204,7 +217,8 @@ public final class AgentRuntime: @unchecked Sendable {
         if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
         if let o = workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(o); workspaceObserver = nil }
         tap.stop()
-        Task { await capturer.stop() }
+        let feed = viewFeed
+        Task { await capturer.stop(); await feed?.stop() }
         DispatchQueue.main.async { self.onStop?(reason) }
     }
 
@@ -377,12 +391,34 @@ public final class AgentRuntime: @unchecked Sendable {
             let loc = CGEvent(source: nil)?.location ?? .zero
             let cursor = absolute ? CGPoint(x: (loc.x - area.minX) / max(area.width, 1), y: (loc.y - area.minY) / max(area.height, 1)) : nil
             var rgb = Data()
-            let input: MLXArray? = resizer.resize(frame.pixelBuffer, size: size, cursor: cursor) { buf in
+            let ok: Bool? = resizer.resize(frame.pixelBuffer, size: size, cursor: cursor) { buf in
                 rgb = Data(buf)
                 if !frameMasks.isEmpty { Self.blackOut(&rgb, size: size, frameMasks) }
-                return MLXArray(rgb, [size, size, 3], dtype: .uint8)
+                return true
             }
-            guard let input else { continue }
+            guard ok == true else { continue }
+            // Extra camera views: each fresh picture at its own size (frozen or missing views are left out).
+            var viewData: [String: Data] = [:]
+            if let feed = viewFeed {
+                let fresh = feed.freshFrames()
+                for v in feed.views {
+                    guard let f = fresh[v.spec.id] else { continue }
+                    let s = v.spec.size
+                    let bar = feed.barMask(v.spec.id, f.pixelBuffer)
+                    _ = resizer.resize(f.pixelBuffer, size: s) { buf in
+                        var d = Data(buf)
+                        if let bar { Self.blackOut(&d, size: s, [bar]) }
+                        viewData[v.spec.id] = d
+                    }
+                }
+                if let cfg = definition.architecture.views, cfg.mode == .tiled { ViewComposer.tile(&rgb, size: size, config: cfg, views: viewData) }
+            }
+            let tokenViews = definition.architecture.views?.mode == .tokens
+            let viewInputs: [String: MLXArray]? = tokenViews ? viewData.reduce(into: [:]) { out, kv in
+                let s = definition.architecture.extraViews.first { $0.id == kv.key }?.size ?? 0
+                if s > 0 { out[kv.key] = MLXArray(kv.value, [s, s, 3], dtype: .uint8) }
+            } : nil
+            let input = MLXArray(rgb, [size, size, 3], dtype: .uint8)
             let t1 = HostClock.now()
             let prevAction = tick?.newEpisode == true ? nil : prev
             if let feed {
@@ -391,9 +427,9 @@ public final class AgentRuntime: @unchecked Sendable {
                 if case .some(let l) = feed.update() { stepper.setLanguage(l) }
             }
             let tm = HostClock.now()
-            let result = stepper.step(frame: input, text: text, previousAction: prevAction, thinkingExtra: extra, observation: tick?.observation)
+            let result = stepper.step(frame: input, text: text, previousAction: prevAction, thinkingExtra: extra, observation: tick?.observation, views: viewInputs)
             // Training in a game: keep exactly what the model saw and chose.
-            if tick != nil { rl?.record(frame: rgb, classes: result.classes) }
+            if tick != nil { rl?.record(frame: rgb, classes: result.classes, views: tokenViews ? viewData : [:]) }
             let t2 = HostClock.now()
             var action = space.decode(result.classes)
 
@@ -431,6 +467,11 @@ public final class AgentRuntime: @unchecked Sendable {
                        velocity: CGVector(dx: action.dx * Double(rate), dy: action.dy * Double(rate)),
                        scroll: action.pointer.contains(where: \.isScroll) ? CGVector(dx: 0, dy: action.pointer.contains(.scrollUp) || action.pointer.contains(.scrollUpFast) ? 1 : -1) : .zero)
             if stats.steps % 3 == 0, let onVision, let img = Self.image(rgb, size: size, gray: definition.architecture.grayscale) { onVision(img) }
+            if stats.steps % 6 == 0, let onViews, let feed = viewFeed {
+                var imgs: [String: CGImage] = [:]
+                for v in feed.views { if let d = viewData[v.spec.id], let img = Self.image(d, size: v.spec.size, gray: definition.architecture.grayscale) { imgs[v.spec.id] = img } }
+                onViews(imgs)
+            }
 
             tickTimes.append(t3)
             if tickTimes.count > rate { tickTimes.removeFirst(tickTimes.count - rate) }
@@ -447,6 +488,7 @@ public final class AgentRuntime: @unchecked Sendable {
             stats.endToEndMs = stats.endToEndMs * 0.9 + Double(t3 > frame.hostNs ? t3 - frame.hostNs : 0) / 1e6 * 0.1
             if tickTimes.count > 1 { stats.fps = Double(tickTimes.count - 1) / (Double(tickTimes.last! - tickTimes.first!) / 1e9) }
             stats.actionsPerSecond = stats.actionsPerSecond * 0.95 + Double(actionCount) * Double(rate) * 0.05
+            if let feed = viewFeed { stats.viewAgesMs = feed.ages().compactMapValues { $0 } }
             actionCount = 0
             lock.unlock()
             warmer?.fill(until: next + period)

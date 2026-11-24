@@ -25,6 +25,8 @@ struct ReinforceView: View {
                 VStack(spacing: 24) {
                     chartPanel
                     GameConnectionPanel(app: app, active: mine)
+                    CameraViewsCard(app: app, model: entry, targets: app.runner.targets, main: app.runner.selectedTarget, disabled: rl.isActive)
+                        .task { if app.runner.targets.isEmpty { await app.runner.refreshTargets() } }
                 }
                 .padding(.bottom, 32)
                 .frame(maxHeight: .infinity, alignment: .top)

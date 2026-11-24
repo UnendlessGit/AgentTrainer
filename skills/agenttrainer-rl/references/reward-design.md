@@ -110,6 +110,17 @@ impossible to see:
   the same. The RL Training view shows each value live and turns it orange at the edge.
 - Usually 4–20 inputs. More isn't better.
 
+**Camera views (several windows).** AgentTrainer can also show the model up to 4 extra windows
+besides the main one, set up in Models › Vision & language › Camera views. For example, Roblox
+clients whose cameras are fixed to the car's rear and sides. Suggest them when the task needs to
+see what the main camera can't: traffic behind, a blind corner, the ground under a jumping
+character.
+- They're windows, not inputs: the game only has to point each client's camera.
+- Every client runs the game, but rewards and episode ends come only from the **main** window's
+  data bar. Run the environment script on the main client only; camera clients just set their
+  camera. AgentTrainer blacks out any bar it finds in a camera view anyway.
+- Camera windows can sit behind other windows but must stay open (not minimised).
+
 ## 6. Exploit hunt: do this before handing over
 
 Play or simulate these policies and compare the episode totals:

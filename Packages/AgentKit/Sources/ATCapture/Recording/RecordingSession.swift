@@ -19,6 +19,12 @@ public struct RecordingConfig: @unchecked Sendable {
     public var ignoredHotkeys: [(code: UInt16, modifiers: CGEventFlags)] = []
     /// Bitrate preference: 0 (small) … 1 (best).
     public var videoQuality: Double = 0.7
+    /// Write the package exactly here (extra views); nil = `destination/name.atrec`.
+    public var packageURL: URL?
+    /// Record keyboard and mouse (off for extra camera views).
+    public var recordsInput = true
+    /// Extra camera views recorded alongside, each into `views/<id>.atview`.
+    public var views: [(spec: ExtraView, target: CaptureTarget)] = []
 
     public init(target: CaptureTarget, settings: CaptureSettings, input: InputCaptureOptions, name: String, task: String,
                 destination: URL, appVersion: String) {
@@ -81,15 +87,28 @@ public final class RecordingSession: @unchecked Sendable {
         let safe = config.name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
         var url = config.destination.appendingPathComponent(safe).appendingPathExtension(RecordingPackage.fileExtension)
         var n = 2
-        while FileManager.default.fileExists(atPath: url.path) {
+        while config.packageURL == nil, FileManager.default.fileExists(atPath: url.path) {
             url = config.destination.appendingPathComponent("\(safe) \(n)").appendingPathExtension(RecordingPackage.fileExtension); n += 1
         }
-        package = url
+        package = config.packageURL ?? url
         meta = RecordingMeta(name: config.name, appVersion: config.appVersion, target: config.target.info,
                              captureWidth: config.settings.width, captureHeight: config.settings.height,
                              sourceRect: CodableRect(config.target.frame), captureFPS: config.settings.fps,
                              showsCursor: config.settings.showsCursor, input: config.input, task: config.task, tags: config.tags)
+        if !config.views.isEmpty { meta.views = config.views.map { RecordedView(id: $0.spec.id, name: $0.spec.name, target: $0.target.info) } }
+        for v in config.views {
+            var c = RecordingConfig(target: v.target, settings: CaptureSettings.fitting(v.target, maxHeight: 360, fps: 30, showsCursor: false),
+                                    input: InputCaptureOptions(), name: v.spec.name, task: "", destination: config.destination, appVersion: config.appVersion)
+            c.packageURL = RecordingPackage.view(package, id: v.spec.id)
+            c.recordsInput = false
+            c.proxySize = 128
+            c.videoQuality = 0.5
+            viewSessions.append(try RecordingSession(config: c))
+        }
     }
+
+    /// Recorders for the extra camera views (nested packages).
+    private var viewSessions: [RecordingSession] = []
 
     public func start(excluding own: [SCRunningApplication]) async throws {
         let fm = FileManager.default
@@ -108,11 +127,14 @@ public final class RecordingSession: @unchecked Sendable {
         try setUpVideo()
         startHost = HostClock.now()
 
-        tap.options = config.input
-        tap.ignoredHotkeys = config.ignoredHotkeys
-        if config.input.onlyWhenTargetFocused, !config.target.isDisplay { tap.focusProcessID = config.target.processID }
-        tap.onEvent = { [weak self] e in self?.record(e) }
-        try tap.start()
+        if config.recordsInput {
+            tap.options = config.input
+            tap.ignoredHotkeys = config.ignoredHotkeys
+            if config.input.onlyWhenTargetFocused, !config.target.isDisplay { tap.focusProcessID = config.target.processID }
+            tap.onEvent = { [weak self] e in self?.record(e) }
+            try tap.start()
+        }
+        for v in viewSessions { v.onError = onError; try await v.start(excluding: own) }
 
         capturer.onFrame = { [weak self] f in self?.handle(f) }
         capturer.onStop = { [weak self] e in if let e { self?.onError?(e) } }
@@ -198,6 +220,7 @@ public final class RecordingSession: @unchecked Sendable {
 
     /// Stops capture and deletes everything written so far (nothing is saved).
     public func cancel() async {
+        for v in viewSessions { await v.cancel() }
         tap.stop()
         await capturer.stop()
         lock.lock()
@@ -213,6 +236,7 @@ public final class RecordingSession: @unchecked Sendable {
     /// Stops capture, finalizes every file and returns the package URL.
     @discardableResult
     public func stop() async throws -> URL {
+        for v in viewSessions { _ = try? await v.stop() }
         tap.stop()
         await capturer.stop()
         lock.lock()

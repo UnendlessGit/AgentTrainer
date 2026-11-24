@@ -20,30 +20,38 @@ Behaviour Training, Run and RL Training.
 - **Up to 4 extras.**
 - **Capture spike first** (see Step 1).
 
-## Model
-- Today each step is `[text][image ×1][thinking][aOut][action]`. With token mode it becomes
-  `[text][image main][image view1..k][thinking][aOut][action]`.
-- **Shared vision stem** for all views. The stem's flattened output is projected to one token, so
-  views at a different resolution need the projection to work at any size: pool the stem's
-  feature map to the main view's grid before `proj`, or give each distinct resolution its own
-  `proj`. Pick whichever keeps the fused stem fast; the benchmark decides.
-- **Extra-view tokens** = `gate_v * (tokenizer(frame_v) + viewEmbedding_v + presentFlag)`, with
-  `gate_v` zero-initialised. Adding views to an already-trained model leaves its behaviour
-  unchanged at first, and the views fade in as it trains. The Views list stays editable after
-  training (unlike other architecture settings).
-- **Missing or stale view** gives a black frame with present = 0. Training randomly drops views
-  (view dropout) so the model copes.
-- **Tiled mode:** the main view stays large; extras go in a strip or corner grid inside the main
-  frame, each at its own resolution. No architecture change.
-- **Checkpoints** without the new keys load with gates at 0.
+## Model (as built)
+- Tokens mode: each step is `[text][image main][thinking][view tokens…][aOut][actions]`. View
+  tokens count as image-type tokens, so the attention mask rules are unchanged.
+- **Shared vision stem** for every view. Each extra view is built like the main image token
+  (`proj` from the stem features at its resolution, then a LayerNorm), followed by its own
+  zero-initialised `out` layer, plus zero-initialised `label` and `missing` tokens. A new view
+  adds exactly nothing at first and switches on as the `out` weights learn.
+  - Tried first: a scalar gate. Adam moves a scalar by about lr per step, so the view stayed
+    silent; RL learning test went 5% → 9%.
+  - Tried second: LayerNorm on the raw stem features with a zero-initialised projection. That
+    normalised away global differences such as brightness; RL learning test stuck at 5%.
+- Weights are keyed by view id (`view_tokens.<id>.*`): removing or reordering views never mixes
+  them up. A view whose resolution changes starts afresh as a whole. Checkpoints without
+  views load as before.
+- **Missing view** (no picture yet): uses the `missing` token. Behaviour Training drops a view from a
+  whole clip 15% of the time.
+- **Tiled mode:** `ViewTiling.compose` draws the tiles into the main picture (bottom right) before
+  the stem. Same in runtime (`ViewComposer`, on the CPU) and in training (MLX, inside the forward).
+- **RoPE uses absolute token positions**, so adding views to an already-trained model shifts token
+  spacing. It needs a little more training to adjust (the UI says so); new models are unaffected.
+- **RL Training:** new view parts learn with the heads' faster optimizer (like `rl_` parts).
 
 ## Capture and runtime
 - One ScreenCaptureKit stream per view (`SCContentFilter(desktopIndependentWindow:)`). Extra views
   capture at their own small resolution.
-- Each decision uses the newest frame of every view (shared host clock). A view with no new frame
-  for over 0.5 s counts as missing; the HUD flags it.
+- Each decision uses the newest frame of every view (shared host clock). ScreenCaptureKit only
+  delivers changed pictures, so a still view keeps its last frame. A view is missing only before
+  its first picture; a stopped stream ends the run. The HUD shows each view's age.
 - Controls go to the main window only. The pause rule ("target not in front") applies to the main
-  window. The RL bar, its blackout and the Elkborn corner mask are main-view only.
+  window. In game environments (RL Training, or Run with an RL-trained model) camera views are
+  captured at up to 1080 px and any data bar in them is found and blacked out too, since camera
+  clients of the same game draw one. The Elkborn corner mask is main-view only.
 
 ## UX
 - **Record, Run and RL Training:** under the main window picker, a **Views** card with one row

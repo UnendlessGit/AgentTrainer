@@ -71,6 +71,8 @@ public final class RLCollector: @unchecked Sendable {
     public var onDiscard: ((String) -> Void)?
     /// Plain Run: with no data bar on screen the model just plays (on vision alone).
     public var playsWithoutBar = false
+    /// Extra camera views stored with each episode (token mode: id → size). Set before play starts.
+    public var viewSizes: [String: Int] = [:]
     /// Longest episode kept when the environment sets no time limit.
     public var maxEpisodeSeconds = 600.0
 
@@ -184,7 +186,7 @@ public final class RLCollector: @unchecked Sendable {
                 sawBetween = false
                 if let dir = directory, ready, controllable, fresh, skipEpisode != Int(f.episode) {
                     let name = String(format: "ep-%06d-%@", kept + 1, UUID().uuidString.prefix(6) as CVarArg)
-                    writer = try? RLEpisodeWriter(directory: dir.appendingPathComponent(name), frameSize: frameSize, slots: slotCount, inputCount: slots.count)
+                    writer = try? RLEpisodeWriter(directory: dir.appendingPathComponent(name), frameSize: frameSize, slots: slotCount, inputCount: slots.count, viewSizes: viewSizes)
                 }
                 status.phase = .playing
                 status.recording = writer != nil
@@ -229,9 +231,9 @@ public final class RLCollector: @unchecked Sendable {
     }
 
     /// Call after the model acted on a tick: what it saw and chose.
-    public func record(frame rgb: Data, classes: [Int32]) {
+    public func record(frame rgb: Data, classes: [Int32], views: [String: Data] = [:]) {
         guard let w = writer else { return }
-        w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent)
+        w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent, views: views)
     }
 
     /// Ends play: an episode in progress is thrown away (it didn't finish).

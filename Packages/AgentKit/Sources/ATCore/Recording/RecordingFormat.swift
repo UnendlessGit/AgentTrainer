@@ -18,6 +18,22 @@ public enum RecordingPackage {
     public static let events = "events.bin"
     public static let thumbnail = "thumb.jpg"
     public static func proxy(size: Int) -> String { "proxy-\(size).atproxy" }
+    /// Extra camera views: `views/<view id>.atview`, each a recording package of its own (video,
+    /// frames.bin on the same host clock, proxy; no input events).
+    public static let viewsFolder = "views"
+    public static let viewExtension = "atview"
+    public static func view(_ recording: URL, id: String) -> URL {
+        recording.appendingPathComponent(viewsFolder).appendingPathComponent(id).appendingPathExtension(viewExtension)
+    }
+}
+
+/// An extra camera view recorded with a recording.
+public struct RecordedView: Codable, Hashable, Sendable {
+    /// The model view it was recorded for (`ExtraView.id`), and its name at the time.
+    public var id: String
+    public var name: String
+    public var target: CaptureTargetInfo
+    public init(id: String, name: String, target: CaptureTargetInfo) { self.id = id; self.name = name; self.target = target }
 }
 
 public struct CaptureTargetInfo: Codable, Hashable, Sendable {
@@ -81,6 +97,8 @@ public struct RecordingMeta: Codable, Hashable, Sendable, Identifiable {
     /// Regions blacked out in every frame (normalised, top-left origin), e.g. the timecode corner
     /// of an Elkborn replay. Runs of models trained on these recordings black out the same regions.
     public var masks: [CodableRect]? = nil
+    /// Extra camera views recorded alongside (see `RecordingPackage.view`); nil = none.
+    public var views: [RecordedView]? = nil
 
     public init(id: UUID = UUID(), name: String, createdAt: Date = Date(), appVersion: String, target: CaptureTargetInfo,
                 captureWidth: Int, captureHeight: Int, sourceRect: CodableRect, captureFPS: Int, showsCursor: Bool,

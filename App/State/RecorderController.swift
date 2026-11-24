@@ -13,6 +13,8 @@ final class RecorderController {
     private let library: LibraryStore
     var targets: [CaptureTarget] = []
     var thumbnails: [String: NSImage] = [:]
+    /// Camera views to record alongside (the selected model's views and their windows; set by AppModel).
+    var cameraViews: (() -> [(ExtraView, CaptureTarget)])?
     var selectedTargetID: String?
     var loadingTargets = false
     var task = ""
@@ -107,6 +109,7 @@ final class RecorderController {
                                   task: task, destination: destination,
                                   appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")
         cfg.videoQuality = settings.stored.videoQuality
+        cfg.views = (cameraViews?() ?? []).map { (spec: $0.0, target: $0.1) }
         let st = settings.stored
         cfg.ignoredHotkeys = st.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
         do {

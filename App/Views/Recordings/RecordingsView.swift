@@ -13,6 +13,7 @@ struct RecordingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     targets(rec)
+                    CameraViewsCard(app: app, model: app.models.entry(app.selectedModelID), targets: rec.targets, main: rec.selectedTarget, disabled: rec.isBusy)
                     Rows(title: "Capture") {
                         Row(title: "Save to") {
                             Picker("", selection: $rec.destination) {

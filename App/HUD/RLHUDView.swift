@@ -12,7 +12,7 @@ struct RLHUDView: View {
                                      rewards: [], best: nil, bestEpisode: nil, bestCheckpoint: nil, note: nil, updating: false, active: false)
         VStack(alignment: right ? .trailing : .leading, spacing: 12 * s) {
             stats(st)
-            if model.options.keyboard || model.options.mouse { inputs }
+            if model.options.keyboard || model.options.mouse || (model.options.vision && !model.views.isEmpty) { inputs }
         }
         .animation(Theme.snappy, value: st.status)
     }
@@ -20,6 +20,7 @@ struct RLHUDView: View {
     /// The model's keys and mouse, exactly as in Run, in the RL colour.
     private var inputs: some View {
         HStack(alignment: .bottom, spacing: 16 * s) {
+            if model.options.vision, !model.views.isEmpty { ViewThumbs(views: model.views, scale: s) }
             if model.options.keyboard {
                 KeyboardHUD(seen: model.seen, pressed: model.snapshot.keys, unit: 22 * s, fill: Theme.ai, ink: .white,
                             anchor: right ? .bottomTrailing : .bottomLeading,

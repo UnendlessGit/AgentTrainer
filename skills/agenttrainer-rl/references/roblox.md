@@ -110,6 +110,14 @@ yaw randomly in `onReset` (as PadTrainer does), or lock it, e.g. a fixed follow 
   ahead at a few look-ahead distances as inputs.
 - Flipped: `seat.CFrame.UpVector.Y < 0.2` for over 1.5 s gives failure.
 
+**Camera clients (extra views):** start a Studio play test with several clients (Test › Clients and
+Servers) or several player instances. Give each camera client a LocalScript that fixes its camera
+to the car, e.g. rear: `cam.CameraType = Enum.CameraType.Scriptable` and every RenderStep
+`cam.CFrame = car:GetPivot() * CFrame.new(0, 6, 14) * CFrame.Angles(-0.2, 0, 0)` (looking forward
+from behind). Pick which client is "main" (e.g. by `Players.LocalPlayer.Name`). Only the main
+client runs the environment script; camera clients don't need the bar. Assign each camera window
+in AgentTrainer's Camera views card.
+
 **Death and respawn:**
 - Prefer **ending the episode before death** (fell below Y, health ≤ 0 → `failure`) and putting
   the character back by teleport in `onReset`, setting `Humanoid.Health = MaxHealth`.

@@ -170,6 +170,43 @@ public final class RLTrainer: @unchecked Sendable {
     struct Batch {
         var frames: MLXArray, actions: MLXArray, keep: MLXArray, text: MLXArray, present: MLXArray
         var obs: ObservationInputs?
+        /// Extra camera views (token mode), nil without them.
+        var views: ViewInputs?
+        /// The view arrays in `tokenViews` order: frames, presence, frames, presence, …
+        var viewArrays: [MLXArray] = []
+    }
+
+    /// Token-mode views of the model being trained, in step order.
+    var tokenViews: [ExtraView] { def.architecture.views?.mode == .tokens ? def.architecture.extraViews : [] }
+
+    func viewBatch(_ cs: [Clip], _ episodes: [RLEpisode]) -> (ViewInputs, [MLXArray])? {
+        let views = tokenViews
+        guard !views.isEmpty else { return nil }
+        let T = length, B = cs.count
+        var inputs = ViewInputs(), arrays: [MLXArray] = []
+        for v in views {
+            let vb = v.size * v.size * 3
+            var data = Data(count: B * T * vb)
+            var present = [Float](repeating: 0, count: B * T)
+            data.withUnsafeMutableBytes { dst in
+                for (b, c) in cs.enumerated() {
+                    let ep = episodes[c.episode]
+                    guard let src = ep.viewFrames[v.id], ep.meta.viewSizes?[v.id] == v.size, let pres = ep.viewPresent[v.id] else { continue }
+                    let n = ep.meta.steps
+                    src.withUnsafeBytes { sp in
+                        for t in 0 ..< T {
+                            let i = min(c.start + t, n - 1)
+                            (dst.baseAddress! + (b * T + t) * vb).copyMemory(from: sp.baseAddress! + i * vb, byteCount: vb)
+                            present[b * T + t] = pres[i] ? 1 : 0
+                        }
+                    }
+                }
+            }
+            let f = MLXArray(data, [B, T, v.size, v.size, 3], dtype: .uint8), p = MLXArray(present, [B, T])
+            inputs.frames[v.id] = f; inputs.present[v.id] = p
+            arrays += [f, p]
+        }
+        return (inputs, arrays)
     }
 
     func makeBatch(_ cs: [Clip], _ episodes: [RLEpisode]) -> Batch {
@@ -201,10 +238,12 @@ public final class RLTrainer: @unchecked Sendable {
         }
         let B = cs.count
         let anyInputs = pres.contains(true)
+        let vb = viewBatch(cs, episodes)
         return Batch(frames: MLXArray(frames, [B, T, S, S, 3], dtype: .uint8), actions: MLXArray(acts, [B, T, slots]),
                      keep: MLXArray(keep, [B, T]), text: MLXArray.zeros([B, T, def.architecture.textEmbeddingDim]),
                      present: MLXArray.zeros([B, T], dtype: .bool),
-                     obs: anyInputs ? ObservationInputs(values: MLXArray(vals, [B, T, K]), slots: MLXArray(ids, [B, T, K]), present: MLXArray(pres, [B, T, K])) : nil)
+                     obs: anyInputs ? ObservationInputs(values: MLXArray(vals, [B, T, K]), slots: MLXArray(ids, [B, T, K]), present: MLXArray(pres, [B, T, K])) : nil,
+                     views: vb?.0, viewArrays: vb?.1 ?? [])
     }
 
     static func headRate(_ hp: RLHyperparameters) -> Double { max(hp.learningRate * 10, 3e-4) }
@@ -296,11 +335,11 @@ public final class RLTrainer: @unchecked Sendable {
         var values = oldLogp, refLogp = oldLogp
         for chunk in stride(from: 0, to: cs.count, by: batch).map({ Array(cs[$0 ..< min(cs.count, $0 + batch)]) }) {
             let b = makeBatch(chunk, episodes)
-            let (logits, v) = compute.forwardWithValues(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, observations: b.obs)
+            let (logits, v) = compute.forwardWithValues(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, observations: b.obs, views: b.views)
             let (lp, _) = Self.logProbAndEntropy(logits, actions: b.actions, space: space)
             var rp: MLXArray?
             if let ref = reference {
-                let rl = ref(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, observations: b.obs)
+                let rl = ref(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, observations: b.obs, views: b.views)
                 rp = Self.logProbAndEntropy(rl, actions: b.actions, space: space).0
             }
             eval(lp, v)
@@ -331,10 +370,19 @@ public final class RLTrainer: @unchecked Sendable {
 
         // 3. PPO passes.
         let clipRange = Float(hp.clip)
+        let views = tokenViews
         let lossFn = valueAndGrad(model: compute) { (m: PolicyModel, x: [MLXArray]) -> [MLXArray] in
-            // x: frames, actions, keep, text, present, mask, adv, ret, oldLogp, oldValue, refLogp, warm, [obs values, slots, present]
-            let obs = x.count > 12 ? ObservationInputs(values: x[12], slots: x[13], present: x[14]) : nil
-            let (logits, v) = m.forwardWithValues(frames: x[0], actionsIn: x[1], text: x[3], textPresent: x[4], historyKeep: x[2], observations: obs)
+            // x: frames, actions, keep, text, present, mask, adv, ret, oldLogp, oldValue, refLogp, warm,
+            //    [view frames, view presence]×views, [obs values, slots, present]
+            var vi: ViewInputs?
+            if !views.isEmpty {
+                var inp = ViewInputs()
+                for (j, v) in views.enumerated() { inp.frames[v.id] = x[12 + 2 * j]; inp.present[v.id] = x[13 + 2 * j] }
+                vi = inp
+            }
+            let o0 = 12 + 2 * views.count
+            let obs = x.count > o0 ? ObservationInputs(values: x[o0], slots: x[o0 + 1], present: x[o0 + 2]) : nil
+            let (logits, v) = m.forwardWithValues(frames: x[0], actionsIn: x[1], text: x[3], textPresent: x[4], historyKeep: x[2], observations: obs, views: vi)
             let (lp, ent) = Self.logProbAndEntropy(logits, actions: x[1], space: space)
             let mask = x[5]
             // clamped so a big change can never overflow (PPO clips it to 1 ± ε anyway)
@@ -376,13 +424,16 @@ public final class RLTrainer: @unchecked Sendable {
                 }
                 var inputs = [b.frames, b.actions, b.keep, b.text, b.present, MLXArray(mask, [B, T]), MLXArray(a, [B, T]), MLXArray(rt, [B, T]),
                               MLXArray(olp, [B, T]), MLXArray(ov, [B, T]), MLXArray(reference == nil ? olp : rlp, [B, T]), MLXArray(Float(warmup ? 1 : 0))]
+                inputs += b.viewArrays
                 if let o = b.obs { inputs += [o.values, o.slots, o.present] }
                 let (outs, grads) = lossFn(compute, inputs)
                 // New parts (input encoder, value head) and the rest each get their own optimizer;
                 // while the value head warms up, nothing else moves.
                 let flat = grads.flattened()
-                let heads = flat.filter { warmup ? $0.0.hasPrefix("rl_value") : $0.0.hasPrefix("rl_") }
-                let rest = warmup ? [] : flat.filter { !$0.0.hasPrefix("rl_") }
+                // (camera views are new parts too: they learn at the heads' rate)
+                func isNew(_ k: String) -> Bool { k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") }
+                let heads = flat.filter { warmup ? $0.0.hasPrefix("rl_value") : isNew($0.0) }
+                let rest = warmup ? [] : flat.filter { !isNew($0.0) }
                 var pending: [MLXArray] = []
                 if !heads.isEmpty {
                     pending.append(headOpt.update(master: master, compute: compute, gradients: ModuleParameters.unflattened(heads), clip: Float(hp.gradientClip)))
