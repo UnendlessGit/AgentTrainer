@@ -26,8 +26,7 @@ struct ReinforceView: View {
                 ScrollView {
                     VStack(spacing: 24) {
                         chartPanel
-                        windowsPanel
-                        GameConnectionPanel(app: app, active: mine)
+                        GameConnectionPanel(app: app, active: mine, model: entry)
                     }
                     .padding(.bottom, 32)
                 }
@@ -118,7 +117,7 @@ struct ReinforceView: View {
         if app.training.isActive { return "A model is training on recordings. Wait for it or stop it first." }
         if app.runner.isRunning { return "Stop the AI in the Run tab first: training plays in the same window." }
         if !canStart { return "Download the Pixel2Play weights in Models first." }
-        return "Plays in the main window and learns from the game's rewards (\(app.settings.stored.rlHotkey.display))"
+        return "Plays in the Run tab's window and learns from the game's rewards (\(app.settings.stored.rlHotkey.display))"
     }
 
     private var stateLabel: String {
@@ -127,7 +126,7 @@ struct ReinforceView: View {
     }
 
     private var subtitle: String {
-        let target = app.runner.selectedTarget.map { "Plays in \($0.info.appName ?? $0.info.title ?? "the selected window")" } ?? "Choose the game's window below"
+        let target = app.runner.selectedTarget.map { "Plays in \($0.info.appName ?? $0.info.title ?? "the selected window")" } ?? "Choose the game's window in the Run tab"
         let start = entry.definition.activeCheckpoint.map { "starts from \(CheckpointsCard.label($0, url: entry.url))" } ?? (entry.checkpoints.isEmpty ? "starts from \(entry.definition.initialization == .blank ? "scratch" : "Pixel2Play")" : "starts from the newest checkpoint")
         return "\(target) · \(start)"
     }
@@ -253,22 +252,6 @@ struct ReinforceView: View {
         Text(s).font(Theme.font(13)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: Windows
-
-    /// The same window picker as Record and Run (shared): click = main window, right-click = numbers.
-    private var windowsPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                SectionLabel("Where it plays")
-                Spacer()
-                Button { Task { await app.windows.refresh() } } label: { Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .semibold)) }
-                    .buttonStyle(.atQuiet).help("Refresh").disabled(rl.isActive)
-            }
-            TargetGrid(windows: app.windows, modelNumbers: Set(entry.definition.architecture.extraViews.map(\.number)), disabled: rl.isActive)
-        }
-        .task { if app.windows.targets.isEmpty { await app.windows.refresh() } }
-    }
-
     // MARK: Side column
 
     /// The same "This Mac" card as Behaviour Training, plus how fast the model is deciding.
@@ -312,16 +295,32 @@ struct ReinforceView: View {
 struct GameConnectionPanel: View {
     let app: AppModel
     let active: Bool
+    var model: ModelEntry? = nil
 
     var body: some View {
         let env = app.reinforce.env
-        Panel {
+        return Panel {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Game").font(Theme.font(14, .semibold))
+                HStack {
+                    Text("Game").font(Theme.font(14, .semibold))
+                    Spacer()
+                    Button("Change window") { app.tab = .run }.buttonStyle(.atQuiet)
+                        .help("RL Training plays in the window chosen in the Run tab (and watches its numbered extra windows)")
+                }
                 HStack(spacing: 10) {
-                    Image(systemName: "macwindow").foregroundStyle(Theme.text2)
-                    Text(app.runner.selectedTarget.map { $0.info.appName ?? $0.info.title ?? "Window" } ?? "No window chosen")
+                    WindowNumberBadge(label: "MAIN", isMain: true, size: 20)
+                    Text(app.runner.selectedTarget.map { $0.info.appName ?? $0.info.title ?? "Window" } ?? "No window chosen in the Run tab")
                         .font(Theme.font(13.5, .medium)).lineLimit(1)
+                        .foregroundStyle(app.runner.selectedTarget == nil ? Theme.warning : Theme.text)
+                }
+                // the extra windows this model watches (numbers given in the Run tab)
+                ForEach(model?.definition.architecture.extraViews ?? []) { v in
+                    let t = app.windows.target(number: v.number)
+                    HStack(spacing: 10) {
+                        WindowNumberBadge(label: "\(v.number)", size: 20, warning: t == nil)
+                        Text(t.map { "\(v.name) · \($0.name)" } ?? "\(v.name) · no window has number \(v.number): right-click one in the Run tab")
+                            .font(Theme.font(13)).lineLimit(1).foregroundStyle(t == nil ? Theme.warning : Theme.text2)
+                    }
                 }
                 if active {
                     HStack(spacing: 8) {
@@ -344,6 +343,7 @@ struct GameConnectionPanel: View {
                 }
             }
         }
+        .task { if app.windows.targets.isEmpty { await app.windows.refresh() } }
     }
 
     func connection(_ s: RLCollector.Status) -> String {

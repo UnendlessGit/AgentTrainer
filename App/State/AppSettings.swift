@@ -87,6 +87,9 @@ struct StoredSettings: Codable {
     var showsCursor = true
     var input = InputCaptureOptions()
     var countdownSeconds = 3
+    /// Seconds at the start and end of each new recording left out of training (not deleted).
+    var trimStartSeconds = 0.0
+    var trimEndSeconds = 0.0
     var mlxMemoryLimitGB = 24.0
     var inferenceQuantized = false
     var pauseOnHumanInput = true

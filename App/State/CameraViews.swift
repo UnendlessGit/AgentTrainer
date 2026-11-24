@@ -48,15 +48,24 @@ final class WindowSelection {
         d.set(try? JSONEncoder().encode(numbered), forKey: "windowNumbers")
     }
 
-    func refresh() async {
-        loading = true
-        defer { loading = false }
+    /// Reloads the list. Thumbnails are made for new windows (all of them with `allThumbnails`).
+    func refresh(allThumbnails: Bool = true) async {
+        guard !refreshing else { return }
+        refreshing = true
+        loading = targets.isEmpty
+        defer { refreshing = false; loading = false }
         do {
             let r = try await CaptureTargets.load()
-            targets = r.targets; ownApps = r.ownApps
+            let known = Set(targets.map(\.id))
+            if r.targets.map(\.id) != targets.map(\.id) || r.targets.map(\.name) != targets.map(\.name) {
+                withAnimation(Theme.snappy) { targets = r.targets }
+            }
+            ownApps = r.ownApps
             if mainTarget == nil, let first = targets.first(where: { !$0.isDisplay }) ?? targets.first { main = WindowRef(first) }
             errorMessage = nil
-            for t in targets.prefix(24) {
+            let alive = Set(targets.map(\.id))
+            for id in thumbnails.keys where !alive.contains(id) { thumbnails[id] = nil }
+            for t in targets.prefix(24) where allThumbnails || !known.contains(t.id) || thumbnails[t.id] == nil {
                 if let img = await CaptureTargets.thumbnail(t, own: ownApps, maxWidth: 360) {
                     thumbnails[t.id] = NSImage(cgImage: img, size: .init(width: img.width, height: img.height))
                 }
@@ -64,6 +73,64 @@ final class WindowSelection {
         } catch {
             errorMessage = "Couldn't list windows and displays. Check Screen Recording permission in Settings. (\(error.localizedDescription))"
         }
+    }
+
+    // MARK: Watching for windows
+
+    private var refreshing = false
+    private var watchers = 0
+    private var watchTimer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var lastSignature: [String] = []
+    private var lastThumbnails = Date.distantPast
+
+    /// Keeps the list current while a window picker is on screen: a cheap check of the on-screen
+    /// windows about once a second (and right away when an app launches or quits, or the Space
+    /// changes); the list is only reloaded when a window appeared, closed or was renamed.
+    func startWatching() {
+        watchers += 1
+        guard watchers == 1 else { return }
+        lastSignature = Self.signature()
+        Task { await refresh() }
+        lastThumbnails = Date()
+        watchTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.check() } }
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didHideApplicationNotification] {
+            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                // apps open their first window a moment after launching
+                MainActor.assumeIsolated { self?.check() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { MainActor.assumeIsolated { self?.check() } }
+            })
+        }
+    }
+
+    func stopWatching() {
+        watchers = max(0, watchers - 1)
+        guard watchers == 0 else { return }
+        watchTimer?.invalidate(); watchTimer = nil
+        for o in observers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        observers = []
+    }
+
+    private func check() {
+        let sig = Self.signature()
+        let stale = Date().timeIntervalSince(lastThumbnails) > 10
+        guard sig != lastSignature || stale else { return }
+        let changed = sig != lastSignature
+        lastSignature = sig
+        if stale { lastThumbnails = Date() }
+        Task { await refresh(allThumbnails: stale && !changed) }
+    }
+
+    /// The on-screen app windows (id + title), in a fixed order. About a millisecond to read.
+    static func signature() -> [String] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap { w -> String? in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let id = w[kCGWindowNumber as String] as? Int,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat], (b["Width"] ?? 0) >= 120, (b["Height"] ?? 0) >= 90 else { return nil }
+            return "\(id)|\(w[kCGWindowName as String] as? String ?? "")"
+        }.sorted()
     }
 
     // MARK: Main

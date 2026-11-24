@@ -207,14 +207,29 @@ final class RecorderController {
         library.refresh()
     }
 
+    /// Trim start / end: marks the first and last seconds "left out of training" in the recording's
+    /// annotations. Nothing is cut: the video stays whole, and the Library can change or remove it.
+    func applyTrim(to url: URL) {
+        let head = max(0, settings.stored.trimStartSeconds), tail = max(0, settings.stored.trimEndSeconds)
+        guard head > 0 || tail > 0, let meta = try? RecordingIO.readMeta(url) else { return }
+        let d = meta.duration
+        guard d > 0 else { return }
+        var ann = RecordingIO.readAnnotations(url)
+        if head > 0 { ann.excluded.append(TimeRange(start: 0, end: min(head, d))) }
+        if tail > 0 { ann.excluded.append(TimeRange(start: max(0, d - tail), end: d + 1)) }
+        try? RecordingIO.writeAnnotations(ann, to: url)
+    }
+
     func stop() async {
         guard phase == .recording, let s = session else { return }
         phase = .saving
         statsTimer?.invalidate()
         hud.hide()
         do {
-            lastSaved = try await s.stop()
+            let url = try await s.stop()
+            lastSaved = url
             stats = s.stats
+            applyTrim(to: url)
         } catch {
             errorMessage = "Saving failed: \(error.localizedDescription)"
         }

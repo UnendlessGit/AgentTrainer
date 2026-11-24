@@ -60,7 +60,11 @@ Behaviour Training, Run and RL Training.
   to 4 works everywhere, with no model needed.
 - **Tiles:** MAIN or a big number badge in the middle. A number the current model doesn't use is
   dimmed; numbers the model needs that have no window get a warning under the grid. RL Training
-  has its own grid ("Where it plays").
+  plays in the Run tab's window ("Change window"); its Game panel lists the extra windows the model
+  watches.
+- **The window list updates itself** while a picker is on screen: a ~2 ms CGWindowList check every
+  second (and on app launch/quit/Space change) reloads only when windows appear, close or are
+  renamed. Thumbnails: new windows at once, all every 10 s. There are no refresh buttons.
 - **Models › Vision & language › Extra windows:** each view has a number badge with a menu.
   "Add" takes the next free number.
 - **Memory:** windows are remembered by window id, then app, title and position.

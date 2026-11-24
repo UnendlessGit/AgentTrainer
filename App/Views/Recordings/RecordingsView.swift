@@ -3,6 +3,7 @@ import ATCore
 import SwiftUI
 
 struct RecordingsView: View {
+    static func trimText(_ v: Double) -> String { v == 0 ? "off" : v == v.rounded() ? "\(Int(v)) s" : String(format: "%.1f s", v) }
     @Bindable var app: AppModel
 
     var body: some View {
@@ -35,6 +36,11 @@ struct RecordingsView: View {
                             TextField("Automatic", text: $rec.name)
                                 .textFieldStyle(.plain).multilineTextAlignment(.trailing).font(Theme.font(14)).frame(maxWidth: 220)
                         }
+                    }
+                    .disabled(rec.isBusy)
+                    Rows(title: "Trim", footer: "Leaves the first and last seconds of each new recording out of training, e.g. switching to the game and pressing the stop shortcut. Nothing is cut: the video stays whole, and you can change or remove the trim later in the Library under Left out of training.") {
+                        LabeledSlider(title: "Trim start", value: $settings.stored.trimStartSeconds, range: 0 ... 10, step: 0.5, format: Self.trimText)
+                        LabeledSlider(title: "Trim end", value: $settings.stored.trimEndSeconds, range: 0 ... 10, step: 0.5, format: Self.trimText)
                     }
                     .disabled(rec.isBusy)
                     Rows(title: "Input", footer: "Only events while the recorded window is in front are kept when that option is on.") {
@@ -208,18 +214,7 @@ struct RecordingsView: View {
     func targets(_ rec: RecorderController) -> some View {
         @Bindable var rec = rec
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                SectionLabel("What to record")
-                Spacer()
-                Button { Task { await rec.refreshTargets() } } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .semibold))
-                        .rotationEffect(.degrees(rec.loadingTargets ? 360 : 0))
-                        .animation(rec.loadingTargets ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default, value: rec.loadingTargets)
-                }
-                .buttonStyle(.atQuiet)
-                .help("Refresh the list")
-                .disabled(rec.isBusy)
-            }
+            SectionLabel("What to record")
             VStack(spacing: 4) {
                 ForEach(rec.targets) { t in
                     let on = rec.selectedTargetID == t.id
@@ -253,11 +248,13 @@ struct RecordingsView: View {
                         .font(Theme.font(12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 4)
                 }
                 if rec.targets.isEmpty && !rec.loadingTargets {
-                    Text("No windows found. Open the game or app, then refresh.").font(Theme.font(13)).foregroundStyle(Theme.muted).padding(10)
+                    Text("No windows yet. Open the game or app: it shows up here by itself.").font(Theme.font(13)).foregroundStyle(Theme.muted).padding(10)
                 }
             }
             .disabled(rec.isBusy)
         }
+        .onAppear { rec.windows.startWatching() }
+        .onDisappear { rec.windows.stopWatching() }
     }
 }
 
@@ -303,7 +300,7 @@ struct TargetGrid: View {
         let targets = windows.targets
         VStack(alignment: .leading, spacing: 10) {
             if targets.isEmpty {
-                Text("No windows found yet. Open the game or app, then press Refresh.").font(Theme.font(13)).foregroundStyle(Theme.muted)
+                Text("No windows yet. Open the game or app: it shows up here by itself.").font(Theme.font(13)).foregroundStyle(Theme.muted)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 14)], spacing: 14) {
                     ForEach(targets) { t in tile(t) }
@@ -311,6 +308,8 @@ struct TargetGrid: View {
                 footer
             }
         }
+        .onAppear { windows.startWatching() }
+        .onDisappear { windows.stopWatching() }
     }
 
     private func tile(_ t: CaptureTarget) -> some View {

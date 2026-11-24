@@ -345,8 +345,10 @@ struct AnnotationEditor: View {
                     Text("Mark menus, loading screens or mistakes so the model doesn't learn them.").font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(annotations.excluded) { r in
-                    HStack {
-                        Text("\(r.start.durationText) – \(r.end.durationText)").font(Theme.font(13)).monospacedDigit()
+                    let d = recording.meta.duration
+                    HStack(spacing: 8) {
+                        Text("\(r.start.durationText) – \(min(r.end, d).durationText)").font(Theme.font(13)).monospacedDigit()
+                        if r.start <= 0.001 { Pill(text: "Trim start", color: Theme.text2) } else if r.end >= d - 0.001 { Pill(text: "Trim end", color: Theme.text2) }
                         Spacer()
                         Button { withAnimation(Theme.spring) { annotations.excluded.removeAll { $0.id == r.id } } } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }.buttonStyle(.atQuiet)
                     }

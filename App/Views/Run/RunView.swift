@@ -16,12 +16,7 @@ struct RunView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                SectionLabel("What to control")
-                                Spacer()
-                                Button { Task { await run.refreshTargets() } } label: { Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .semibold)) }
-                                    .buttonStyle(.atQuiet).help("Refresh").disabled(run.isRunning)
-                            }
+                            SectionLabel("What to control")
                             TargetGrid(windows: app.windows, modelNumbers: run.selectedModel.map { Set($0.definition.architecture.extraViews.map(\.number)) }, disabled: run.isRunning)
                         }
                         if run.selectedModel?.definition.usesInstructions == true { instruction }
