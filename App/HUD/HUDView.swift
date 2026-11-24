@@ -15,13 +15,20 @@ struct HUDView: View {
     private var right: Bool { model.options.corner == .bottomRight || model.options.corner == .topRight }
 
     /// Fixed panel size: the HUD grows inside it towards its corner, so the window never jumps.
-    /// RL Training stacks its stats above the keys and mouse, so its panel is taller.
-    static func panelSize(scale s: CGFloat, mode: HUDModel.Mode = .run) -> CGSize {
-        CGSize(width: 680 * s, height: (mode == .rl ? 440 : 280) * s)
+    /// RL Training stacks its stats above the keys and mouse; Run's AI view (and inside view) gets
+    /// its own row above them.
+    static func panelSize(scale s: CGFloat, mode: HUDModel.Mode = .run, options o: HUDOptions = HUDOptions()) -> CGSize {
+        if mode == .rl { return CGSize(width: 680 * s, height: 440 * s) }
+        guard mode == .run, o.vision || o.inside.enabled else { return CGSize(width: 680 * s, height: 280 * s) }
+        let vs = o.vision ? o.visionSize.points : 0
+        let inside = o.inside.enabled
+        let width = vs + (inside && (o.inside.intents || o.inside.memory) ? 330 : 0) + (inside && o.inside.mindMap ? 150 : 0) + 120
+        let rowHeight = max(vs + 34, inside ? (o.inside.intents ? 120 : 0) + (o.inside.memory ? 70 : 0) + 20 : 0, inside && o.inside.mindMap ? 170 : 0)
+        return CGSize(width: max(680, width) * s, height: (270 + rowHeight) * s)
     }
 
     var body: some View {
-        let size = Self.panelSize(scale: s, mode: model.mode)
+        let size = Self.panelSize(scale: s, mode: model.mode, options: model.options)
         Group {
             if model.mode == .rl {
                 RLHUDView(model: model, right: right)
@@ -58,8 +65,8 @@ struct HUDView: View {
                     .frame(maxWidth: 380 * s, alignment: right ? .trailing : .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if isRun, model.options.vision || model.options.inside.enabled { visionRow }
             HStack(alignment: .bottom, spacing: 16 * s) {
-                if isRun, model.options.vision, let v = model.vision { vision(v) }
                 if isRun, model.options.vision, !model.views.isEmpty { ViewThumbs(views: model.views, scale: s) }
                 if model.options.keyboard {
                     KeyboardHUD(seen: model.seen, pressed: model.snapshot.keys, unit: 22 * s, fill: fill, ink: ink,
@@ -68,6 +75,50 @@ struct HUDView: View {
                 }
                 if model.options.mouse {
                     MouseHUD(velocity: model.snapshot.velocity, buttons: model.snapshot.buttons, scroll: model.snapshot.scroll, fill: fill, scale: s)
+                }
+            }
+        }
+    }
+
+    /// What the model sees (bigger now), and with the inside view: the heatmap over it, what it's
+    /// about to do, what it remembers and where it is on its mind map.
+    private var visionRow: some View {
+        let o = model.options, ins = o.inside
+        let state = ins.enabled ? model.inside : nil
+        let vs = o.visionSize.points * s
+        return HStack(alignment: .top, spacing: 14 * s) {
+            if o.vision {
+                VStack(alignment: .leading, spacing: 5 * s) {
+                    AIViewWithHeat(image: state?.image ?? model.vision, heat: state?.heat, actionHeats: state?.actionHeats ?? [], grid: state?.grid ?? 0,
+                                   mode: ins.enabled ? ins.heatmap : .off, opacity: ins.heatOpacity, size: vs, corner: 10 * s)
+                    if ins.enabled, ins.heatmap != .off {
+                        HeatLegend(mode: ins.heatmap, actionHeats: state?.actionHeats ?? [], scale: s).frame(width: vs, alignment: .leading)
+                    } else {
+                        Text(model.visionCaption).font(.system(size: 10 * s, design: .monospaced)).foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+            if ins.enabled {
+                if let st = state {
+                    if ins.intents || ins.memory {
+                        VStack(alignment: .leading, spacing: 12 * s) {
+                            if ins.intents { IntentPanel(keys: st.keys, pointer: st.pointer, mouse: st.mouse, confidence: st.confidence, scale: s) }
+                            if ins.memory, !st.memory.isEmpty {
+                                MemoryStrip(memory: st.memory, rate: model.stepRate, peakImage: st.peakImage, peakSecondsAgo: st.peakSecondsAgo, scale: s, width: 230)
+                            }
+                        }
+                    }
+                    if ins.mindMap {
+                        if let map = model.mindMap {
+                            MindMapView(map: map, dot: st.dot, trail: st.trail, size: 128, scale: s)
+                        } else {
+                            Text("No mind map yet\nBuild it in the Run tab").font(.system(size: 10 * s)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+                                .frame(width: 128 * s, height: 128 * s)
+                                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10 * s, style: .continuous))
+                        }
+                    }
+                } else {
+                    Label("Looking inside…", systemImage: "sparkles").font(Theme.font(12 * s)).foregroundStyle(Theme.muted)
                 }
             }
         }
@@ -103,15 +154,7 @@ struct HUDView: View {
         }
     }
 
-    private func vision(_ v: CGImage) -> some View {
-        VStack(spacing: 5 * s) {
-            Image(decorative: v, scale: 1).interpolation(.none).resizable()
-                .frame(width: 78 * s, height: 78 * s)
-                .clipShape(RoundedRectangle(cornerRadius: 9 * s, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9 * s, style: .continuous).strokeBorder(Theme.hairlineStrong))
-            Text(model.visionCaption).font(.system(size: 10 * s, design: .monospaced)).foregroundStyle(Theme.muted)
-        }
-    }
+
 }
 
 /// Small labelled pictures of what each extra camera view feeds the model.

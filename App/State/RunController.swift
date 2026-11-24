@@ -64,7 +64,35 @@ final class RunController {
     }
     /// What each camera view last fed the model (view id → picture), for the HUD.
     var viewImages: [String: CGImage] = [:]
-    var prefs: RunPreferences { didSet { if let d = try? JSONEncoder().encode(prefs) { UserDefaults.standard.set(d, forKey: "runPrefs") } } }
+    var prefs: RunPreferences {
+        didSet {
+            if let d = try? JSONEncoder().encode(prefs) { UserDefaults.standard.set(d, forKey: "runPrefs") }
+            // HUD and inside-view changes apply to a running model right away
+            if isRunning, prefs.hud != oldValue.hud {
+                hud.model.options = prefs.hud
+                if prefs.hud.inside != oldValue.hud.inside, let url = runningModelURL {
+                    let s = insightSettings(modelURL: url)
+                    if s.mindMap != nil || !prefs.hud.inside.mindMap { hud.model.mindMap = s.mindMap }
+                    if !prefs.hud.inside.enabled { hud.model.inside = nil }
+                    runtime?.setInsight(prefs.hud.inside.enabled ? s : nil)
+                }
+            }
+        }
+    }
+    /// The running model's package (for its mind map).
+    private var runningModelURL: URL?
+
+    /// The inside view's settings for the runtime, from the Run HUD options.
+    func insightSettings(modelURL: URL) -> InsightSettings {
+        let o = prefs.hud.inside
+        var s = InsightSettings()
+        s.heatmap = o.heatmap
+        s.intents = o.intents
+        s.memory = o.memory
+        s.mindMap = o.mindMap ? MindMap.load(model: modelURL) : nil
+        s.updatesPerSecond = o.rate.perSecond
+        return s
+    }
     var instruction = ""
     var appliedInstruction: String?
     var isRunning = false
@@ -124,6 +152,7 @@ final class RunController {
             var o = runtimeOptions(target: target)
             o.humanInputAsHistory = prefs.correctionsAsHistory
             o.views = windows.feedViews(for: def)
+            if prefs.hud.inside.enabled { o.insight = insightSettings(modelURL: entry.url) }
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
             // A model trained in a game reads the game's data bar: its inputs, and the bar blacked out.
             if let r = def.reinforcement {
@@ -139,6 +168,15 @@ final class RunController {
             rt.onVision = { [weak self] img in DispatchQueue.main.async { MainActor.assumeIsolated { self?.visionImage = img } } }
             viewImages = [:]
             rt.onViews = { [weak self] imgs in DispatchQueue.main.async { MainActor.assumeIsolated { self?.viewImages = imgs } } }
+            runningModelURL = entry.url
+            rt.onInsight = { [weak self] f in
+                DispatchQueue.main.async { MainActor.assumeIsolated {
+                    guard let self, self.prefs.hud.inside.enabled else { return }
+                    var st = self.hud.model.inside ?? InsideState()
+                    st.absorb(f)
+                    self.hud.model.inside = st
+                } }
+            }
             rt.onStop = { [weak self] reason in MainActor.assumeIsolated { if let reason { self?.errorMessage = reason }; self?.stop() } }
             if def.usesInstructions || def.architecture.usesDecoderMemory { prepareEncoder() }
             rt.encoder = encoder
@@ -152,6 +190,8 @@ final class RunController {
             isRunning = true
             savedCorrections = 0
             if prefs.saveCorrections { await startCorrections(target: target, model: def) }
+            hud.model.mindMap = prefs.hud.inside.mindMap ? MindMap.load(model: entry.url) : nil
+            hud.model.stepRate = def.architecture.stepRateHz
             hud.show(mode: .run, options: prefs.hud, on: target.frame) { [weak self] in
                 guard let self, let rt = self.runtime else { return }
                 self.hud.model.push(rt.output.snapshot)

@@ -10,6 +10,8 @@ public struct StepResult: Sendable {
     public let classes: [Int32]
     /// Per-slot logits (only when requested; used for parity checks and diagnostics).
     public let logits: [[Float]]?
+    /// The inside view (only when requested).
+    public var insight: Insight? = nil
 }
 
 /// Streams a `PolicyModel` one timestep at a time with a fixed-size KV cache that holds the last
@@ -30,14 +32,18 @@ public final class PolicyStepper {
     public var rebaseThreshold = 1 << 20
 
     private let layout: PolicyLayout
-    private let tps: Int
-    private let capacityBlocks: Int
+    let tps: Int
+    let capacityBlocks: Int
     private let capacity: Int
-    private var keys: [MLXArray]
-    private var values: [MLXArray]
+    var keys: [MLXArray]
+    var values: [MLXArray]
+    /// Step index whose tokens each cache block holds (-1 = empty), for the inside view's memory.
+    var blockStep: [Int]
+    /// This step's chosen action (`[1, slots]`), for the inside view.
+    var lastChosen: MLXArray
     private var slotPos: [Int32]
     private var slotValid: [Bool]
-    private var stepIndex = 0
+    private(set) var stepIndex = 0
     private var positionShift = 0
     private var previous: MLXArray
     private var language: LanguageInputs?
@@ -49,6 +55,22 @@ public final class PolicyStepper {
         let m = model
         return compile { a in [m.imageTokens(a[0])] }
     }()
+
+    /// The stem alone (`[1, s, s, C]` features), for the inside view's heatmaps.
+    lazy var compiledStem: ([MLXArray]) -> [MLXArray] = {
+        let m = model
+        return compile { a in [m.vision.stem(m.normalize(a[0]))] }
+    }()
+
+    /// The inside view's gradient passes, compiled once (shapes are fixed every step).
+    lazy var compiledDecisionGrad: ([MLXArray]) -> [MLXArray] = compile { [unowned self] a in
+        let chosen = a[7]
+        return [grad { (f: MLXArray) -> MLXArray in self.chosenLogProb(self.pass([f] + Array(a.dropFirst())), chosen: chosen) }(a[0])]
+    }
+    lazy var compiledActionGrad: ([MLXArray]) -> [MLXArray] = compile { [unowned self] a in
+        let w = Array(a.suffix(5)), rest = Array(a.dropFirst().dropLast(5))
+        return [grad { (f: MLXArray) -> MLXArray in self.score(self.pass([f] + rest), w) }(a[0])]
+    }
 
     /// One compiled token function per extra camera view (fixed shapes).
     private var compiledViews: [String: ([MLXArray]) -> [MLXArray]] = [:]
@@ -139,12 +161,15 @@ public final class PolicyStepper {
         slotPos = Array(repeating: 0, count: cap)
         slotValid = Array(repeating: false, count: slotPos.count)
         previous = MLXArray.zeros([1, model.actions.slotCount], dtype: .int32)
+        blockStep = Array(repeating: -1, count: blocks)
+        lastChosen = MLXArray.zeros([1, model.actions.slotCount], dtype: .int32)
     }
 
     /// Clears temporal memory (new episode).
     public func reset() {
         for i in keys.indices { keys[i] = MLXArray.zeros(like: keys[i]); values[i] = MLXArray.zeros(like: values[i]) }
         slotValid = Array(repeating: false, count: slotValid.count)
+        blockStep = Array(repeating: -1, count: blockStep.count)
         stepIndex = 0
         positionShift = 0
         previous = MLXArray.zeros([1, model.actions.slotCount], dtype: .int32)
@@ -165,7 +190,7 @@ public final class PolicyStepper {
     ///   models trained in a game; nil = none.
     public func step(frame: MLXArray, text: [Float]?, previousAction: [Int32]? = nil, forced: [Int32]? = nil,
                      thinkingExtra: MLXArray? = nil, returnLogits: Bool = false, imageToken: MLXArray? = nil,
-                     observation: ObservationInputs? = nil, views: [String: MLXArray]? = nil) -> StepResult {
+                     observation: ObservationInputs? = nil, views: [String: MLXArray]? = nil, insight request: InsightRequest? = nil) -> StepResult {
         rebaseIfNeeded()
         let m = model
         let D = m.width, S = m.actions.slotCount
@@ -186,7 +211,16 @@ public final class PolicyStepper {
         // Tokens: actions(t-1) then [text, image, thinking, a_out](t).
         let act = useActionHistory ? m.actionEmbeddings(previous) + m.actionPos : (m.actionUnknown + m.actionPos).expandedDimensions(axis: 0)
         let txt = textTokenFor(text)
-        let img = (imageToken ?? compiledVision([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]).reshaped(1, 1, D)
+        // The inside view's heatmaps need the stem's feature grid: build the token from it.
+        var features: MLXArray?
+        let img: MLXArray
+        if imageToken == nil, request?.needsFeatures == true {
+            let (f, t) = featuresAndToken(frame)
+            features = f
+            img = t.reshaped(1, 1, D)
+        } else {
+            img = (imageToken ?? compiledVision([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]).reshaped(1, 1, D)
+        }
         var think = m.thinking.expandedDimensions(axis: 0)
         if let extra = thinkingExtra {
             let first = think[0..., 0 ..< 1, 0...] + extra.reshaped(1, 1, D).asType(think.dtype)
@@ -205,12 +239,16 @@ public final class PolicyStepper {
             // At t = 0 there is no previous step: its action tokens are placeholders nobody may read.
             slotValid[first + j] = !(stepIndex == 0 && j < S)
         }
+        blockStep[block] = stepIndex
         let qPos = MLXArray(Int32(blockStart) ..< Int32(blockStart + tps))
         let mask = compiledMask([qPos, MLXArray(slotPos), MLXArray(slotValid)])[0]
         let offset = MLXArray(Int32(blockStart))
 
+        let blockTokens = x
+        var queries: [MLXArray] = []
         for l in m.backbone.indices {
             let qkv = compiledQKV[l]([x, offset])
+            if request?.memory == true { queries.append(qkv[0][0..., 0..., (tps - 1) ..< tps, 0...]) }
             keys[l][0..., 0..., first ..< first + tps, 0...] = qkv[1]
             values[l][0..., 0..., first ..< first + tps, 0...] = qkv[2]
             x = compiledAttendFFN[l]([x, qkv[0], keys[l], values[l], mask])[0]
@@ -230,8 +268,13 @@ public final class PolicyStepper {
             eval(classes, keys, values)
             let c = canonical(classes.asArray(Int32.self))
             previous = MLXArray(c).reshaped(1, S)
+            var result = StepResult(classes: c, logits: nil)
+            if let request {
+                result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
+                                         aOutState: aOutState, lang: langTokens, chosen: c, frame: frame)
+            }
             stepIndex += 1
-            return StepResult(classes: c, logits: nil)
+            return result
         }
         var inputs: [MLXArray] = []
         var sampled: [MLXArray] = []
@@ -256,9 +299,27 @@ public final class PolicyStepper {
         if returnLogits { eval(classes, keys, values, allLogits) } else { eval(classes, keys, values) }
         let c = forced ?? canonical(classes.asArray(Int32.self))
         previous = MLXArray(c).reshaped(1, S)
+        var result = StepResult(classes: c, logits: returnLogits ? allLogits.map { $0.asArray(Float.self) } : nil)
+        if let request {
+            result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
+                                     aOutState: aOutState, lang: langTokens, chosen: c, frame: frame)
+        }
         stepIndex += 1
-        return StepResult(classes: c,
-                          logits: returnLogits ? allLogits.map { $0.asArray(Float.self) } : nil)
+        return result
+    }
+
+    private func insight(_ request: InsightRequest, inputs x: MLXArray, offset: MLXArray, mask: MLXArray, first: Int, features: MLXArray?,
+                         queries: [MLXArray], aOutState: MLXArray, lang: (summary: MLXArray?, memory: MLXArray, mask: MLXArray)?,
+                         chosen c: [Int32], frame: MLXArray) -> Insight {
+        let m = model
+        let S = m.actions.slotCount, D = m.width
+        lastChosen = MLXArray(c).reshaped(1, S)
+        // the step's tokens: actions(t-1), text, image, thinking (and views), a_out
+        let act = x[0..., 0 ..< S, 0...], txt = x[0..., S ..< S + 1, 0...]
+        let think = x[0..., (S + 2) ..< (x.dim(1) - 1), 0...], aOut = x[0..., (x.dim(1) - 1)..., 0...]
+        let ctx = InsightContext(act: act, txt: txt, think: think, aOut: aOut, offset: offset, mask: mask, first: first, features: features,
+                                 queries: queries, aOutState: aOutState.reshaped(1, D), memory: lang?.memory, memoryMask: lang?.mask)
+        return makeInsight(request, ctx, chosen: c, frame: frame)
     }
 
     /// Runs the (compiled) vision encoder on a frame and keeps the GPU clocked up between ticks.

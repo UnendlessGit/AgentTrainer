@@ -46,6 +46,8 @@ final class AppModel {
     let labels: LabelController
     /// The main window and numbered extra windows, shared by Record, Run and RL Training.
     let windows = WindowSelection()
+    /// Models' mind maps (inside view).
+    let mindMaps: MindMapController
     var tab: AppTab = .recordings
     var selectedModelID: UUID?
     /// Training tab: Behaviour Training (from recordings) or RL Training (from a game's rewards).
@@ -72,6 +74,7 @@ final class AppModel {
         recorder = RecorderController(settings: s, library: library)
         training = TrainingController(settings: s, models: models, library: library)
         runner = RunController(settings: s, models: models)
+        mindMaps = MindMapController(settings: s, models: models, training: training)
         reinforce = ReinforceController(settings: s, models: models, runner: runner)
         recorder.windows = windows
         runner.windows = windows

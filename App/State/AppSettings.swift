@@ -1,5 +1,6 @@
 import ATCore
 import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 import Observation
 
@@ -53,6 +54,64 @@ struct HUDOptions: Codable, Hashable {
     var scale = 1.0
     var opacity = 0.92
     var corner = HUDCorner.bottomRight
+    /// Size of "What the model sees" in the HUD.
+    var visionSize = VisionSize.medium
+    /// The model's inside view (Run).
+    var inside = InsideOptions()
+
+    enum VisionSize: String, Codable, CaseIterable {
+        case small, medium, large
+        var points: CGFloat { switch self { case .small: 96; case .medium: 160; case .large: 228 } }
+        var label: String { rawValue.capitalized }
+    }
+
+    init() {}
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let x = HUDOptions()
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? x.enabled
+        keyboard = (try? c.decode(Bool.self, forKey: .keyboard)) ?? x.keyboard
+        mouse = (try? c.decode(Bool.self, forKey: .mouse)) ?? x.mouse
+        vision = (try? c.decode(Bool.self, forKey: .vision)) ?? x.vision
+        stats = (try? c.decode(Bool.self, forKey: .stats)) ?? x.stats
+        scale = (try? c.decode(Double.self, forKey: .scale)) ?? x.scale
+        opacity = (try? c.decode(Double.self, forKey: .opacity)) ?? x.opacity
+        corner = (try? c.decode(HUDCorner.self, forKey: .corner)) ?? x.corner
+        visionSize = (try? c.decode(VisionSize.self, forKey: .visionSize)) ?? x.visionSize
+        inside = (try? c.decode(InsideOptions.self, forKey: .inside)) ?? x.inside
+    }
+}
+
+/// The model's inside view in the Run HUD.
+struct InsideOptions: Codable, Hashable {
+    var enabled = false
+    var heatmap = InsightHeatmapMode.decision
+    var intents = true
+    var memory = true
+    var mindMap = true
+    /// How strongly heatmaps are drawn over the AI's view.
+    var heatOpacity = 0.7
+    /// Updates per second (each costs a few ms of GPU time).
+    var rate = Rate.normal
+
+    enum Rate: String, Codable, CaseIterable {
+        case calm, normal, fast
+        var perSecond: Double { switch self { case .calm: 5; case .normal: 10; case .fast: 15 } }
+        var label: String { switch self { case .calm: "Calm"; case .normal: "Normal"; case .fast: "Fast" } }
+    }
+
+    init() {}
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let x = InsideOptions()
+        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? x.enabled
+        heatmap = (try? c.decode(InsightHeatmapMode.self, forKey: .heatmap)) ?? x.heatmap
+        intents = (try? c.decode(Bool.self, forKey: .intents)) ?? x.intents
+        memory = (try? c.decode(Bool.self, forKey: .memory)) ?? x.memory
+        mindMap = (try? c.decode(Bool.self, forKey: .mindMap)) ?? x.mindMap
+        heatOpacity = (try? c.decode(Double.self, forKey: .heatOpacity)) ?? x.heatOpacity
+        rate = (try? c.decode(Rate.self, forKey: .rate)) ?? x.rate
+    }
 }
 
 /// How Auto Label works, remembered between runs.

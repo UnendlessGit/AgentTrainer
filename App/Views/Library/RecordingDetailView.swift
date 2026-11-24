@@ -16,6 +16,8 @@ struct RecordingDetailView: View {
     @State private var comparison: ReplayInspector.Result?
     @State private var comparing = false
     @State private var compareError: String?
+    @State private var compareProgress = 0.0
+    @State private var comparedModel: URL?
     /// Recordings with extra windows play all of them together (nil without).
     @State private var multi: MultiViewPlayback?
 
@@ -153,7 +155,7 @@ struct RecordingDetailView: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Compare with a model").font(Theme.font(14, .semibold))
-                        Text(trained.isEmpty ? "Train a model first." : "Runs a model on the next 60 s from the playhead, with your real action history.")
+                        Text(trained.isEmpty ? "Train a model first." : "Runs a model on the next 60 s from the playhead with your real action history, and shows what it was thinking.")
                             .font(Theme.font(12)).foregroundStyle(Theme.muted)
                     }
                     Spacer()
@@ -163,10 +165,20 @@ struct RecordingDetailView: View {
                     .menuStyle(.button).buttonStyle(.atSmall).fixedSize()
                     .disabled(comparing || trained.isEmpty)
                 }
+                if comparing {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: compareProgress).tint(Theme.ai)
+                        Text("Running the model and looking inside it…").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                    }
+                }
                 if let e = compareError { Text(e).font(Theme.font(12)).foregroundStyle(Theme.warning) }
                 if let c = comparison {
                     Text(String(format: "From %@ the model chose exactly your keys %.0f%% of the time", c.start.durationText, c.keyAgreement * 100)).font(Theme.font(13)).foregroundStyle(Theme.text2)
                     KeyComparisonStrip(result: c).frame(height: 120).transition(.opacity)
+                    if !c.insights.isEmpty, let m = comparedModel {
+                        Divider().overlay(Theme.hairline)
+                        InsideInspector(result: c, currentTime: currentTime, modelURL: m, recording: recording.url)
+                    }
                 }
             }
         }
@@ -177,8 +189,14 @@ struct RecordingDetailView: View {
         comparing = true; compareError = nil
         defer { comparing = false }
         let url = m.url, rec = recording.url, start = currentTime
+        compareProgress = 0
         do {
-            comparison = try await Task.detached(priority: .userInitiated) { try ReplayInspector.compare(modelURL: url, recording: rec, from: start, seconds: 60) }.value
+            comparison = try await Task.detached(priority: .userInitiated) {
+                try ReplayInspector.compare(modelURL: url, recording: rec, from: start, seconds: 60, insight: true) { p in
+                    Task { @MainActor in compareProgress = p }
+                }
+            }.value
+            comparedModel = url
         } catch { compareError = error.localizedDescription }
     }
 

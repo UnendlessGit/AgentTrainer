@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await ViewsSelfTest.runIfRequested()
             await MultiViewSelfTest.runIfRequested()
             await WindowWatchSelfTest.runIfRequested(app: app)
+            await InsideSelfTest.runIfRequested(app: app)
         }
     }
 
@@ -245,6 +246,50 @@ enum HUDSnapshotter {
             for k in ["w", "a", "d", "space", "f", "s", "q", "up", "left"] { m.push(.init(keys: [k])) }
             m.push(.init(keys: ["w"], velocity: CGVector(dx: -300, dy: 0), scroll: CGVector(dx: 0, dy: 1)))
         }
+        // The inside view with made-up but realistic data (layout check).
+        func sampleInside(_ m: HUDModel, mode: InsightHeatmapMode) {
+            m.mode = .run
+            m.statusLine = "29.9 / 30 decisions/s · 12 ms"
+            m.options.visionSize = .large
+            m.options.inside.enabled = true
+            m.options.inside.heatmap = mode
+            let g = 12
+            func blob(_ cx: Double, _ cy: Double, _ r: Double) -> [Float] {
+                (0 ..< g * g).map { i in Float(exp(-(pow(Double(i % g) - cx, 2) + pow(Double(i / g) - cy, 2)) / (2 * r * r))) }
+            }
+            var px = [UInt8](repeating: 0, count: 192 * 192 * 3)
+            for y in 0 ..< 192 { for x in 0 ..< 192 {
+                let sky = y < 80, road = abs(x - 96) < (y - 60) / 2 && y > 80
+                let c: (UInt8, UInt8, UInt8) = sky ? (110, 160, 220) : road ? (70, 70, 78) : (70, 140, 70)
+                px[(y * 192 + x) * 3] = c.0; px[(y * 192 + x) * 3 + 1] = c.1; px[(y * 192 + x) * 3 + 2] = c.2
+            } }
+            let img = CGImage(width: 192, height: 192, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: 576, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGBitmapInfo(rawValue: 0), provider: CGDataProvider(data: Data(px) as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            var st = InsideState()
+            st.image = img; st.grid = g
+            st.heat = zip(blob(6, 5, 1.4), blob(8.5, 8, 1.2)).map { max($0, $1 * 0.7) }
+            st.actionHeats = [Insight.ActionHeat(id: "key:w", label: "W", values: blob(6, 4, 1.5)), Insight.ActionHeat(id: "key:d", label: "D", values: blob(9, 7, 1.2)),
+                              Insight.ActionHeat(id: "mouse", label: "Mouse →", values: blob(3, 8, 1.3))]
+            st.keys = [Insight.Likelihood(id: "w", label: "W", p: 0.94), Insight.Likelihood(id: "d", label: "D", p: 0.61), Insight.Likelihood(id: "shift", label: "Shift", p: 0.18)]
+            st.mouse = Insight.Mouse(x: 0.55, y: -0.15, spreadX: 0.18, spreadY: 0.1, absolute: false)
+            st.confidence = 0.78
+            st.memory = (0 ..< 300).map { i in Float(i == 0 ? 0.2 : i < 20 ? 0.02 : (i > 90 && i < 110) ? 0.012 : 0.0015) }
+            st.peakImage = img; st.peakSecondsAgo = 3.3
+            st.dot = CGPoint(x: 0.35, y: -0.2); st.trail = (0 ..< 20).map { CGPoint(x: 0.35 - Double($0) * 0.03, y: -0.2 + sin(Double($0) / 3) * 0.1) }.reversed()
+            m.inside = st
+            var rng = SystemRandomNumberGenerator()
+            let centers: [(Float, Float)] = [(-0.5, -0.3), (0.4, -0.2), (0.1, 0.6), (-0.6, 0.5), (0.7, 0.5)]
+            let pts = (0 ..< 900).map { i -> MindMap.Point in
+                let c = centers[i % centers.count]
+                return MindMap.Point(x: c.0 + Float.random(in: -0.25 ... 0.25, using: &rng), y: c.1 + Float.random(in: -0.2 ... 0.2, using: &rng), label: i % centers.count)
+            }
+            m.mindMap = MindMap(mean: [], axes: [], center: [0, 0], scale: [1, 1], points: pts, labels: ["W", "W + D", "Idle", "A + W", "Other"],
+                                labelShare: [0.4, 0.25, 0.15, 0.1, 0.1], checkpoint: "best", weightsModified: nil, states: 900, recordings: 12)
+            for k in ["w", "a", "s", "d", "shift"] { m.push(.init(keys: [k])) }
+            m.push(.init(keys: ["w", "d"], velocity: CGVector(dx: 220, dy: -20)))
+        }
+        render("run-inside-decision") { m in sampleInside(m, mode: .decision) }
+        render("run-inside-peraction") { m in sampleInside(m, mode: .perAction) }
         render("run-correcting") { m in
             m.mode = .run
             m.paused = true

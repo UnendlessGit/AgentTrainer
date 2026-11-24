@@ -270,7 +270,14 @@ struct HUDRows: View {
                 Toggle("Keyboard", isOn: $options.keyboard).toggleStyle(.oled)
                 Toggle("Mouse", isOn: $options.mouse).toggleStyle(.oled)
                 Toggle("Stats", isOn: $options.stats).toggleStyle(.oled)
-                if showsVision { Toggle("What the model sees", isOn: $options.vision).toggleStyle(.oled) }
+                if showsVision {
+                    Toggle("What the model sees", isOn: $options.vision.animation(Theme.spring)).toggleStyle(.oled)
+                    if options.vision {
+                        Row(title: "Its size") {
+                            Segmented(options: HUDOptions.VisionSize.allCases.map { ($0, $0.label) }, selection: $options.visionSize, compact: true).fixedSize()
+                        }
+                    }
+                }
                 Row(title: "Corner") {
                     Picker("", selection: $options.corner) { ForEach(HUDCorner.allCases) { Text($0.label).tag($0) } }.labelsHidden().fixedSize()
                 }

@@ -37,6 +37,8 @@ public struct RuntimeOptions: Sendable {
     public var humanInputAsHistory = true
     /// Extra camera views (windows the model watches, never controls), matched to the model's views.
     public var views: [ViewFeed.View] = []
+    /// The inside view (nil = off: the model runs exactly as without it).
+    public var insight: InsightSettings?
     public init() {}
 }
 
@@ -59,6 +61,8 @@ public struct RuntimeStats: Sendable, Equatable {
     public var lateStepMs = 0.0
     /// Age of each extra view's newest picture in ms (by view id; absent = no picture yet).
     public var viewAgesMs: [String: Double] = [:]
+    /// Time the inside view adds per update (ms).
+    public var insightMs = 0.0
     public init() {}
 }
 
@@ -72,6 +76,11 @@ public final class AgentRuntime: @unchecked Sendable {
     public var onVision: ((CGImage) -> Void)?
     /// What each extra camera view feeds the model (by view id), a few times a second.
     public var onViews: (([String: CGImage]) -> Void)?
+    /// The inside view (when `options.insight` is set), a few times a second.
+    public var onInsight: ((InsightFrame) -> Void)?
+    /// Changes the inside view while running (nil turns it off).
+    public func setInsight(_ s: InsightSettings?) { lock.lock(); pendingInsight = .some(s); lock.unlock() }
+    private var pendingInsight: InsightSettings??
     private var viewFeed: ViewFeed?
     /// Instruction / screen-text encoder (EmbeddingGemma) for language-enabled models.
     public var encoder: InstructionEncoder?
@@ -348,6 +357,9 @@ public final class AgentRuntime: @unchecked Sendable {
         var stepTimes: [Double] = []
         let warmer = options.keepGPUWarm ? GPUWarmer() : nil
         defer { warmer?.finish() }
+        var insight = options.insight
+        var insightUpdates = 0
+        let history = FrameHistory(capacity: definition.architecture.contextSteps, source: definition.architecture.frameSize)
         while true {
             lock.lock(); let isRunning = running; lock.unlock()
             if !isRunning { break }
@@ -426,8 +438,27 @@ public final class AgentRuntime: @unchecked Sendable {
                 if let items { feed.setScreenText(items) }
                 if case .some(let l) = feed.update() { stepper.setLanguage(l) }
             }
+            lock.lock(); if let p = pendingInsight { insight = p; pendingInsight = nil }; lock.unlock()
+            if insight?.memory == true { history.push(rgb) }
+            var request: InsightRequest?
+            if let ins = insight, onInsight != nil {
+                let every = max(1, Int((Double(rate) / max(ins.updatesPerSecond, 1)).rounded()))
+                if stats.steps % every == 0 { request = ins.request(update: insightUpdates); insightUpdates += 1 }
+            }
             let tm = HostClock.now()
-            let result = stepper.step(frame: input, text: text, previousAction: prevAction, thinkingExtra: extra, observation: tick?.observation, views: viewInputs)
+            let result = stepper.step(frame: input, text: text, previousAction: prevAction, thinkingExtra: extra, observation: tick?.observation, views: viewInputs,
+                                      insight: request)
+            if let r = result.insight, let ins = insight {
+                var f = InsightFrame(insight: r)
+                f.vision = Self.image(rgb, size: size, gray: definition.architecture.grayscale)
+                if let state = r.state, let map = ins.mindMap, let p = map.project(state) { f.mind = (p.x, p.y) }
+                if !r.memory.isEmpty, let peak = r.memory.indices.dropFirst().max(by: { r.memory[$0] < r.memory[$1] }), r.memory[peak] > 0 {
+                    f.peakSecondsAgo = Double(peak) / Double(rate)
+                    f.peakImage = history.image(age: peak)
+                }
+                onInsight?(f)
+                lock.lock(); stats.insightMs = stats.insightMs * 0.8 + r.milliseconds * 0.2; lock.unlock()
+            }
             // Training in a game: keep exactly what the model saw and chose.
             if tick != nil { rl?.record(frame: rgb, classes: result.classes, views: tokenViews ? viewData : [:]) }
             let t2 = HostClock.now()

@@ -45,7 +45,12 @@ enum BenchCommand {
                 warmer?.finish()
                 let t0 = DispatchTime.now().uptimeNanoseconds
                 for v in 0 ..< views { _ = stepper.encode(frame: frames[(i + v + 1) % 8]) }
-                _ = stepper.step(frame: frames[i % 8], text: nil, previousAction: o.flag("--prev") ? [0, 0, 0, 0, 0, 0, 11, 8] : nil)
+                // --insight decision|encoding|peraction: the inside view on every step (worst case)
+                var req: InsightRequest?
+                if let mode = o.value("--insight") {
+                    req = InsightRequest(heatmap: mode == "decision" ? .decision : mode == "encoding" ? .encoding : .none, perAction: mode == "peraction", intents: true, memory: true)
+                }
+                _ = stepper.step(frame: frames[i % 8], text: nil, previousAction: o.flag("--prev") ? [0, 0, 0, 0, 0, 0, 11, 8] : nil, insight: req)
                 times.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)
                 if paced > 0 { warmer?.fill(until: next + UInt64(1_000_000_000 / paced)) }
             }

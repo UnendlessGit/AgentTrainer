@@ -2,6 +2,8 @@ import ATCapture
 import ATCore
 import CoreGraphics
 import Foundation
+import ATModel
+import ATRuntime
 import Observation
 
 /// What the HUD shows. Fed ~30×/s from recording input (human), model output (Run) or a replay.
@@ -25,6 +27,12 @@ final class HUDModel {
         let ageMs: Double?
     }
     var views: [ViewThumb] = []
+    /// The model's inside view (nil = off or nothing yet).
+    var inside: InsideState?
+    /// The model's mind map (for the live dot).
+    var mindMap: MindMap?
+    /// Decisions per second (memory strip times).
+    var stepRate = 30
     var statusLine = ""
     var instruction: String?
     var paused = false
@@ -41,6 +49,7 @@ final class HUDModel {
     func reset() {
         seen = []
         views = []
+        inside = nil
         snapshot = LiveInputState.Snapshot()
         trail = []
     }
@@ -51,5 +60,57 @@ final class HUDModel {
         let scale = 1 / 600.0
         trail.append(CGVector(dx: s.velocity.dx * scale, dy: s.velocity.dy * scale))
         if trail.count > 12 { trail.removeFirst(trail.count - 12) }
+    }
+}
+
+
+/// The inside view as the HUD shows it: heatmaps smoothed over a few updates, a trail on the mind map.
+struct InsideState {
+    var image: CGImage?
+    var grid = 0
+    var heat: [Float]?
+    var actionHeats: [Insight.ActionHeat] = []
+    var keys: [Insight.Likelihood] = []
+    var pointer: [Insight.Likelihood] = []
+    var mouse: Insight.Mouse?
+    var confidence: Float = 0
+    var memory: [Float] = []
+    var peakImage: CGImage?
+    var peakSecondsAgo: Double?
+    var dot: CGPoint?
+    var trail: [CGPoint] = []
+    var milliseconds = 0.0
+
+    /// Folds a new update in (heatmaps blend 50/50 with the last one so they don't flicker).
+    mutating func absorb(_ f: InsightFrame) {
+        let i = f.insight
+        image = f.vision ?? image
+        if let h = i.heat {
+            heat = (heat?.count == h.count && grid == i.grid) ? zip(heat!, h).map { $0 * 0.5 + $1 * 0.5 } : h
+        }
+        if !i.actionTargets.isEmpty || !i.actionHeats.isEmpty {
+            // keep a map per current action; refresh the ones worked out this time (one per update, in turn)
+            let targets = i.actionTargets.isEmpty ? i.actionHeats : i.actionTargets
+            actionHeats = targets.compactMap { t in
+                let old = actionHeats.first { $0.id == t.id }
+                if let fresh = i.actionHeats.first(where: { $0.id == t.id }) {
+                    if let o = old, o.values.count == fresh.values.count {
+                        return Insight.ActionHeat(id: t.id, label: t.label, values: zip(o.values, fresh.values).map { $0 * 0.4 + $1 * 0.6 })
+                    }
+                    return fresh
+                }
+                return old.map { Insight.ActionHeat(id: t.id, label: t.label, values: $0.values) }
+            }
+        }
+        if i.grid > 0 { grid = i.grid }
+        if !i.keys.isEmpty || !i.pointer.isEmpty || i.mouse != nil { keys = i.keys; pointer = i.pointer; mouse = i.mouse; confidence = i.confidence }
+        if !i.memory.isEmpty { memory = i.memory; peakImage = f.peakImage; peakSecondsAgo = f.peakSecondsAgo }
+        if let m = f.mind {
+            let p = CGPoint(x: CGFloat(m.x), y: CGFloat(m.y))
+            dot = p
+            trail.append(p)
+            if trail.count > 24 { trail.removeFirst(trail.count - 24) }
+        }
+        milliseconds = i.milliseconds
     }
 }

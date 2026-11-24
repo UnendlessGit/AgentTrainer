@@ -76,6 +76,7 @@ struct RunView: View {
                         .toggleStyle(.oled)
                         .disabled(run.isRunning)
                         HUDRows(title: "Run HUD", options: $run.prefs.hud, showsVision: true)
+                        InsideSettingsRows(app: app, options: $run.prefs.hud.inside, model: run.selectedModel, running: run.isRunning, costMs: run.stats.insightMs)
                     }
                     .padding(.bottom, 32)
                 }
