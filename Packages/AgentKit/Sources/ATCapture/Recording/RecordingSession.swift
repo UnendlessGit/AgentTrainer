@@ -95,7 +95,7 @@ public final class RecordingSession: @unchecked Sendable {
                              captureWidth: config.settings.width, captureHeight: config.settings.height,
                              sourceRect: CodableRect(config.target.frame), captureFPS: config.settings.fps,
                              showsCursor: config.settings.showsCursor, input: config.input, task: config.task, tags: config.tags)
-        if !config.views.isEmpty { meta.views = config.views.map { RecordedView(id: $0.spec.id, name: $0.spec.name, target: $0.target.info) } }
+        if !config.views.isEmpty { meta.views = config.views.map { RecordedView(id: $0.spec.id, name: $0.spec.name, target: $0.target.info, number: $0.spec.number > 0 ? $0.spec.number : nil) } }
         for v in config.views {
             var c = RecordingConfig(target: v.target, settings: CaptureSettings.fitting(v.target, maxHeight: 360, fps: 30, showsCursor: false),
                                     input: InputCaptureOptions(), name: v.spec.name, task: "", destination: config.destination, appVersion: config.appVersion)

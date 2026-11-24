@@ -44,8 +44,8 @@ final class AppModel {
     let downloads: DownloadCenter
     let hub: HubDownloads
     let labels: LabelController
-    /// Which windows each model's camera views watch.
-    let cameraViews = CameraViews()
+    /// The main window and numbered extra windows, shared by Record, Run and RL Training.
+    let windows = WindowSelection()
     var tab: AppTab = .recordings
     var selectedModelID: UUID?
     /// Training tab: Behaviour Training (from recordings) or RL Training (from a game's rewards).
@@ -73,8 +73,8 @@ final class AppModel {
         training = TrainingController(settings: s, models: models, library: library)
         runner = RunController(settings: s, models: models)
         reinforce = ReinforceController(settings: s, models: models, runner: runner)
-        let cams = cameraViews
-        runner.cameraViews = { [weak runner] def, id, main in cams.feedViews(for: def, model: id, in: runner?.targets ?? [], excluding: main) }
+        recorder.windows = windows
+        runner.windows = windows
         runner.blockedReason = { [weak reinforce] in
             reinforce?.isActive == true ? "RL Training is using this window. Stop it first (Training tab)." : nil
         }
@@ -83,11 +83,6 @@ final class AppModel {
         runner.library = library
         runner.correctionDestination = { [weak recorder, weak library] in recorder?.destination ?? library?.fs.root ?? s.paths.libraryRoot }
         labels.onFinished = { [weak library] in library?.refresh() }
-        // Recordings include the camera views of the model selected in Models.
-        recorder.cameraViews = { [weak self] in
-            guard let self, let entry = self.models.entry(self.selectedModelID) else { return [] }
-            return cams.feedViews(for: entry.definition, model: entry.id, in: self.recorder.targets, excluding: self.recorder.selectedTarget).map { ($0.spec, $0.target) }
-        }
         registerHotkeys()
     }
 

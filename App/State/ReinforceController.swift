@@ -7,7 +7,7 @@ import Foundation
 import MLX
 import Observation
 
-/// RL Training (reinforcement learning) in a game: the model plays episodes in the Run tab's window while the
+/// RL Training (reinforcement learning) in a game: the model plays episodes in the main window (shared with Run) while the
 /// engine learns from them. Episodes are batched; when a batch is full the game is held between
 /// episodes, the engine updates the model, the new weights go in and play continues.
 @MainActor @Observable
@@ -100,7 +100,7 @@ final class ReinforceController {
         errorMessage = nil
         if runner.isRunning { errorMessage = "Stop the AI in the Run tab first: RL Training plays in the same window."; return }
         if runner.targets.isEmpty { await runner.refreshTargets() }
-        guard runner.selectedTarget != nil else { errorMessage = "Choose the game's window or display in the Run tab first."; return }
+        guard runner.selectedTarget != nil else { errorMessage = "Choose the game's window first (Where it plays)."; return }
         let dir = settings.paths.cacheRoot.appendingPathComponent("rl-sessions", isDirectory: true)
             .appendingPathComponent("\(entry.id.uuidString.prefix(8))-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("episodes"), withIntermediateDirectories: true)
@@ -177,7 +177,7 @@ final class ReinforceController {
             o.dryRun = false
             o.humanInputAsHistory = false
             o.pauseOnHumanInput = true
-            o.views = runner.cameraViews?(def, entry.id, target) ?? []
+            o.views = runner.windows.feedViews(for: def)
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
             let registry = InputRegistry(url: entry.url, settings: def.reinforcement ?? ReinforcementSettings())
             self.registry = registry
@@ -279,7 +279,7 @@ final class ReinforceController {
             if let rt = self.runtime {
                 self.hud.model.push(rt.output.snapshot)
                 if let def = self.model?.definition {
-                    self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: v.name, image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
+                    self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: "\(v.number) \(v.name)", image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
                 }
             }
             self.hud.model.rl = self.hudStats

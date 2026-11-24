@@ -385,7 +385,7 @@ struct ModelEditor: View {
                 Toggle("Type text from instructions", isOn: $def.architecture.literalTyping).toggleStyle(.oled).disabled(locked)
             }
         }
-        // Camera views stay editable after training (new ones start switched off).
+        // Extra windows stay editable after training (new ones start switched off).
         CameraViewsPanel(views: $def.architecture.views, frameSize: def.architecture.frameSize, trained: def.isTrained)
         }
     }

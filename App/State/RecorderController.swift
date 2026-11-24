@@ -11,12 +11,15 @@ final class RecorderController {
 
     private let settings: AppSettings
     private let library: LibraryStore
-    var targets: [CaptureTarget] = []
-    var thumbnails: [String: NSImage] = [:]
-    /// Camera views to record alongside (the selected model's views and their windows; set by AppModel).
-    var cameraViews: (() -> [(ExtraView, CaptureTarget)])?
-    var selectedTargetID: String?
-    var loadingTargets = false
+    /// The windows Record, Run and RL Training share (set by AppModel right after creation).
+    var windows: WindowSelection!
+    var targets: [CaptureTarget] { windows.targets }
+    var thumbnails: [String: NSImage] { windows.thumbnails }
+    var selectedTargetID: String? {
+        get { windows.mainID }
+        set { windows.mainID = newValue }
+    }
+    var loadingTargets: Bool { windows.loading }
     var task = ""
     var name = ""
     var destination: URL
@@ -25,7 +28,7 @@ final class RecorderController {
     var errorMessage: String?
     var lastSaved: URL?
     let hud = HUDPanelController()
-    private var ownApps: [SCRunningApplication] = []
+    private var ownApps: [SCRunningApplication] { windows.ownApps }
     private var session: RecordingSession?
     private var statsTimer: Timer?
     private var countdownTask: Task<Void, Never>?
@@ -52,22 +55,8 @@ final class RecorderController {
     var isBusy: Bool { phase != .idle || elkbornMode != .off }
 
     func refreshTargets() async {
-        loadingTargets = true
-        defer { loadingTargets = false }
-        do {
-            let r = try await CaptureTargets.load()
-            targets = r.targets
-            ownApps = r.ownApps
-            if selectedTargetID == nil || selectedTarget == nil { selectedTargetID = targets.first?.id }
-            errorMessage = nil
-            for t in targets.prefix(24) {
-                if let img = await CaptureTargets.thumbnail(t, own: ownApps, maxWidth: 360) {
-                    thumbnails[t.id] = NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height))
-                }
-            }
-        } catch {
-            errorMessage = "Couldn't list windows and displays. Check Screen Recording permission in Settings. (\(error.localizedDescription))"
-        }
+        await windows.refresh()
+        errorMessage = windows.errorMessage
     }
 
     /// Resolution and frame rate the recording will use.
@@ -109,7 +98,8 @@ final class RecorderController {
                                   task: task, destination: destination,
                                   appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")
         cfg.videoQuality = settings.stored.videoQuality
-        cfg.views = (cameraViews?() ?? []).map { (spec: $0.0, target: $0.1) }
+        // every numbered extra window is recorded alongside (no model needed)
+        cfg.views = windows.recordingViews()
         let st = settings.stored
         cfg.ignoredHotkeys = st.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
         do {

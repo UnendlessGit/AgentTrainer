@@ -19,6 +19,21 @@ public struct ViewsConfig: Codable, Hashable, Sendable {
 
     public init(mode: Mode = .tokens, extras: [ExtraView] = []) { self.mode = mode; self.extras = extras }
 
+    enum CodingKeys: String, CodingKey { case mode, extras }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .tokens
+        extras = try c.decodeIfPresent([ExtraView].self, forKey: .extras) ?? []
+        // models from before window numbers: number views in order
+        for i in extras.indices where extras[i].number == 0 { extras[i].number = nextFreeNumber(after: extras.prefix(i)) }
+    }
+
+    /// The lowest window number (1…4) not used by `views`.
+    public func nextFreeNumber<S: Sequence>(after views: S) -> Int where S.Element == ExtraView {
+        let used = Set(views.map(\.number))
+        return (1 ... Self.maxExtras).first { !used.contains($0) } ?? 1
+    }
+
     /// Extra image tokens per step (tiled mode adds none).
     public var extraTokens: Int { mode == .tokens ? extras.count : 0 }
 
@@ -40,9 +55,21 @@ public struct ExtraView: Codable, Hashable, Sendable, Identifiable {
     public var name: String
     /// Square resolution in pixels (token mode: a multiple of 16; tiled mode: the tile's size).
     public var size: Int
+    /// Which numbered extra window (1…4) this view watches; windows get their numbers in the window
+    /// picker (right-click), shared by Record, Run and RL Training.
+    public var number: Int
 
-    public init(id: String = ExtraView.newID(), name: String, size: Int = 128) {
-        self.id = id; self.name = name; self.size = size
+    public init(id: String = ExtraView.newID(), name: String, size: Int = 128, number: Int = 0) {
+        self.id = id; self.name = name; self.size = size; self.number = number
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, size, number }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        size = try c.decode(Int.self, forKey: .size)
+        number = try c.decodeIfPresent(Int.self, forKey: .number) ?? 0
     }
 
     /// Short, stable key used for the view's weights (survives renames and reordering).

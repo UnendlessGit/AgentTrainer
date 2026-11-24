@@ -13,7 +13,6 @@ struct RecordingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     targets(rec)
-                    CameraViewsCard(app: app, model: app.models.entry(app.selectedModelID), targets: rec.targets, main: rec.selectedTarget, disabled: rec.isBusy)
                     Rows(title: "Capture") {
                         Row(title: "Save to") {
                             Picker("", selection: $rec.destination) {
@@ -238,11 +237,20 @@ struct RecordingsView: View {
                                 Text(t.isDisplay ? "Display" : "Window · \(t.info.appName ?? "")").font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
                             }
                             Spacer(minLength: 0)
-                            if on { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).transition(.scale.combined(with: .opacity)) }
+                            if on {
+                                WindowNumberBadge(label: "MAIN", isMain: true, size: 22).transition(.scale.combined(with: .opacity))
+                            } else if let n = rec.windows.number(of: t) {
+                                WindowNumberBadge(label: "\(n)", size: 24).transition(.scale.combined(with: .opacity))
+                            }
                         }
                         .padding(.horizontal, 10).padding(.vertical, 8)
                     }
                     .buttonStyle(RowButtonStyle(selected: on, radius: 12))
+                    .windowNumberMenu(rec.windows, t, disabled: rec.isBusy)
+                }
+                if !rec.targets.isEmpty {
+                    Text("Right-click a window to record it too, as extra window 1–\(ViewsConfig.maxExtras).")
+                        .font(Theme.font(12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 4)
                 }
                 if rec.targets.isEmpty && !rec.loadingTargets {
                     Text("No windows found. Open the game or app, then refresh.").font(Theme.font(13)).foregroundStyle(Theme.muted).padding(10)
@@ -284,43 +292,82 @@ struct HUDOptionsEditor: View {
 }
 
 struct TargetGrid: View {
-    let targets: [CaptureTarget]
-    let thumbnails: [String: NSImage]
-    @Binding var selection: String?
+    /// The windows shared by Record, Run and RL Training.
+    let windows: WindowSelection
+    /// The extra window numbers the current model watches (nil: no model, e.g. Record). Numbers it
+    /// doesn't use are dimmed; numbers it needs but no open window has are listed as missing.
+    var modelNumbers: Set<Int>? = nil
+    var disabled = false
 
     var body: some View {
-        if targets.isEmpty {
-            Text("No windows found yet. Open the game or app, then press Refresh.").font(Theme.font(13)).foregroundStyle(Theme.muted)
-        } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 14)], spacing: 14) {
-                ForEach(targets) { t in
-                    let on = selection == t.id
-                    Button { withAnimation(Theme.snappy) { selection = t.id } } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Color.clear
-                                .frame(height: 104).frame(maxWidth: .infinity)
-                                .overlay {
-                                    if let img = thumbnails[t.id] {
-                                        Image(nsImage: img).resizable().scaledToFill()
-                                    } else {
-                                        Placeholder(symbol: t.isDisplay ? "display" : "macwindow", radius: 9)
-                                    }
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t.name).font(Theme.font(13, .semibold)).lineLimit(1)
-                                Text(t.isDisplay ? "Display" : "Window").font(Theme.font(12)).foregroundStyle(Theme.muted)
-                            }
+        let targets = windows.targets
+        VStack(alignment: .leading, spacing: 10) {
+            if targets.isEmpty {
+                Text("No windows found yet. Open the game or app, then press Refresh.").font(Theme.font(13)).foregroundStyle(Theme.muted)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 14)], spacing: 14) {
+                    ForEach(targets) { t in tile(t) }
+                }
+                footer
+            }
+        }
+    }
+
+    private func tile(_ t: CaptureTarget) -> some View {
+        let on = windows.mainID == t.id
+        let number = windows.number(of: t)
+        return Button { withAnimation(Theme.snappy) { windows.mainID = t.id } } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Color.clear
+                    .frame(height: 104).frame(maxWidth: .infinity)
+                    .overlay {
+                        if let img = windows.thumbnails[t.id] {
+                            Image(nsImage: img).resizable().scaledToFill()
+                        } else {
+                            Placeholder(symbol: t.isDisplay ? "display" : "macwindow", radius: 9)
                         }
-                        .padding(10)
-                        .background(on ? Theme.raised : Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.text : Theme.hairline, lineWidth: on ? 1.5 : 1))
-                        .scaleEffect(on ? 1 : 0.985)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .overlay {
+                        if on {
+                            WindowNumberBadge(label: "MAIN", isMain: true, size: 34)
+                        } else if let n = number {
+                            WindowNumberBadge(label: "\(n)", size: 46, dimmed: modelNumbers.map { !$0.contains(n) } ?? false)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t.name).font(Theme.font(13, .semibold)).lineLimit(1)
+                    Text(subtitle(t, on: on, number: number)).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             }
+            .padding(10)
+            .background(on ? Theme.raised : Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? Theme.text : number != nil ? Theme.ai.opacity(0.7) : Theme.hairline, lineWidth: on || number != nil ? 1.5 : 1))
+            .scaleEffect(on ? 1 : 0.985)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .windowNumberMenu(windows, t, modelNumbers: modelNumbers, disabled: disabled)
+    }
+
+    private func subtitle(_ t: CaptureTarget, on: Bool, number: Int?) -> String {
+        if on { return "Main · gets the AI's controls" }
+        if let n = number { return modelNumbers.map { $0.contains(n) ? "Extra window \(n)" : "Extra window \(n) · not used by this model" } ?? "Extra window \(n)" }
+        return t.isDisplay ? "Display" : "Window"
+    }
+
+    /// The hint, plus numbers the model needs that have no open window.
+    private var footer: some View {
+        let missing = (modelNumbers ?? []).filter { windows.target(number: $0) == nil }.sorted()
+        return VStack(alignment: .leading, spacing: 4) {
+            if !missing.isEmpty {
+                Label("This model also watches extra window\(missing.count == 1 ? "" : "s") \(missing.map(String.init).joined(separator: ", ")): right-click a window to give it \(missing.count == 1 ? "that number" : "those numbers"). Missing ones count as no picture.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(Theme.font(12)).foregroundStyle(Theme.warning).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Click a window to control it. Right-click a window to make it an extra window (1–\(ViewsConfig.maxExtras)) the AI also watches; numbers are shared by Record, Run and RL Training.")
+                .font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

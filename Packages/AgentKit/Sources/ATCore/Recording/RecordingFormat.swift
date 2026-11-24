@@ -33,7 +33,9 @@ public struct RecordedView: Codable, Hashable, Sendable {
     public var id: String
     public var name: String
     public var target: CaptureTargetInfo
-    public init(id: String, name: String, target: CaptureTargetInfo) { self.id = id; self.name = name; self.target = target }
+    /// The extra window's number (1…4) when recorded; nil in recordings from before window numbers.
+    public var number: Int?
+    public init(id: String, name: String, target: CaptureTargetInfo, number: Int? = nil) { self.id = id; self.name = name; self.target = target; self.number = number }
 }
 
 public struct CaptureTargetInfo: Codable, Hashable, Sendable {

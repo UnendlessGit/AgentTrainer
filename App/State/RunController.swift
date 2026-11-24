@@ -54,11 +54,14 @@ final class RunController {
     private let settings: AppSettings
     private let models: ModelStore
     var selectedModelID: UUID?
-    var targets: [CaptureTarget] = []
-    var thumbnails: [String: NSImage] = [:]
-    var selectedTargetID: String?
-    /// The model's camera views and their windows (set by AppModel).
-    var cameraViews: ((ModelDefinition, UUID, CaptureTarget) -> [ViewFeed.View])?
+    /// The windows Record, Run and RL Training share (set by AppModel right after creation).
+    var windows: WindowSelection!
+    var targets: [CaptureTarget] { windows.targets }
+    var thumbnails: [String: NSImage] { windows.thumbnails }
+    var selectedTargetID: String? {
+        get { windows.mainID }
+        set { windows.mainID = newValue }
+    }
     /// What each camera view last fed the model (view id → picture), for the HUD.
     var viewImages: [String: CGImage] = [:]
     var prefs: RunPreferences { didSet { if let d = try? JSONEncoder().encode(prefs) { UserDefaults.standard.set(d, forKey: "runPrefs") } } }
@@ -74,7 +77,7 @@ final class RunController {
     let hud = HUDPanelController()
     private var runtime: AgentRuntime?
     /// AgentTrainer's own windows (never captured).
-    private(set) var ownApps: [SCRunningApplication] = []
+    var ownApps: [SCRunningApplication] { windows.ownApps }
     private var timer: Timer?
     private var corrections: CorrectionRecorder?
     /// The Record tab's "Save to" folder: where corrections are saved.
@@ -100,14 +103,8 @@ final class RunController {
     var isPaused: Bool { stats.paused }
 
     func refreshTargets() async {
-        do {
-            let r = try await CaptureTargets.load()
-            targets = r.targets; ownApps = r.ownApps
-            if selectedTarget == nil { selectedTargetID = targets.first(where: { !$0.isDisplay })?.id ?? targets.first?.id }
-            for t in targets.prefix(24) {
-                if let img = await CaptureTargets.thumbnail(t, own: ownApps, maxWidth: 360) { thumbnails[t.id] = NSImage(cgImage: img, size: .init(width: img.width, height: img.height)) }
-            }
-        } catch { errorMessage = "Couldn't list windows: \(error.localizedDescription)" }
+        await windows.refresh()
+        if let e = windows.errorMessage { errorMessage = e }
     }
 
     func toggle() async { if isRunning { stop() } else { await start() } }
@@ -126,7 +123,7 @@ final class RunController {
             let (model, def, ckpt) = try await Task.detached(priority: .userInitiated) { try ModelLoader.load(url, quantized: q) }.value
             var o = runtimeOptions(target: target)
             o.humanInputAsHistory = prefs.correctionsAsHistory
-            o.views = cameraViews?(def, entry.id, target) ?? []
+            o.views = windows.feedViews(for: def)
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
             // A model trained in a game reads the game's data bar: its inputs, and the bar blacked out.
             if let r = def.reinforcement {
@@ -159,7 +156,7 @@ final class RunController {
                 guard let self, let rt = self.runtime else { return }
                 self.hud.model.push(rt.output.snapshot)
                 self.hud.model.vision = self.visionImage
-                self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: v.name, image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
+                self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: "\(v.number) \(v.name)", image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
                 let a = def.architecture
                 self.hud.model.visionCaption = "\(a.frameSize)×\(a.frameSize) \(a.grayscale ? "gray" : "RGB")"
                 self.hud.model.paused = rt.isPaused

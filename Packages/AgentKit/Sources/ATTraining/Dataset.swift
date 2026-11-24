@@ -135,7 +135,8 @@ enum DatasetBuilder {
         return out
     }
 
-    /// For each of the model's extra views that this recording has (matched by id, then by name):
+    /// For each of the model's extra views that this recording has (matched by window number; older
+    /// recordings by view id, then name):
     /// the view's proxy at its size and, per step, the newest view frame captured at or before the
     /// step's main frame (host clock). Views the recording lacks are left out (missing in training).
     static func viewIndexes(recording url: URL, meta: RecordingMeta, mainFrames: [FrameRecord], steps: [Int], model: ModelDefinition,
@@ -144,7 +145,10 @@ enum DatasetBuilder {
         guard !specs.isEmpty, let recorded = meta.views, !recorded.isEmpty else { return [:] }
         var out: [String: (proxy: URL, frameIndex: [Int32])] = [:]
         for v in specs {
-            guard let r = recorded.first(where: { $0.id == v.id }) ?? recorded.first(where: { $0.name.lowercased() == v.name.lowercased() }) else { continue }
+            // by window number (recordings since numbered windows), else by view id or name
+            guard let r = recorded.first(where: { $0.number != nil && $0.number == v.number })
+                ?? recorded.first(where: { $0.number == nil && $0.id == v.id })
+                ?? recorded.first(where: { $0.number == nil && $0.name.lowercased() == v.name.lowercased() }) else { continue }
             let pkg = RecordingPackage.view(url, id: r.id)
             guard let vmeta = try? RecordingIO.readMeta(pkg), let vframes = try? RecordingIO.readFrames(pkg), !vframes.isEmpty else { continue }
             let proxy = try proxyURL(for: pkg, meta: vmeta, size: v.size, cacheRoot: cacheRoot, log: log)

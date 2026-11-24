@@ -22,9 +22,8 @@ struct RunView: View {
                                 Button { Task { await run.refreshTargets() } } label: { Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .semibold)) }
                                     .buttonStyle(.atQuiet).help("Refresh").disabled(run.isRunning)
                             }
-                            TargetGrid(targets: run.targets, thumbnails: run.thumbnails, selection: $run.selectedTargetID).disabled(run.isRunning)
+                            TargetGrid(windows: app.windows, modelNumbers: run.selectedModel.map { Set($0.definition.architecture.extraViews.map(\.number)) }, disabled: run.isRunning)
                         }
-                        CameraViewsCard(app: app, model: run.selectedModel, targets: run.targets, main: run.selectedTarget, disabled: run.isRunning)
                         if run.selectedModel?.definition.usesInstructions == true { instruction }
                     }
                     .padding(.bottom, 32)

@@ -152,6 +152,9 @@ enum UISnapshotter {
         if let j = CommandLine.arguments.firstIndex(of: "--model-section"), j + 1 < CommandLine.arguments.count {
             if let s = ModelSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) { app.modelSection = s }
         }
+        if let j = CommandLine.arguments.firstIndex(of: "--select-recording"), j + 1 < CommandLine.arguments.count {
+            app.libraryUI.selection = [URL(fileURLWithPath: CommandLine.arguments[j + 1])]
+        }
         if let j = CommandLine.arguments.firstIndex(of: "--settings-section"), j + 1 < CommandLine.arguments.count,
            let s = SettingsSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) {
             app.settingsSection = s

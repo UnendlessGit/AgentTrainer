@@ -116,7 +116,7 @@ to the car, e.g. rear: `cam.CameraType = Enum.CameraType.Scriptable` and every R
 `cam.CFrame = car:GetPivot() * CFrame.new(0, 6, 14) * CFrame.Angles(-0.2, 0, 0)` (looking forward
 from behind). Pick which client is "main" (e.g. by `Players.LocalPlayer.Name`). Only the main
 client runs the environment script; camera clients don't need the bar. Assign each camera window
-in AgentTrainer's Camera views card.
+in AgentTrainer by right-clicking it in the window picker and choosing its number (1–4).
 
 **Death and respawn:**
 - Prefer **ending the episode before death** (fell below Y, health ≤ 0 → `failure`) and putting

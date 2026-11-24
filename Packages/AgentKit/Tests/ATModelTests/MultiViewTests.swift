@@ -90,6 +90,19 @@ import Testing
         #expect(again.viewTokens["v1"]!.label.abs().sum().item(Float.self) == 0)
     }
 
+    /// Model files from before window numbers get their views numbered in order; numbers stay.
+    @Test func olderViewsGetNumbersInOrder() throws {
+        let old = #"{"mode":"tokens","extras":[{"id":"a","name":"Rear","size":128},{"id":"b","name":"Left","size":64}]}"#
+        let c = try JSONDecoder().decode(ViewsConfig.self, from: Data(old.utf8))
+        #expect(c.extras.map(\.number) == [1, 2])
+        let mixed = #"{"mode":"tiled","extras":[{"id":"a","name":"Rear","size":64,"number":3},{"id":"b","name":"Left","size":64}]}"#
+        let m = try JSONDecoder().decode(ViewsConfig.self, from: Data(mixed.utf8))
+        #expect(m.extras.map(\.number) == [3, 1])
+        #expect(m.nextFreeNumber(after: m.extras) == 2)
+        let back = try JSONDecoder().decode(ViewsConfig.self, from: JSONEncoder().encode(m))
+        #expect(back == m)
+    }
+
     @Test func tilesLandAlongTheBottomRight() {
         let cfg = ViewsConfig(mode: .tiled, extras: [ExtraView(id: "a", name: "A", size: 16), ExtraView(id: "b", name: "B", size: 8), ExtraView(id: "c", name: "C", size: 16)])
         let r = cfg.tileRects(mainSize: 32)

@@ -53,14 +53,23 @@ Behaviour Training, Run and RL Training.
   captured at up to 1080 px and any data bar in them is found and blacked out too, since camera
   clients of the same game draw one. The Elkborn corner mask is main-view only.
 
-## UX
-- **Record, Run and RL Training:** under the main window picker, a **Views** card with one row
-  per view of the selected model (Record: rows you name), each assigned a window.
-- **Identify** flashes a big view label ("REAR") over each assigned window.
-- **Window memory:** each view's window is remembered by app + title + position. When ambiguous
-  (identical Studio client titles), the app asks instead of guessing.
-- **HUD (Run and RL):** a strip of small labelled thumbnails of what each view feeds the model,
-  with a warning dot when a view lags or is missing.
+## UX (revised 2026-11-24, as built)
+- **Windows get numbers; models say which numbers they watch.** One shared selection for Record,
+  Run and RL Training (`WindowSelection`): the main window (click) plus extra windows 1–4
+  (right-click → Extra window n / Remove number / Show numbers on the windows). Any count from 0
+  to 4 works everywhere, with no model needed.
+- **Tiles:** MAIN or a big number badge in the middle. A number the current model doesn't use is
+  dimmed; numbers the model needs that have no window get a warning under the grid. RL Training
+  has its own grid ("Where it plays").
+- **Models › Vision & language › Extra windows:** each view has a number badge with a menu.
+  "Add" takes the next free number.
+- **Memory:** windows are remembered by window id, then app, title and position.
+- **Recording** saves every numbered window (`views/w<n>.atview`, `RecordedView.number`). Behaviour
+  Training matches a model view to the recording's view with the same number. Older recordings
+  match by view id or name.
+- **Library:** recordings with extra windows play all views in sync (offset by first-frame host
+  time, drift > 0.1 s corrected): an equal grid by default, "One" for a single view, chips to
+  show/hide views. Viewing only.
 
 ## Storage
 - `.atrec`: `video.mov` and `proxy-S.atproxy` stay the main view. Extras go in

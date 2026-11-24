@@ -110,8 +110,9 @@ impossible to see:
   the same. The RL Training view shows each value live and turns it orange at the edge.
 - Usually 4–20 inputs. More isn't better.
 
-**Camera views (several windows).** AgentTrainer can also show the model up to 4 extra windows
-besides the main one, set up in Models › Vision & language › Camera views. For example, Roblox
+**Extra windows (several cameras).** AgentTrainer can also show the model up to 4 extra windows
+besides the main one. Right-click a window in Record, Run or RL Training to give it a number
+(1–4), and in Models › Vision & language › Extra windows say which numbers the model watches. For example, Roblox
 clients whose cameras are fixed to the car's rear and sides. Suggest them when the task needs to
 see what the main camera can't: traffic behind, a blind corner, the ground under a jumping
 character.

@@ -16,6 +16,8 @@ struct RecordingDetailView: View {
     @State private var comparison: ReplayInspector.Result?
     @State private var comparing = false
     @State private var compareError: String?
+    /// Recordings with extra windows play all of them together (nil without).
+    @State private var multi: MultiViewPlayback?
 
     init(app: AppModel, recording: LibraryRecording, onRename: @escaping () -> Void = {}, onTrash: @escaping () -> Void = {}) {
         self.app = app
@@ -24,6 +26,18 @@ struct RecordingDetailView: View {
         self.onTrash = onTrash
         _player = State(initialValue: AVPlayer(url: recording.url.appendingPathComponent(RecordingPackage.video)))
         _annotations = State(initialValue: RecordingIO.readAnnotations(recording.url))
+    }
+
+    @ViewBuilder private var video: some View {
+        if let m = multi {
+            MultiViewPlayer(playback: m, currentTime: currentTime, duration: recording.meta.duration)
+        } else {
+            PlayerView(player: player)
+                .aspectRatio(CGFloat(recording.meta.captureWidth) / CGFloat(max(recording.meta.captureHeight, 1)), contentMode: .fit)
+                .background(Theme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
+        }
     }
 
     var body: some View {
@@ -56,11 +70,7 @@ struct RecordingDetailView: View {
 
                 HStack(alignment: .top, spacing: 22) {
                     VStack(alignment: .leading, spacing: 14) {
-                        PlayerView(player: player)
-                            .aspectRatio(CGFloat(recording.meta.captureWidth) / CGFloat(max(recording.meta.captureHeight, 1)), contentMode: .fit)
-                            .background(Theme.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
+                        video
                         Panel(padding: 14) {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
@@ -77,7 +87,9 @@ struct RecordingDetailView: View {
                                     Text("\(currentTime.durationText) / \(recording.meta.duration.durationText)").font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted)
                                 }
                                 ActivityTimeline(rows: activity, duration: recording.meta.duration, current: currentTime, annotations: annotations) { t in
-                                    player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                                    if let m = multi { m.seek(t) } else {
+                                        player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                                    }
                                 }
                                 .frame(height: CGFloat(max(activity.count, 1)) * 16 + 30)
                             }
@@ -106,6 +118,7 @@ struct RecordingDetailView: View {
             withAnimation(Theme.spring) { activity = rows }
         }
         .onAppear {
+            if !(recording.meta.views ?? []).isEmpty, multi == nil { multi = MultiViewPlayback(main: player, recording: recording) }
             timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { t in
                 MainActor.assumeIsolated { currentTime = t.seconds }
             }
@@ -174,6 +187,9 @@ struct RecordingDetailView: View {
         return Rows {
             Row(title: "Target") { value(m.target.displayName) }
             Row(title: "Video") { value("\(m.captureWidth) × \(m.captureHeight) · \(m.captureFPS) fps") }
+            if let vs = m.views, !vs.isEmpty {
+                Row(title: "Extra windows") { value(vs.map { v in v.number.map { "\($0) · \(v.target.title ?? v.name)" } ?? v.name }.joined(separator: ", ")) }
+            }
             Row(title: "Frames") { value("\(m.frameCount) · \(m.droppedFrames) dropped") }
             Row(title: "Input") { value("\(m.eventCount) events") }
             Row(title: "Recorded") { value(m.createdAt.formatted(date: .abbreviated, time: .shortened)) }
