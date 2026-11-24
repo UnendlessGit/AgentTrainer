@@ -1,0 +1,1 @@
+../../../../App/Resources/Roblox/Examples/PadTrainer.client.lua
