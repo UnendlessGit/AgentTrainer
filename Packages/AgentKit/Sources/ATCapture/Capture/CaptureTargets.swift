@@ -12,6 +12,10 @@ public struct CaptureTarget: Identifiable, Hashable, @unchecked Sendable {
     public let frame: CGRect
     public let processID: pid_t?
 
+    public init(source: Source, info: CaptureTargetInfo, frame: CGRect, processID: pid_t?) {
+        self.source = source; self.info = info; self.frame = frame; self.processID = processID
+    }
+
     public var id: String {
         switch source {
         case .display(let d): "display-\(d.displayID)"

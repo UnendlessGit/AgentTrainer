@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await EngineTrainSelfTest.runIfRequested(app: app)
             await LabelSelfTest.runIfRequested(app: app)
             await RLSelfTest.runIfRequested(app: app)
+            await ViewsSelfTest.runIfRequested()
         }
     }
 

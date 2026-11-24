@@ -9,10 +9,14 @@ enum BenchCommand {
     static func run(_ args: [String]) throws {
         let o = Options(args)
         if ProcessInfo.processInfo.environment["AT_LEGACY"] != nil { PolicyModel.useLegacyPaths(true) }
-        var arch = PolicyArchitecture.p2p150M
-        arch.layers = o.int("--layers", 10)
-        arch.width = o.int("--width", 1024)
-        arch.heads = arch.width / 64
+        var arch = o.value("--preset") == "tiny" ? PolicyArchitecture.tiny5M : PolicyArchitecture.p2p150M
+        arch.layers = o.int("--layers", arch.layers)
+        arch.width = o.int("--width", arch.width)
+        arch.heads = max(1, arch.width / 64)
+        // Multi-view estimate: each extra camera adds one image token per step (simulated as an extra
+        // per-step token) and one vision pass per decision.
+        let views = o.int("--views", 0)
+        arch.thinkingTokens += views
         arch.kvHeads = arch.heads
         arch.stepRateHz = o.int("--hz", 30)
         arch.memorySeconds = o.double("--seconds", 10)
@@ -27,6 +31,7 @@ enum BenchCommand {
         eval(frames)
         let warm = arch.contextSteps + 20
         let n = o.int("--steps", 300)
+        if views > 0 { print("simulating \(views) extra view(s): +\(views) token(s) and +\(views) vision pass(es) per step") }
         print("model: \(arch.layers) layers × \(arch.width), \(arch.contextSteps) steps memory (\(arch.memorySeconds)s @ \(arch.stepRateHz) Hz), dtype \(model.computeDType)\(o.flag("--q8") ? " q8" : "")")
         print("warming up (\(warm) steps to fill memory)…")
         for i in 0 ..< warm { _ = stepper.step(frame: frames[i % 8], text: nil) }
@@ -39,6 +44,7 @@ enum BenchCommand {
                 if paced > 0 { next += UInt64(1_000_000_000 / paced); HostClock.sleep(untilNanoseconds: next) }
                 warmer?.finish()
                 let t0 = DispatchTime.now().uptimeNanoseconds
+                for v in 0 ..< views { _ = stepper.encode(frame: frames[(i + v + 1) % 8]) }
                 _ = stepper.step(frame: frames[i % 8], text: nil, previousAction: o.flag("--prev") ? [0, 0, 0, 0, 0, 0, 11, 8] : nil)
                 times.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)
                 if paced > 0 { warmer?.fill(until: next + UInt64(1_000_000_000 / paced)) }
