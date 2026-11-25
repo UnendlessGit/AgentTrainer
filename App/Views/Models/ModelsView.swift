@@ -133,7 +133,7 @@ struct NewModelSheet: View {
 
 // MARK: Editor
 
-enum ModelSection: String, CaseIterable { case general = "General", data = "Data", network = "Network", visionLanguage = "Vision & language", actions = "Actions", training = "Behaviour Training", rl = "RL Training" }
+enum ModelSection: String, CaseIterable { case general = "General", data = "Data", network = "Network", visionLanguage = "Vision & language", actions = "Actions", training = "Behaviour Training", rl = "RL Training", judge = "Judge" }
 
 struct ModelEditor: View {
     let app: AppModel
@@ -167,6 +167,7 @@ struct ModelEditor: View {
                     case .actions: actionsSection
                     case .training: TrainingPanels(training: $def.training)
                     case .rl: RLTrainingSection(app: app, entry: entry, def: $def)
+                    case .judge: JudgeSection(app: app, entry: entry, def: $def)
                     }
                 }
                 .id(app.modelSection)
@@ -616,6 +617,12 @@ struct TrainingPanels: View {
                     }
                     Rows(title: "Checkpoints") {
                         LabeledSlider(title: "Save every", value: $training.checkpointEveryMinutes, range: 2 ... 60, step: 1, format: { "\(Int($0)) min" })
+                    }
+                    Rows(title: "Good and bad moments") {
+                        Toggle(isOn: $training.leaveOutBadMoments) {
+                            Row(title: "Leave out bad moments", detail: "Seconds marked bad (punished while recording, or painted in the Library) aren't learned from. Good and unmarked moments are.")
+                        }
+                        .toggleStyle(.oled)
                     }
                 }
             }

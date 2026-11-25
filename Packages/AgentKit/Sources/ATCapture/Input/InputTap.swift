@@ -116,6 +116,10 @@ public final class InputTap: @unchecked Sendable {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp:
             guard options.mouseButtons else { return }
             let down = [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type)
+            // AgentTrainer's shortcuts on mouse buttons (code 0x1000 + button) are never input
+            let hk = 0x1000 + UInt16(e.getIntegerValueField(.mouseEventButtonNumber))
+            if down, ignoredHotkeys.contains(where: { $0.code == hk && e.flags.contains($0.modifiers) }) { ignoredDown.insert(hk); return }
+            if !down, ignoredDown.remove(hk) != nil { return }
             r = InputEventRecord(timeNs: t, kind: down ? .buttonDown : .buttonUp, flags: flags,
                                  code: UInt16(e.getIntegerValueField(.mouseEventButtonNumber)), x: Float(loc.x), y: Float(loc.y))
         case .scrollWheel:

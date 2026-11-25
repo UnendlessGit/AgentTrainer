@@ -100,6 +100,8 @@ public enum TrainingEvent: Codable, Sendable {
     case failed(String)
     /// Auto-labelling: one new instruction for a recording (written to it already).
     case labelled(recording: URL, segment: TextSegment)
+    /// Auto-labelling by rules: one good or bad mark for a recording (written to it already).
+    case feedbackMarked(recording: URL, mark: FeedbackMark)
     /// Auto-labelling progress: recording i of n, fraction of it done, seconds left (estimate).
     case labelProgress(recording: Int, of: Int, fraction: Double, secondsLeft: Double?, status: String)
     /// Chat with the labelling model: more of its reply, or the end of it.

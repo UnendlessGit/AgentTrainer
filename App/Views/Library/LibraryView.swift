@@ -66,7 +66,9 @@ struct LibraryView: View {
         } message: {
             Text("Applies to the whole of each recording and replaces any earlier whole-recording instruction. Leave empty to remove it. Timed instructions are kept.")
         }
-        .sheet(item: $app.autoLabelTarget) { t in AutoLabelSheet(app: app, target: t) }
+        .sheet(item: $app.autoLabelTarget) { t in
+            if t.mode == .feedback { FeedbackLabelSheet(app: app, target: t) } else { AutoLabelSheet(app: app, target: t) }
+        }
         .confirmationDialog(confirmTrash.count == 1 ? "Move to Trash?" : "Move \(confirmTrash.count) items to Trash?",
                             isPresented: Binding(get: { !confirmTrash.isEmpty }, set: { if !$0 { confirmTrash = [] } })) {
             Button("Move to Trash", role: .destructive) { withAnimation(Theme.spring) { lib.trash(confirmTrash); selection.subtract(confirmTrash) }; confirmTrash = [] }
@@ -270,6 +272,16 @@ struct LibraryView: View {
                 Button("Rename \(targets.count) Recordings…") { nameField = ""; renamingMany = targets }
             }
             Button(targets.count == 1 ? "Auto Label…" : "Auto Label \(targets.count)…") { app.autoLabelTarget = AutoLabelTarget(recordings: targets) }
+            Button(targets.count == 1 ? "Mark Good and Bad…" : "Mark Good and Bad in \(targets.count)…") { app.autoLabelTarget = AutoLabelTarget(recordings: targets, mode: .feedback) }
+            Menu(targets.count == 1 ? "Split Into Parts" : "Split \(targets.count) Into Parts") {
+                ForEach([1.0, 2, 3, 5, 10], id: \.self) { m in
+                    Button("About \(String(format: "%g", m)) min each") {
+                        var o = app.settings.stored.split
+                        o.minutes = m
+                        for u in targets { app.library.split(u, options: o) }
+                    }
+                }
+            }
             Button(targets.count == 1 ? "Set Instruction…" : "Set Instruction for \(targets.count)…") { nameField = ""; instructionFor = targets }
             if targets.count == 1 {
                 Button("Arm for Replay (\(app.settings.stored.replayHotkey.display))") { withAnimation(Theme.spring) { app.replay.arm(r) } }
@@ -319,6 +331,8 @@ struct LibraryView: View {
                         Menu { moveTargets(for: sel.map(\.url)) } label: { Text("Move to…") }.menuStyle(.button).buttonStyle(.atSecondary).fixedSize()
                         Button("Rename…") { nameField = ""; renamingMany = sel.map(\.url) }.buttonStyle(.atSecondary)
                         Button { app.autoLabelTarget = AutoLabelTarget(recordings: sel.map(\.url)) } label: { Label("Auto Label…", systemImage: "sparkles") }
+                            .buttonStyle(.atSecondary)
+                        Button { app.autoLabelTarget = AutoLabelTarget(recordings: sel.map(\.url), mode: .feedback) } label: { Label("Mark Good and Bad…", systemImage: "hand.thumbsup") }
                             .buttonStyle(.atSecondary)
                         Button("Move to Trash…") { confirmTrash = sel.map(\.url) }.buttonStyle(.atDestructive)
                     }

@@ -19,6 +19,8 @@ final class ReinforceController {
     private let runner: RunController
 
     private(set) var phase = Phase.idle
+    /// Where this session's rewards come from.
+    private(set) var rewards = RewardSettings()
     private(set) var modelID: UUID?
     /// What the game's data bar says right now.
     private(set) var env = RLCollector.Status()
@@ -99,6 +101,18 @@ final class ReinforceController {
         guard phase == .idle else { return }
         errorMessage = nil
         if runner.isRunning { errorMessage = "Stop the AI in the Run tab first: RL Training plays in the same window."; return }
+        let rewards = entry.definition.reinforcement?.rewards ?? RewardSettings()
+        if rewards.source.usesJudge {
+            guard let info = JudgeInfo.load(model: entry.url) else {
+                errorMessage = "\(entry.definition.name) has no Judge yet. Train one in Models › Judge, or choose the game's rewards."
+                return
+            }
+            guard info.frameSize == entry.definition.architecture.frameSize else {
+                errorMessage = "The Judge was made for \(info.frameSize)×\(info.frameSize) frames but the model now sees \(entry.definition.architecture.frameSize)×\(entry.definition.architecture.frameSize). Train the Judge again."
+                return
+            }
+        }
+        self.rewards = rewards
         if runner.targets.isEmpty { await runner.refreshTargets() }
         guard runner.selectedTarget != nil else { errorMessage = "Choose the game's window or display in the Run tab first."; return }
         let dir = settings.paths.cacheRoot.appendingPathComponent("rl-sessions", isDirectory: true)
@@ -186,6 +200,20 @@ final class ReinforceController {
                                 stepRateHz: def.architecture.stepRateHz, usesActionHistory: o.useActionHistory,
                                 goKeyCode: goKey, assignSlots: { registry.slots(for: $0) }, pressGo: { [weak rt] in rt?.tapKey(goKey) })
             c.setPolicyVersion(update)
+            let rewards = def.reinforcement?.rewards ?? RewardSettings()
+            self.rewards = rewards
+            c.rewards = rewards
+            if rewards.source.usesJudge {
+                let url = entry.url
+                let scorer = try await Task.detached(priority: .userInitiated) { try JudgeScorer.load(model: url) }.value
+                if let n = scorer.info.actionFeatures, n != def.actions.judgeFeatureCount {
+                    throw NSError(domain: "AgentTrainer", code: 20, userInfo: [NSLocalizedDescriptionKey: "The Judge learned a different set of keys than the model has now. Train the Judge again (Models › Judge)."])
+                }
+                // a Judge that sees actions reads the AI's choices with the model's own action space
+                scorer.space = def.actions
+                c.judge = scorer
+                c.pressKey = { [weak rt] code in rt?.tapKey(code) }
+            }
             // token-mode camera views are stored with each episode (tiled ones are in the main frames)
             if def.architecture.views?.mode == .tokens { c.viewSizes = Dictionary(uniqueKeysWithValues: def.architecture.extraViews.map { ($0.id, $0.size) }) }
             let threshold = (def.reinforcement ?? ReinforcementSettings()).hyperparameters.stepsPerUpdate
@@ -304,6 +332,15 @@ final class ReinforceController {
             return "Updating the model · \(s) s"
         case .playing:
             if runtime?.isPaused == true { return "Paused: you took over · \(settings.stored.pauseHotkey.display) hands back" }
+            if rewards.source == .judge {
+                switch env.phase {
+                case .playing:
+                    let t = env.elapsed.map { "\(Int($0)) of \(Int(rewards.episodeSeconds)) s" } ?? ""
+                    return env.recording ? "Playing · \(t)" : "Playing (not recorded)"
+                case .holding: return "Waiting for the update"
+                default: return rewards.resetKey == nil ? "Starting the next episode" : "Resetting the game"
+                }
+            }
             switch env.phase {
             case .searching: return "Looking for the game's data bar"
             case .readingInputs: return "Reading the game's inputs"
@@ -318,10 +355,12 @@ final class ReinforceController {
         let best = bestEpisode
         return RLHUDStats(status: statusLine, update: model?.definition.reinforcement?.updates ?? updates.last?.update ?? 0,
                           episode: episodes.count + (env.phase == .playing ? 1 : 0), rate: decisionsPerSecond,
-                          episodeReward: env.reward, timeLeft: env.timeLeft, average: recentAverage,
+                          episodeReward: rewards.source == .judge ? env.judgeReward : env.reward + (rewards.source == .both ? env.judgeReward : 0),
+                          timeLeft: rewards.source == .judge ? env.elapsed.map { max(0, rewards.episodeSeconds - $0) } : env.timeLeft, average: recentAverage,
                           rewards: episodes.suffix(60).map(\.reward), best: best?.reward, bestEpisode: best?.index,
                           bestCheckpoint: model?.definition.reinforcement?.bestUpdate, note: note,
-                          updating: phase == .updating, active: env.phase == .playing && phase == .playing)
+                          updating: phase == .updating, active: env.phase == .playing && phase == .playing,
+                          judgeOn: rewards.source.usesJudge, judge: env.judge)
     }
 
     // MARK: Engine
@@ -409,4 +448,7 @@ struct RLHUDStats: Equatable {
     var note: String?
     var updating: Bool
     var active: Bool
+    /// The Judge gives rewards: its newest verdict.
+    var judgeOn = false
+    var judge: JudgeVerdict?
 }

@@ -43,6 +43,8 @@ struct RecordingsView: View {
                         LabeledSlider(title: "Trim end", value: $settings.stored.trimEndSeconds, range: 0 ... 10, step: 0.5, format: Self.trimText)
                     }
                     .disabled(rec.isBusy)
+                    FeedbackRows(settings: settings)
+                    SplitRows(settings: settings)
                     Rows(title: "Input", footer: "Only events while the recorded window is in front are kept when that option is on.") {
                         Toggle("Keyboard", isOn: $settings.stored.input.keyboard)
                         Toggle("Mouse movement", isOn: $settings.stored.input.mouseMovement)
@@ -101,6 +103,11 @@ struct RecordingsView: View {
                     stat(rec.stats.frames > 0 ? String(format: "%.0f", rec.stats.averageFPS) : "–", "fps")
                 }
             }
+            HStack(spacing: 16) {
+                FeedbackStrip(good: rec.goodMarks, bad: rec.badMarks, settings: app.settings.stored, active: rec.phase == .recording)
+                Spacer(minLength: 12)
+                splitStatus
+            }
             .padding(.bottom, 32)
         }
         .frame(maxWidth: .infinity)
@@ -138,6 +145,23 @@ struct RecordingsView: View {
             }
         }
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(rec.phase == .recording ? Theme.danger.opacity(0.5) : Theme.hairline, lineWidth: rec.phase == .recording ? 1.5 : 1))
+    }
+
+    /// Splitting a just-saved recording into parts (or how the next one will be split).
+    @ViewBuilder private var splitStatus: some View {
+        let lib = app.library
+        if let (url, p) = lib.splitting.first {
+            HStack(spacing: 8) {
+                ProgressView(value: p).tint(Theme.accent).frame(width: 90)
+                Text("Splitting \((try? RecordingIO.readMeta(url).name) ?? "the recording")…").font(Theme.font(12)).foregroundStyle(Theme.text2).lineLimit(1)
+            }
+            .transition(.opacity)
+        } else if let m = lib.splitMessage {
+            Label(m, systemImage: "scissors").font(Theme.font(12)).foregroundStyle(Theme.text2).lineLimit(1).transition(.opacity)
+        } else if app.settings.stored.split.enabled {
+            Label("Splits into parts of about \(String(format: "%g", app.settings.stored.split.minutes)) min", systemImage: "scissors")
+                .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
+        }
     }
 
     func recordButton(_ rec: RecorderController) -> some View {

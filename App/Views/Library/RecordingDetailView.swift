@@ -57,6 +57,7 @@ struct RecordingDetailView: View {
                     HStack(spacing: 8) {
                         replayButton
                         Button("Rename", action: onRename).buttonStyle(.atSmall)
+                        splitMenu
                         Menu {
                             ForEach(app.library.flatFolders, id: \.url) { f in
                                 Button(String(repeating: "  ", count: f.depth) + f.name) { app.library.move([recording.url], into: f.url) }
@@ -86,14 +87,13 @@ struct RecordingDetailView: View {
                                         .help("The AI's part is kept as context when training; the model learns from your part.")
                                     }
                                     Spacer()
+                                    judgeControl
                                     Text("\(currentTime.durationText) / \(recording.meta.duration.durationText)").font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted)
                                 }
-                                ActivityTimeline(rows: activity, duration: recording.meta.duration, current: currentTime, annotations: annotations) { t in
-                                    if let m = multi { m.seek(t) } else {
-                                        player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-                                    }
-                                }
-                                .frame(height: CGFloat(max(activity.count, 1)) * 16 + 30)
+                                ActivityTimeline(rows: activity, duration: recording.meta.duration, current: currentTime, annotations: annotations,
+                                                 judge: app.judges.curves[recording.url], seek: seek)
+                                    .frame(height: CGFloat(max(activity.count, 1)) * 14 + ActivityTimeline.top(judge: app.judges.curves[recording.url] != nil) + 10)
+                                    .animation(Theme.spring, value: app.judges.curves[recording.url])
                             }
                         }
                         replayInspector
@@ -101,6 +101,8 @@ struct RecordingDetailView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         ReplayPanel(app: app, recording: recording)
                         infoRows
+                        FeedbackEditor(annotations: $annotations, currentTime: currentTime, duration: recording.meta.duration, seek: seek,
+                                       onAutoMark: { app.autoLabelTarget = AutoLabelTarget(recordings: [recording.url], mode: .feedback) })
                         AnnotationEditor(annotations: $annotations, currentTime: currentTime, duration: recording.meta.duration, app: app, recording: recording)
                     }
                     .frame(width: 340)
@@ -128,6 +130,58 @@ struct RecordingDetailView: View {
         .onDisappear {
             player.pause()
             if let o = timeObserver { player.removeTimeObserver(o) }
+        }
+    }
+
+    /// Runs a model's Judge over this recording and draws its verdict under your marks.
+    @ViewBuilder private var judgeControl: some View {
+        let j = app.judges
+        let withJudge = app.models.models.filter { j.info(for: $0) != nil }
+        if j.checking == recording.url {
+            HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Judging…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
+        } else if let c = j.curves[recording.url] {
+            HStack(spacing: 6) {
+                Text("Judge: \(c.model)").font(Theme.font(12)).foregroundStyle(Theme.text2)
+                Button { j.clearCurve(recording.url) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                    .buttonStyle(.atQuiet).help("Hide the Judge's verdict")
+            }
+        } else if !withJudge.isEmpty {
+            Menu {
+                ForEach(withJudge) { m in Button(m.definition.name) { j.check(recording.url, with: m) } }
+            } label: { Label("Judge", systemImage: "checkmark.seal") }
+            .menuStyle(.button).buttonStyle(.atQuiet).fixedSize()
+            .help("Let a model's Judge score this recording, to see whether it agrees with your marks")
+        }
+    }
+
+    private func seek(_ t: Double) {
+        if let m = multi { m.seek(t) } else {
+            player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    /// Split into parts of about N minutes (cut on keyframes; the original goes to the Trash).
+    @ViewBuilder private var splitMenu: some View {
+        let d = recording.meta.duration
+        let options = [1.0, 2, 3, 5, 10].filter { SplitPlan.partCount(duration: d, target: $0 * 60) > 1 }
+        if let p = app.library.splitting[recording.url] {
+            HStack(spacing: 6) {
+                ProgressView(value: p).frame(width: 60)
+                Text("Splitting…").font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
+        } else if !options.isEmpty {
+            Menu {
+                ForEach(options, id: \.self) { m in
+                    let n = SplitPlan.partCount(duration: d, target: m * 60)
+                    Button("\(n) parts of about \(String(format: "%g", m)) min") {
+                        var o = app.settings.stored.split
+                        o.minutes = m
+                        app.library.split(recording.url, options: o)
+                    }
+                }
+            } label: { Label("Split", systemImage: "scissors") }
+            .menuStyle(.button).buttonStyle(.atSmall).fixedSize()
+            .help("Cut this recording into shorter ones. Cuts land on quiet moments and video keyframes (nothing is re-encoded); the original goes to the Trash.")
         }
     }
 
@@ -272,7 +326,12 @@ struct ActivityTimeline: View {
     let duration: Double
     let current: Double
     let annotations: RecordingAnnotations
+    /// A Judge's verdict over the recording (drawn under the good / bad lane).
+    var judge: JudgeController.Curve?
     let seek: (Double) -> Void
+    /// Where the key rows start (instructions band, the good / bad lane, the Judge's curve).
+    static func top(judge: Bool) -> CGFloat { judge ? 52 : 30 }
+    private var top: CGFloat { Self.top(judge: judge != nil) }
 
     var body: some View {
         GeometryReader { geo in
@@ -293,9 +352,39 @@ struct ActivityTimeline: View {
                         let x0 = labelW + w * min(1, r.start / max(duration, 0.01)), x1 = labelW + w * min(1, r.end / max(duration, 0.01))
                         ctx.fill(Path(CGRect(x: x0, y: 10, width: max(2, x1 - x0), height: size.height - 10)), with: .color(Theme.ai.opacity(0.07)))
                     }
+                    // Good and bad moments: their own lane under the instructions.
+                    ctx.draw(Text("Good/bad").font(Theme.font(9.5, .medium)).foregroundStyle(Theme.faint), at: CGPoint(x: 2, y: 17), anchor: .leading)
+                    ctx.fill(Path(roundedRect: CGRect(x: labelW, y: 13, width: w, height: 8), cornerRadius: 2), with: .color(Color.white.opacity(0.035)))
+                    for f in annotations.feedback {
+                        let x0 = labelW + w * min(1, f.start / max(duration, 0.01)), x1 = labelW + w * min(1, f.end / max(duration, 0.01))
+                        let color = f.kind == .good ? Theme.good : Theme.bad
+                        ctx.fill(Path(roundedRect: CGRect(x: x0, y: 13, width: max(2, x1 - x0), height: 8), cornerRadius: 2), with: .color(color.opacity(f.source == .auto ? 0.5 : 0.9)))
+                        ctx.fill(Path(CGRect(x: x0, y: top - 4, width: max(2, x1 - x0), height: size.height - top + 4)), with: .color(color.opacity(0.06)))
+                        if let at = f.at {
+                            let x = labelW + w * min(1, at / max(duration, 0.01))
+                            ctx.fill(Path(ellipseIn: CGRect(x: x - 2.5, y: 14.5, width: 5, height: 5)), with: .color(.white))
+                        }
+                    }
+                    // The Judge's verdict: green above the line where it thinks it's good, red below for bad.
+                    if let j = judge, !j.scores.isEmpty {
+                        let mid: CGFloat = 35, amp: CGFloat = 10
+                        ctx.draw(Text("Judge").font(Theme.font(9.5, .medium)).foregroundStyle(Theme.faint), at: CGPoint(x: 2, y: mid), anchor: .leading)
+                        ctx.fill(Path(CGRect(x: labelW, y: mid - 0.25, width: w, height: 0.5)), with: .color(Color.white.opacity(0.15)))
+                        var up = Path(), down = Path()
+                        up.move(to: CGPoint(x: labelW, y: mid)); down.move(to: CGPoint(x: labelW, y: mid))
+                        for (k, s) in j.scores.enumerated() {
+                            let x = labelW + w * min(1, CGFloat(Double(k) / j.rate / max(duration, 0.01)))
+                            up.addLine(to: CGPoint(x: x, y: mid - amp * CGFloat(max(0, s))))
+                            down.addLine(to: CGPoint(x: x, y: mid + amp * CGFloat(max(0, -s))))
+                        }
+                        let end = labelW + w * min(1, CGFloat(Double(j.scores.count) / j.rate / max(duration, 0.01)))
+                        up.addLine(to: CGPoint(x: end, y: mid)); down.addLine(to: CGPoint(x: end, y: mid))
+                        ctx.fill(up, with: .color(Theme.good.opacity(0.75)))
+                        ctx.fill(down, with: .color(Theme.bad.opacity(0.75)))
+                    }
                     let ai = annotations.modelControlled
                     for (i, row) in rows.enumerated() {
-                        let y = 14 + CGFloat(i) * 14
+                        let y = top + CGFloat(i) * 14
                         ctx.draw(Text(row.label).font(Theme.font(10, .medium)).foregroundStyle(Theme.muted), at: CGPoint(x: 2, y: y + 5), anchor: .leading)
                         let n = max(row.active.count, 1)
                         // whether step j is the AI's: runs are split where that changes

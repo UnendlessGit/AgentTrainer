@@ -25,6 +25,9 @@ enum Theme {
     static let correction = Color(hex: 0x64D2FF)
     /// What the AI did, where it sits next to your input (a correction's history).
     static let ai = Color(hex: 0xBF5AF2)
+    /// Good and bad moments (reward / punish marks, the Judge).
+    static let good = Color(hex: 0x30D158)
+    static let bad = Color(hex: 0xFF5A52)
 
     static let spring = Animation.spring(response: 0.42, dampingFraction: 0.86)
     static let snappy = Animation.spring(response: 0.28, dampingFraction: 0.9)

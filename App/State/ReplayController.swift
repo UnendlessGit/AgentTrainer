@@ -141,7 +141,7 @@ final class ReplayController {
         var options = ReplayPlan.Options()
         options.mouseMode = runner.prefs.mouseMode
         options.permissions = runner.prefs.permissions
-        options.hotkeys = settings.stored.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
+        options.hotkeys = settings.stored.appHotkeys.map { ($0.ignoreCode, $0.cgFlags) }
         options.targetFrame = target.frame
         let plan: ReplayPlan
         do {

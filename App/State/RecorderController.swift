@@ -28,6 +28,10 @@ final class RecorderController {
     var errorMessage: String?
     var lastSaved: URL?
     let hud = HUDPanelController()
+    /// Good / bad presses in the recording under way (seconds from its start).
+    private(set) var marks = RecordingAnnotations()
+    var goodMarks: Int { marks.feedback.filter { $0.kind == .good }.count }
+    var badMarks: Int { marks.feedback.filter { $0.kind == .bad }.count }
     private var ownApps: [SCRunningApplication] { windows.ownApps }
     private var session: RecordingSession?
     private var statsTimer: Timer?
@@ -101,7 +105,7 @@ final class RecorderController {
         // every numbered extra window is recorded alongside (no model needed)
         cfg.views = windows.recordingViews()
         let st = settings.stored
-        cfg.ignoredHotkeys = st.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
+        cfg.ignoredHotkeys = st.appHotkeys.map { ($0.ignoreCode, $0.cgFlags) }
         do {
             let s = try RecordingSession(config: cfg)
             s.onError = { [weak self] e in Task { @MainActor in self?.errorMessage = e.localizedDescription; await self?.stop() } }
@@ -109,6 +113,7 @@ final class RecorderController {
             session = s
             phase = .recording
             errorMessage = nil
+            marks = RecordingAnnotations()
             hud.show(mode: .record, options: settings.stored.recordHUD, on: target.frame) { [weak self, weak s] in
                 guard let s else { return }
                 self?.hud.model.push(s.live.snapshot)
@@ -207,6 +212,29 @@ final class RecorderController {
         library.refresh()
     }
 
+    /// Reward / punish shortcut: marks the seconds around now (Record › Good and bad) as good or bad.
+    func mark(_ kind: FeedbackMark.Kind) {
+        guard phase == .recording, let s = session, let first = s.firstFrameHostNs else { return }
+        let now = HostClock.now()
+        guard now > first else { return }
+        let t = Double(now - first) / 1e9
+        let w = settings.stored.feedbackWindow
+        let r = w.range(at: t)
+        marks.addFeedback(FeedbackMark(start: r.start, end: r.end, kind: kind, source: .key, at: t))
+        hud.flashFeedback(kind, text: "\(kind == .good ? "Rewarded" : "Punished") \(w.description)")
+    }
+
+    /// Writes the good / bad presses into the saved recording (marks running past its end are cut there).
+    private func saveMarks(to url: URL) {
+        guard !marks.feedback.isEmpty, let d = try? RecordingIO.readMeta(url).duration else { return }
+        var ann = RecordingIO.readAnnotations(url)
+        for var m in marks.feedback where m.start < d {
+            m.end = min(m.end, d + 0.05)
+            ann.addFeedback(m)
+        }
+        try? RecordingIO.writeAnnotations(ann, to: url)
+    }
+
     /// Trim start / end: marks the first and last seconds "left out of training" in the recording's
     /// annotations. Nothing is cut: the video stays whole, and the Library can change or remove it.
     func applyTrim(to url: URL) {
@@ -230,6 +258,13 @@ final class RecorderController {
             lastSaved = url
             stats = s.stats
             applyTrim(to: url)
+            saveMarks(to: url)
+            let split = settings.stored.split
+            if split.enabled, split.parts(forSeconds: stats.elapsed) > 1 {
+                library.split(url, options: split) { [weak self] parts in
+                    if let p = parts?.first { self?.lastSaved = p }
+                }
+            }
         } catch {
             errorMessage = "Saving failed: \(error.localizedDescription)"
         }

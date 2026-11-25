@@ -1,5 +1,6 @@
 import ATCapture
 import ATCore
+import ATRuntime
 import ATModel
 import Combine
 import SwiftUI
@@ -150,12 +151,28 @@ enum UISnapshotter {
             NSApp.sendAction(Selector(("newWindowForTab:")), to: nil, from: nil)
         }
         let only = CommandLine.arguments.firstIndex(of: "--tab").map { CommandLine.arguments[$0 + 1] }
+        // Snapshot-only folders (not saved in settings): a scratch library and models folder.
+        if let j = CommandLine.arguments.firstIndex(of: "--library-root"), j + 1 < CommandLine.arguments.count {
+            app.library.setRoot(URL(fileURLWithPath: CommandLine.arguments[j + 1], isDirectory: true))
+            app.recorder.destination = app.library.fs.root
+        }
+        if let j = CommandLine.arguments.firstIndex(of: "--models-root"), j + 1 < CommandLine.arguments.count {
+            app.models.setRoot(URL(fileURLWithPath: CommandLine.arguments[j + 1], isDirectory: true))
+            app.selectedModelID = app.models.models.first?.id
+        }
+        if let j = CommandLine.arguments.firstIndex(of: "--select-model"), j + 1 < CommandLine.arguments.count,
+           let m = app.models.models.first(where: { $0.definition.name.lowercased().contains(CommandLine.arguments[j + 1].lowercased()) }) {
+            app.selectedModelID = m.id
+            app.runner.selectedModelID = m.id
+        }
+        if let j = CommandLine.arguments.firstIndex(of: "--select-recording"), j + 1 < CommandLine.arguments.count {
+            let want = URL(fileURLWithPath: CommandLine.arguments[j + 1]).resolvingSymlinksInPath().standardizedFileURL.path
+            let hit = app.library.all.first { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == want }?.url
+            app.libraryUI.selection = [hit ?? URL(fileURLWithPath: CommandLine.arguments[j + 1])]
+        }
         if CommandLine.arguments.contains("--training-game") { app.trainingMode = .rl }
         if let j = CommandLine.arguments.firstIndex(of: "--model-section"), j + 1 < CommandLine.arguments.count {
             if let s = ModelSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) { app.modelSection = s }
-        }
-        if let j = CommandLine.arguments.firstIndex(of: "--select-recording"), j + 1 < CommandLine.arguments.count {
-            app.libraryUI.selection = [URL(fileURLWithPath: CommandLine.arguments[j + 1])]
         }
         if let j = CommandLine.arguments.firstIndex(of: "--settings-section"), j + 1 < CommandLine.arguments.count,
            let s = SettingsSection.allCases.first(where: { $0.rawValue.lowercased() == CommandLine.arguments[j + 1].lowercased() }) {
@@ -184,7 +201,7 @@ enum UISnapshotter {
             let urls = Array(app.library.all.prefix(state == "many" ? 3 : 1).map(\.url))
             guard !urls.isEmpty else { NSApp.terminate(nil); return }
             if state == "chat" || state == "live" { app.labels.previewForSnapshot(recordings: urls, live: state == "live") }
-            app.autoLabelTarget = AutoLabelTarget(recordings: urls)
+            app.autoLabelTarget = AutoLabelTarget(recordings: urls, mode: state == "feedback" ? .feedback : .instructions)
             try? await Task.sleep(for: .seconds(2))
             if let sheet = NSApp.windows.compactMap(\.attachedSheet).first, let view = sheet.contentView,
                let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -196,8 +213,17 @@ enum UISnapshotter {
         }
         for tab in AppTab.allCases where only == nil || only == tab.rawValue {
             app.tab = tab
-            try? await Task.sleep(for: .seconds(tab == .recordings ? 4 : 1.5))
-            guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }), let view = window.contentView?.superview ?? window.contentView else { continue }
+            if tab == .library, CommandLine.arguments.contains("--judge-curve"), let r = app.libraryUI.selection.first ?? app.library.all.first?.url,
+               let m = app.models.models.first(where: { app.judges.info(for: $0) != nil }) {
+                try? await Task.sleep(for: .seconds(1))
+                app.judges.check(r, with: m)
+            }
+            let wait = CommandLine.arguments.firstIndex(of: "--snapshot-wait").flatMap { Double(CommandLine.arguments[$0 + 1]) }
+            try? await Task.sleep(for: .seconds(wait ?? (tab == .recordings ? 4 : CommandLine.arguments.contains("--judge-curve") ? 20 : 1.5)))
+            guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }), let view = window.contentView?.superview ?? window.contentView else {
+                FileHandle.standardError.write(Data("snapshot: no visible window for \(tab.rawValue) (\(NSApp.windows.count) windows)\n".utf8))
+                continue
+            }
             guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(tab.rawValue).png"))

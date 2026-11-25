@@ -112,6 +112,17 @@ final class RunController {
     var correctionDestination: (() -> URL)?
     /// Corrections saved during this run.
     var savedCorrections = 0
+    /// Recording the AI (the record shortcut while it runs): since when, and recordings saved this run.
+    private(set) var recordingSince: Date?
+    var isRecording: Bool { recordingSince != nil }
+    private(set) var savedRecordings = 0
+    /// Good / bad presses during this run.
+    private(set) var goodMarks = 0
+    private(set) var badMarks = 0
+    /// The newest recording of the AI saved (shown in the Run tab).
+    private(set) var lastRecording: URL?
+    /// A recording being saved (and split) after it stopped.
+    private(set) var savingRecording = false
     var isCorrecting: Bool { stats.correcting }
     private var encoder: InstructionEncoder?
     private var visionImage: CGImage?
@@ -136,6 +147,14 @@ final class RunController {
     }
 
     func toggle() async { if isRunning { stop() } else { await start() } }
+
+    /// Starts the AI and records it from the first moment.
+    func startRecordingRun() async {
+        guard !isRunning else { toggleRecording(); return }
+        pendingRecord = true
+        await start()
+        pendingRecord = false
+    }
 
     func start() async {
         guard !isRunning, !isStarting else { return }
@@ -188,8 +207,9 @@ final class RunController {
             runtime = rt
             loadedCheckpoint = ckpt
             isRunning = true
-            savedCorrections = 0
-            if prefs.saveCorrections { await startCorrections(target: target, model: def) }
+            savedCorrections = 0; savedRecordings = 0; goodMarks = 0; badMarks = 0
+            if prefs.saveCorrections || pendingRecord { await startCorrections(target: target, model: def) }
+            if pendingRecord { pendingRecord = false; _ = beginRecording() }
             hud.model.mindMap = prefs.hud.inside.mindMap ? MindMap.load(model: entry.url) : nil
             hud.model.stepRate = def.architecture.stepRateHz
             hud.show(mode: .run, options: prefs.hud, on: target.frame) { [weak self] in
@@ -201,6 +221,7 @@ final class RunController {
                 self.hud.model.visionCaption = "\(a.frameSize)×\(a.frameSize) \(a.grayscale ? "gray" : "RGB")"
                 self.hud.model.paused = rt.isPaused
                 self.hud.model.correcting = rt.isCorrecting
+                self.hud.model.recordingSince = self.recordingSince
                 self.hud.model.instruction = self.appliedInstruction
                 if rt.isCorrecting {
                     self.hud.model.statusLine = "You're in control · \(self.settings.stored.correctionHotkey.display) hands back"
@@ -229,11 +250,63 @@ final class RunController {
         isRunning = false
         runtime = nil
         stats = RuntimeStats()
+        if recordingSince != nil { savingRecording = true }
+        recordingSince = nil
         if let c = corrections {
             corrections = nil
             c.end()   // a correction still going when the AI stops is kept
+            c.endRecording()   // and so is a recording of the AI
             Task.detached { await c.stop() }
         }
+    }
+
+    // MARK: Recording the AI
+
+    /// Start pressed with the record shortcut before the AI was running: record from the start.
+    private var pendingRecord = false
+
+    /// Starts or stops recording the AI as it plays: saved as an ordinary recording (in the Record
+    /// tab's "Save to" folder) whose actions are the AI's, ready for training and for the Judge.
+    func toggleRecording() {
+        guard isRunning else { return }
+        if isRecording { endRecording() } else { Task { await startRecording() } }
+    }
+
+    private func startRecording() async {
+        guard isRunning, !isRecording else { return }
+        if corrections == nil, let target = selectedTarget, let def = selectedModel?.definition {
+            await startCorrections(target: target, model: def)
+        }
+        if !beginRecording() { hud.flash("Couldn't start recording") }
+    }
+
+    private func beginRecording() -> Bool {
+        guard let c = corrections, c.beginRecording() else { return false }
+        recordingSince = Date()
+        hud.flash("Recording the AI · \(settings.stored.recordAIHotkey.display) stops and saves")
+        return true
+    }
+
+    private func endRecording() {
+        guard let c = corrections, recordingSince != nil else { return }
+        recordingSince = nil
+        savingRecording = true
+        c.endRecording()
+        hud.flash("Saving the recording…")
+    }
+
+    /// Reward / punish while the AI runs: marks the seconds around now in the recording of the AI.
+    /// Corrections are never marked.
+    func mark(_ kind: FeedbackMark.Kind) {
+        guard isRunning else { return }
+        let w = settings.stored.feedbackWindow
+        guard let c = corrections, isRecording else {
+            hud.flash("Not recording: press \(settings.stored.recordAIHotkey.display) to record the AI, then reward or punish")
+            return
+        }
+        c.mark(kind, window: w)
+        if kind == .good { goodMarks += 1 } else { badMarks += 1 }
+        hud.flashFeedback(kind, text: "\(kind == .good ? "Rewarded" : "Punished") \(w.description)")
     }
 
     /// Runtime options from the Run tab's settings (what the AI may do, safety, capture).
@@ -250,7 +323,7 @@ final class RunController {
         o.captureMaxHeight = settings.stored.captureMaxHeight
         o.keepGPUWarm = settings.stored.keepGPUWarm
         if prefs.maskElkbornCorner { o.masks = [ElkbornCorner.mask(window: target.frame)] }
-        o.hotkeys = settings.stored.appHotkeys.map { ($0.keyCode, $0.cgFlags) }
+        o.hotkeys = settings.stored.appHotkeys.map { ($0.ignoreCode, $0.cgFlags) }
         return o
     }
 
@@ -320,7 +393,7 @@ final class RunController {
         cfg.input.onlyWhenTargetFocused = false
         cfg.videoQuality = st.videoQuality
         cfg.task = appliedInstruction ?? ""
-        cfg.ignoredHotkeys = st.appHotkeys.map { (code: $0.keyCode, modifiers: $0.cgFlags) }
+        cfg.ignoredHotkeys = st.appHotkeys.map { (code: $0.ignoreCode, modifiers: $0.cgFlags) }
         do {
             let c = try CorrectionRecorder(config: cfg)
             c.onSaved = { [weak self] url in
@@ -331,8 +404,28 @@ final class RunController {
                     self.hud.flash("Correction saved · \(url.deletingPathExtension().lastPathComponent)")
                 } }
             }
+            c.onRecordingSaved = { [weak self] url in
+                DispatchQueue.main.async { MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.savedRecordings += 1
+                    self.lastRecording = url
+                    self.library?.refresh()
+                    let split = self.settings.stored.split
+                    let seconds = (try? RecordingIO.readMeta(url).duration) ?? 0
+                    if split.enabled, split.parts(forSeconds: seconds) > 1 {
+                        self.hud.flash("Recording saved · splitting into \(split.parts(forSeconds: seconds)) parts")
+                        self.library?.split(url, options: split) { [weak self] parts in
+                            self?.savingRecording = false
+                            if let p = parts?.first { self?.lastRecording = p }
+                        }
+                    } else {
+                        self.savingRecording = false
+                        self.hud.flash("Recording saved · \(url.deletingPathExtension().lastPathComponent)")
+                    }
+                } }
+            }
             c.onError = { [weak self] msg in
-                DispatchQueue.main.async { MainActor.assumeIsolated { self?.hud.flash(msg) } }
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.savingRecording = false; self?.hud.flash(msg) } }
             }
             try await c.start(excluding: ownApps)
             corrections = c

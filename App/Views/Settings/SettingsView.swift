@@ -71,15 +71,18 @@ struct SettingsView: View {
         @Bindable var settings = app.settings
         switch app.settingsSection {
         case .shortcuts:
-            Rows(footer: "Shortcuts work everywhere, even in full-screen games. Click one, then press the new keys (with at least one of ⌘ ⌥ ⌃).") {
-                HotkeyRow(title: "Start / stop recording (saves it)", hotkey: $settings.stored.recordHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Discard recording", hotkey: $settings.stored.cancelRecordingHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Start / stop the AI", hotkey: $settings.stored.runHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Pause / resume the AI", hotkey: $settings.stored.pauseHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Correct the AI (take over / hand back)", hotkey: $settings.stored.correctionHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Start / stop RL Training (saves)", hotkey: $settings.stored.rlHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Replay the armed recording (Library)", hotkey: $settings.stored.replayHotkey) { app.registerHotkeys() }
-                HotkeyRow(title: "Emergency stop", hotkey: $settings.stored.emergencyHotkey) { app.registerHotkeys() }
+            Rows(footer: "Shortcuts work everywhere, even in full-screen games. Click one, then press any key or mouse button, alone or with ⌘ ⌥ ⌃ ⇧.") {
+                HotkeyRow(title: "Start / stop recording (saves it)", hotkey: $settings.stored.recordHotkey, conflict: settings.stored.isDuplicate(\.recordHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Discard recording", hotkey: $settings.stored.cancelRecordingHotkey, conflict: settings.stored.isDuplicate(\.cancelRecordingHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Start / stop the AI", hotkey: $settings.stored.runHotkey, conflict: settings.stored.isDuplicate(\.runHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Pause / resume the AI", hotkey: $settings.stored.pauseHotkey, conflict: settings.stored.isDuplicate(\.pauseHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Correct the AI (take over / hand back)", hotkey: $settings.stored.correctionHotkey, conflict: settings.stored.isDuplicate(\.correctionHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Record the AI while it runs (start / stop)", hotkey: $settings.stored.recordAIHotkey, conflict: settings.stored.isDuplicate(\.recordAIHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Reward: mark this moment good (while recording)", hotkey: $settings.stored.rewardHotkey, conflict: settings.stored.isDuplicate(\.rewardHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Punish: mark this moment bad (while recording)", hotkey: $settings.stored.punishHotkey, conflict: settings.stored.isDuplicate(\.punishHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Start / stop RL Training (saves)", hotkey: $settings.stored.rlHotkey, conflict: settings.stored.isDuplicate(\.rlHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Replay the armed recording (Library)", hotkey: $settings.stored.replayHotkey, conflict: settings.stored.isDuplicate(\.replayHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Emergency stop", hotkey: $settings.stored.emergencyHotkey, conflict: settings.stored.isDuplicate(\.emergencyHotkey)) { app.registerHotkeys() }
             }
         case .recording:
             Rows {
@@ -182,18 +185,21 @@ struct PathRow: View {
     }
 }
 
-/// Click, then press the new shortcut (needs at least one modifier).
+/// Click, then press the new shortcut: any key or mouse button, with or without ⌘ ⌥ ⌃ ⇧.
+/// A plain left click cancels (left click needs a modifier: on its own it would take every click).
 struct HotkeyRow: View {
     let title: String
     @Binding var hotkey: Hotkey
+    var conflict = false
     let changed: () -> Void
     @State private var recording = false
     @State private var monitor: Any?
 
     var body: some View {
-        Row(title: title) {
+        Row(title: title, detail: detail) {
             Button { recording ? stop() : start() } label: {
-                Text(recording ? "Press keys…" : hotkey.display).font(Theme.font(13, .semibold)).tracking(recording ? 0 : 1).frame(minWidth: 110)
+                Text(recording ? "Press a key or button…" : hotkey.display).font(Theme.font(13, .semibold)).tracking(recording ? 0 : 1).frame(minWidth: 110)
+                    .foregroundStyle(conflict && !recording ? Theme.warning : Color.primary)
             }
             .buttonStyle(ATButtonStyle(kind: recording ? .primary : .secondary, height: 32))
             .animation(Theme.snappy, value: recording)
@@ -201,12 +207,32 @@ struct HotkeyRow: View {
         .onDisappear { stop() }
     }
 
+    private var detail: String? {
+        if recording { return "Any key or mouse button, with or without modifiers. Click without a modifier to cancel." }
+        if conflict { return "Another shortcut uses this too." }
+        if hotkey.mouseButton != nil { return "The click still reaches the app under the pointer." }
+        if !hotkey.hasModifiers, KeyCatalog.byKeyCode[hotkey.keyCode]?.character != nil || hotkey.keyCode == 0x31 {
+            return "On its own, this key does nothing else in any app while AgentTrainer is open."
+        }
+        return nil
+    }
+
     func start() {
         recording = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+        HotkeyCenter.shared.paused = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { e in
             let f = e.modifierFlags
-            guard f.contains(.command) || f.contains(.control) || f.contains(.option) else { return nil }
-            hotkey = Hotkey(keyCode: e.keyCode, command: f.contains(.command), shift: f.contains(.shift), option: f.contains(.option), control: f.contains(.control))
+            let mods = (command: f.contains(.command), shift: f.contains(.shift), option: f.contains(.option), control: f.contains(.control))
+            switch e.type {
+            case .keyDown:
+                hotkey = Hotkey(keyCode: e.keyCode, command: mods.command, shift: mods.shift, option: mods.option, control: mods.control)
+            case .leftMouseDown where !(mods.command || mods.shift || mods.option || mods.control):
+                // a plain left click: cancel (and let the click through)
+                stop()
+                return e
+            default:
+                hotkey = Hotkey(keyCode: 0, command: mods.command, shift: mods.shift, option: mods.option, control: mods.control, mouseButton: e.buttonNumber)
+            }
             stop()
             changed()
             return nil
@@ -215,6 +241,7 @@ struct HotkeyRow: View {
 
     func stop() {
         recording = false
+        HotkeyCenter.shared.paused = false
         if let m = monitor { NSEvent.removeMonitor(m) }
         monitor = nil
     }

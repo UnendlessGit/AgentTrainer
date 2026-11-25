@@ -1,3 +1,4 @@
+import ATCapture
 import ATCore
 import Foundation
 import Observation
@@ -107,6 +108,40 @@ final class LibraryStore {
         var out: [URL] = []
         perform { for (i, u) in urls.enumerated() { out.append(try fs.rename(u, to: urls.count == 1 ? base : "\(base) \(i + 1)")) } }
         return out
+    }
+
+    // MARK: Splitting into parts
+
+    /// Recordings being split now, with how far along.
+    private(set) var splitting: [URL: Double] = [:]
+    /// The last split's outcome, e.g. "Split “Drive 1” into 5 parts" (shown briefly by the caller).
+    private(set) var splitMessage: String?
+
+    /// Cuts a recording into parts of about `options.minutes` in the background (keyframe cuts, no
+    /// re-encoding); the original goes to the Trash once every part is saved. `done` gets the parts
+    /// (just the recording when it's too short to split), or nil if it failed.
+    func split(_ url: URL, options: SplitOptions, done: (([URL]?) -> Void)? = nil) {
+        guard splitting[url] == nil else { return }
+        splitting[url] = 0
+        let name = (try? RecordingIO.readMeta(url))?.name ?? url.deletingPathExtension().lastPathComponent
+        Task {
+            do {
+                let parts = try await Task.detached(priority: .utility) {
+                    try await RecordingSplitter.split(url, options: options) { p in
+                        Task { @MainActor [weak self] in if self?.splitting[url] != nil { self?.splitting[url] = p.fraction } }
+                    }
+                }.value
+                splitting[url] = nil
+                splitMessage = parts.count > 1 ? "Split “\(name)” into \(parts.count) parts" : nil
+                refresh()
+                done?(parts)
+            } catch {
+                splitting[url] = nil
+                lastError = "Couldn't split “\(name)”: \(error.localizedDescription)"
+                refresh()
+                done?(nil)
+            }
+        }
     }
 
     /// Sets one instruction for the whole of each recording (replacing any previous whole-recording one).

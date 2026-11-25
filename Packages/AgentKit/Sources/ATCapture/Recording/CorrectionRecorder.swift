@@ -60,6 +60,8 @@ public final class CorrectionRecorder: @unchecked Sendable {
     public let config: Config
     /// A correction was saved (called off the main thread).
     public var onSaved: ((URL) -> Void)?
+    /// A recording of the AI (`beginRecording` … `endRecording`) was saved (off the main thread).
+    public var onRecordingSaved: ((URL) -> Void)?
     public var onError: ((String) -> Void)?
 
     private let capturer = ScreenCapturer()
@@ -103,6 +105,11 @@ public final class CorrectionRecorder: @unchecked Sendable {
     private var lastFrameHost: UInt64 = 0
     private var correctionStart: UInt64?
     private var thumbnail: CGImage?
+    /// Recording the AI: everything from this host time is kept until `endRecording`.
+    private var recordStart: UInt64?
+    private var recordThumbnail: CGImage?
+    /// Good / bad presses (host times), saved with whatever covers them.
+    private var marks: [(start: UInt64, end: UInt64, kind: FeedbackMark.Kind, at: UInt64)] = []
 
     public init(config: Config) throws {
         self.config = config
@@ -111,6 +118,11 @@ public final class CorrectionRecorder: @unchecked Sendable {
     }
 
     public var isCorrecting: Bool { lock.withLock { correctionStart != nil } }
+    public var isRecording: Bool { lock.withLock { recordStart != nil } }
+    /// Seconds recorded so far (0 when not recording).
+    public var recordedSeconds: Double {
+        lock.withLock { recordStart.map { Double(HostClock.now() &- $0) / 1e9 } ?? 0 }
+    }
 
     /// Seconds of history currently available (up to `historySeconds`).
     public var availableHistory: Double {
@@ -142,6 +154,7 @@ public final class CorrectionRecorder: @unchecked Sendable {
     /// Stops recording. A correction in progress is saved first; the rolling segments are deleted.
     public func stop() async {
         if isCorrecting { end() }
+        if isRecording { endRecording() }
         tap.stop()
         await capturer.stop()
         let open: [Segment] = lock.withLock {
@@ -167,7 +180,8 @@ public final class CorrectionRecorder: @unchecked Sendable {
     public func begin() -> Bool {
         lock.withLock {
             guard running, correctionStart == nil else { return false }
-            correctionStart = HostClock.now()
+            let now = HostClock.now()
+            correctionStart = now
             return true
         }
     }
@@ -189,21 +203,76 @@ public final class CorrectionRecorder: @unchecked Sendable {
             for s in used { s.pins += 1 }
             // input from a little before the first frame, so keys already held are known
             let evs = events.filter { $0.timeNs >= Int64(first.host) - 5_000_000_000 && $0.timeNs <= Int64(now) }
-            return Job(frames: picked, events: evs, segments: used, begin: begin, end: now)
+            // corrections are saved as they are: never marked good or bad
+            return Job(frames: picked, events: evs, segments: used, begin: begin, end: now, kind: .correction, marks: [])
         }
         guard let job else {
             onError?("The correction was too short to save.")
             return
         }
+        save(job)
+    }
+
+    // MARK: Recording the AI
+
+    /// Starts keeping everything (frames, the AI's input and yours) until `endRecording`, when it is
+    /// saved as an ordinary recording the AI's actions can be trained on. Returns false when
+    /// already recording or not running.
+    @discardableResult
+    public func beginRecording() -> Bool { beginRecording(at: HostClock.now()) }
+
+    func beginRecording(at host: UInt64) -> Bool {
+        lock.withLock {
+            guard running, recordStart == nil else { return false }
+            recordStart = host
+            recordThumbnail = nil
+            return true
+        }
+    }
+
+    /// Saves what was recorded since `beginRecording` (in the background; `onSaved` reports it).
+    public func endRecording() { endRecording(at: HostClock.now()) }
+
+    func endRecording(at now: UInt64) {
+        let job: Job? = lock.withLock {
+            guard let start = recordStart else { return nil }
+            recordStart = nil
+            let picked = frames.filter { $0.host >= start && $0.host <= now }
+            guard let first = picked.first, picked.count >= 2 else { return nil }
+            // close the segment being written so every frame is on disk
+            if let c = current { current = nil; close(c) }
+            var used: [Segment] = []
+            for f in picked where !used.contains(where: { $0 === f.segment }) { used.append(f.segment) }
+            for s in used { s.pins += 1 }
+            let evs = events.filter { $0.timeNs >= Int64(first.host) - 5_000_000_000 && $0.timeNs <= Int64(now) }
+            return Job(frames: picked, events: evs, segments: used, begin: first.host, end: now, kind: .aiRun,
+                       marks: marks.filter { $0.end > first.host && $0.start < now })
+        }
+        guard let job else {
+            onError?("The recording was too short to save.")
+            return
+        }
+        save(job)
+    }
+
+    /// A good or bad press now: covers `window` around this moment in whatever is saved around it.
+    public func mark(_ kind: FeedbackMark.Kind, window: FeedbackWindow) { mark(kind, window: window, at: HostClock.now()) }
+
+    func mark(_ kind: FeedbackMark.Kind, window: FeedbackWindow, at now: UInt64) {
+        let start = now &- UInt64(window.before * 1e9), end = now &+ UInt64(window.after * 1e9)
+        lock.withLock { marks.append((start, end, kind, now)) }
+    }
+
+    private func save(_ job: Job) {
         builds.enter()
         Task.detached(priority: .utility) { [self] in
             defer { builds.leave() }
             for s in job.segments { await Self.finished(s) }
             do {
                 let url = try await build(job)
-                onSaved?(url)
+                if job.kind == .aiRun { onRecordingSaved?(url) } else { onSaved?(url) }
             } catch {
-                onError?("Saving the correction failed: \(error.localizedDescription)")
+                onError?("Saving the \(job.kind == .aiRun ? "recording" : "correction") failed: \(error.localizedDescription)")
             }
             lock.withLock { for s in job.segments { s.pins -= 1 } }
         }
@@ -256,6 +325,7 @@ public final class CorrectionRecorder: @unchecked Sendable {
         seg.frames += 1
         seg.lastHost = f.hostNs
         if correctionStart != nil, thumbnail == nil { thumbnail = RecordingSession.makeImage(f.pixelBuffer) }
+        if let r = recordStart, recordThumbnail == nil, f.hostNs > r &+ 500_000_000 { recordThumbnail = RecordingSession.makeImage(f.pixelBuffer) }
         prune(now: now)
     }
 
@@ -268,7 +338,11 @@ public final class CorrectionRecorder: @unchecked Sendable {
         guard correctionStart == nil else { return }
         let keep = UInt64((config.historySeconds + config.segmentSeconds + 2) * 1e9)
         guard now > keep else { return }
-        let cutoff = now - keep
+        var cutoff = now - keep
+        // recording the AI: nothing since the recording began goes (input from a little before it)
+        if let r = recordStart { cutoff = min(cutoff, r &- min(r, 6_000_000_000)) }
+        let markCutoff = cutoff &- min(cutoff, 30_000_000_000)
+        marks.removeAll { $0.end < markCutoff }
         if let i = frames.firstIndex(where: { $0.host >= cutoff }), i > 0 { frames.removeFirst(i) }
         if let i = events.firstIndex(where: { $0.timeNs >= Int64(cutoff) }), i > 0 { events.removeFirst(i) }
         segments.removeAll { s in
@@ -333,18 +407,21 @@ public final class CorrectionRecorder: @unchecked Sendable {
     }
 
     private struct Job: @unchecked Sendable {
+        enum Kind { case correction, aiRun }
         var frames: [FrameRef]
         var events: [InputEventRecord]
         var segments: [Segment]
         var begin: UInt64
         var end: UInt64
+        var kind: Kind
+        var marks: [(start: UInt64, end: UInt64, kind: FeedbackMark.Kind, at: UInt64)]
     }
 
     private func build(_ job: Job) async throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: config.destination, withIntermediateDirectories: true)
         let stamp = Date().formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute().second())
-        let base = "\(config.modelName) correction \(stamp)".replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
+        let base = (job.kind == .correction ? "\(config.modelName) correction \(stamp)" : "\(config.modelName) playing \(stamp)").replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
         var url = config.destination.appendingPathComponent(base).appendingPathExtension(RecordingPackage.fileExtension)
         var n = 2
         while fm.fileExists(atPath: url.path) {
@@ -400,17 +477,25 @@ public final class CorrectionRecorder: @unchecked Sendable {
         let s = config.settings
         var meta = RecordingMeta(name: url.deletingPathExtension().lastPathComponent, appVersion: config.appVersion, target: config.targetInfo,
                                  captureWidth: s.width, captureHeight: s.height, sourceRect: CodableRect(config.targetFrame),
-                                 captureFPS: s.fps, showsCursor: s.showsCursor, input: config.input, task: config.task, tags: ["correction"])
+                                 captureFPS: s.fps, showsCursor: s.showsCursor, input: config.input, task: config.task, tags: [job.kind == .correction ? "correction" : "ai"])
         meta.duration = Double(last - first) / 1e9
         meta.frameCount = kept.count
         meta.eventCount = rebased.count
         meta.proxySizes = [config.proxySize]
         meta.eventClock = tap.clockDomain
-        meta.isCorrectionRun = true
+        meta.isCorrectionRun = job.kind == .correction
         meta.modelName = config.modelName
-        let historyEnd = max(0, Double(Int64(job.begin) - Int64(first)) / 1e9)
         var ann = RecordingAnnotations()
-        ann.modelControlled = historyEnd > 0 ? [TimeRange(start: 0, end: historyEnd)] : []
+        if job.kind == .correction {
+            let historyEnd = max(0, Double(Int64(job.begin) - Int64(first)) / 1e9)
+            ann.modelControlled = historyEnd > 0 ? [TimeRange(start: 0, end: historyEnd)] : []
+        }
+        // your reward / punish presses (recordings of the AI only)
+        func sec(_ h: UInt64) -> Double { Double(Int64(h) - Int64(first)) / 1e9 }
+        for m in job.marks {
+            let a = max(0, sec(m.start)), b = min(meta.duration + 0.05, sec(m.end))
+            if b > a { ann.addFeedback(FeedbackMark(start: a, end: b, kind: m.kind, source: .key, at: sec(m.at))) }
+        }
         if !config.task.trimmingCharacters(in: .whitespaces).isEmpty {
             ann.segments = [TextSegment(start: 0, end: meta.duration + 1, text: config.task, source: .task)]
         }
@@ -422,7 +507,10 @@ public final class CorrectionRecorder: @unchecked Sendable {
         try RecordingIO.writeMeta(meta, to: url)
 
         // thumbnail: the moment the person took over
-        let thumb = lock.withLock { () -> CGImage? in let t = thumbnail; thumbnail = nil; return t }
+        let thumb = lock.withLock { () -> CGImage? in
+            if job.kind == .aiRun { let t = recordThumbnail; recordThumbnail = nil; return t }
+            let t = thumbnail; thumbnail = nil; return t
+        }
         if let img = thumb, let dest = CGImageDestinationCreateWithURL(url.appendingPathComponent(RecordingPackage.thumbnail) as CFURL, "public.jpeg" as CFString, 1, nil) {
             CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
             CGImageDestinationFinalize(dest)

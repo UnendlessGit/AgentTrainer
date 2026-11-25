@@ -4,10 +4,18 @@ import CoreGraphics
 import Foundation
 import Observation
 
-/// A global keyboard shortcut.
+/// A global shortcut: any key or mouse button, with any modifiers (or none).
 struct Hotkey: Codable, Hashable {
     var keyCode: UInt16
     var command = false, shift = false, option = false, control = false
+    /// A mouse button instead of a key (0 left, 1 right, 2 middle, 3+ side buttons); nil = the key.
+    var mouseButton: Int?
+
+    init(keyCode: UInt16, command: Bool = false, shift: Bool = false, option: Bool = false, control: Bool = false, mouseButton: Int? = nil) {
+        self.keyCode = keyCode; self.command = command; self.shift = shift; self.option = option; self.control = control; self.mouseButton = mouseButton
+    }
+
+    var hasModifiers: Bool { command || shift || option || control }
 
     var display: String {
         var s = ""
@@ -15,8 +23,21 @@ struct Hotkey: Codable, Hashable {
         if option { s += "⌥" }
         if shift { s += "⇧" }
         if command { s += "⌘" }
+        if let b = mouseButton { return (s.isEmpty ? "" : s + " ") + Self.buttonName(b) }
         return s + (KeyCatalog.byKeyCode[keyCode]?.label.uppercased() ?? "#\(keyCode)")
     }
+
+    static func buttonName(_ b: Int) -> String {
+        switch b {
+        case 0: "Left Click"
+        case 1: "Right Click"
+        case 2: "Middle Click"
+        default: "Mouse \(b + 1)"
+        }
+    }
+
+    /// How recordings and the AI's takeover detection recognise it (mouse buttons: 0x1000 + button).
+    var ignoreCode: UInt16 { mouseButton.map { 0x1000 + UInt16($0) } ?? keyCode }
 
     var carbonModifiers: UInt32 {
         (command ? UInt32(cmdKey) : 0) | (shift ? UInt32(shiftKey) : 0) | (option ? UInt32(optionKey) : 0) | (control ? UInt32(controlKey) : 0)
@@ -138,6 +159,15 @@ struct StoredSettings: Codable {
     var correctionHotkey = Hotkey(keyCode: 0x1A, command: true) // ⌘7
     /// Start / stop (and save) RL Training.
     var rlHotkey = Hotkey(keyCode: 0x1C, command: true) // ⌘8
+    /// While recording (yourself, or the AI in Run): mark the moment good / bad.
+    var rewardHotkey = Hotkey(keyCode: 0x19, command: true) // ⌘9
+    var punishHotkey = Hotkey(keyCode: 0x1D, command: true) // ⌘0
+    /// While the AI runs: start / stop recording it (saved as an ordinary recording).
+    var recordAIHotkey = Hotkey(keyCode: 0x17, command: true) // ⌘5
+    /// Which seconds a reward / punish press covers.
+    var feedbackWindow = FeedbackWindow()
+    /// Long recordings (yours and the AI's) are cut into parts of about this length.
+    var split = SplitOptions()
     var recordHUD = HUDOptions()
     var runHUD = HUDOptions()
     var captureFPS = 60
@@ -160,9 +190,31 @@ struct StoredSettings: Codable {
     /// The labelling model Auto Label uses (`LanguageModels.labelers` id); nil = the best downloaded one.
     var labelerModelID: String?
     var labelOptions = LabelOptions()
+    /// Auto Label › Good and bad: the rules it marks recordings by.
+    var feedbackRules = ""
 
     /// Every AgentTrainer shortcut: never recorded as input, never replayed, never a takeover.
-    var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey, rlHotkey] }
+    var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey, rlHotkey, rewardHotkey, punishHotkey, recordAIHotkey] }
+
+    /// Whether another shortcut uses the same key or button.
+    func isDuplicate(_ path: KeyPath<StoredSettings, Hotkey>) -> Bool {
+        appHotkeys.filter { $0 == self[keyPath: path] }.count > 1
+    }
+
+    /// New shortcuts (absent from the saved settings) move to a free combination when their default
+    /// is already used by another shortcut.
+    mutating func resolveNewHotkeys(saved: Set<String>) {
+        let fresh: [(String, WritableKeyPath<StoredSettings, Hotkey>)] = [("recordAIHotkey", \.recordAIHotkey), ("rewardHotkey", \.rewardHotkey), ("punishHotkey", \.punishHotkey)]
+        let candidates: [Hotkey] = [0x17, 0x19, 0x1D, 0x14, 0x13, 0x12].flatMap { code in
+            [Hotkey(keyCode: UInt16(code), command: true), Hotkey(keyCode: UInt16(code), command: true, option: true), Hotkey(keyCode: UInt16(code), command: true, shift: true)]
+        }
+        for (name, path) in fresh where !saved.contains(name) {
+            // used twice: by this new shortcut and by another one
+            guard appHotkeys.filter({ $0 == self[keyPath: path] }).count > 1,
+                  let free = candidates.first(where: { !appHotkeys.contains($0) }) else { continue }
+            self[keyPath: path] = free
+        }
+    }
 
     /// Decodes saved settings on top of the defaults, so settings added in later versions (and any
     /// that fail to decode) fall back to their defaults instead of resetting everything.
@@ -190,7 +242,10 @@ final class AppSettings {
     var stored: StoredSettings { didSet { save() } }
 
     init() {
-        if let d = UserDefaults.standard.data(forKey: "settings"), let s = StoredSettings.decodeMerging(d) {
+        if let d = UserDefaults.standard.data(forKey: "settings"), var s = StoredSettings.decodeMerging(d) {
+            // Shortcuts added in this version must not take a combination already in use.
+            let saved = Set(((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?.keys.map { $0 } ?? [])
+            s.resolveNewHotkeys(saved: saved)
             stored = s
         } else {
             stored = StoredSettings()

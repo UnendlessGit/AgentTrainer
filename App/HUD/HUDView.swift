@@ -18,7 +18,7 @@ struct HUDView: View {
     /// RL Training stacks its stats above the keys and mouse; Run's AI view (and inside view) gets
     /// its own row above them.
     static func panelSize(scale s: CGFloat, mode: HUDModel.Mode = .run, options o: HUDOptions = HUDOptions()) -> CGSize {
-        if mode == .rl { return CGSize(width: 680 * s, height: 440 * s) }
+        if mode == .rl { return CGSize(width: 680 * s, height: 480 * s) }
         guard mode == .run, o.vision || o.inside.enabled else { return CGSize(width: 680 * s, height: 280 * s) }
         let vs = o.vision ? o.visionSize.points : 0
         let inside = o.inside.enabled
@@ -43,6 +43,7 @@ struct HUDView: View {
         // New keys widen the layout; the panel follows smoothly.
         .animation(.spring(response: 0.45, dampingFraction: 0.86), value: model.seen)
         .animation(Theme.snappy, value: model.notice)
+        .animation(Theme.snappy, value: model.feedback)
         .animation(Theme.snappy, value: model.correcting)
         .foregroundStyle(Theme.text)
         .opacity(model.options.opacity)
@@ -58,6 +59,11 @@ struct HUDView: View {
                 Label(n, systemImage: "checkmark.circle.fill").font(Theme.font(12 * s, .medium))
                     .foregroundStyle(Theme.text2).lineLimit(1)
                     .transition(.opacity.combined(with: .move(edge: right ? .trailing : .leading)))
+            }
+            if let f = model.feedback {
+                FeedbackBadge(flash: f, scale: s)
+                    .id(f.id)
+                    .transition(.asymmetric(insertion: .scale(scale: 0.85, anchor: right ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
             }
             if isRun, let i = model.instruction, !i.isEmpty {
                 Text("“\(i)”").font(Theme.font(12 * s)).foregroundStyle(Theme.text2)
@@ -150,6 +156,19 @@ struct HUDView: View {
             if !model.statusLine.isEmpty {
                 Text(model.statusLine).font(.system(size: 12 * s, design: .monospaced)).monospacedDigit()
                     .foregroundStyle(Theme.text2).lineLimit(1)
+            }
+            if isRun, let since = model.recordingSince {
+                // recording the AI: a red REC chip with the time so far
+                TimelineView(.periodic(from: since, by: 1)) { ctx in
+                    HStack(spacing: 5 * s) {
+                        Circle().fill(Theme.danger).frame(width: 6 * s, height: 6 * s)
+                        Text("REC \(ctx.date.timeIntervalSince(since).durationText)").font(Theme.font(11 * s, .bold)).monospacedDigit()
+                    }
+                    .foregroundStyle(Theme.dangerText)
+                    .padding(.horizontal, 7 * s).padding(.vertical, 2.5 * s)
+                    .background(Theme.danger.opacity(0.18), in: Capsule())
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
         }
     }
@@ -316,5 +335,26 @@ struct MouseHUD: View {
         .animation(.spring(response: 0.5, dampingFraction: 0.5), value: lean)
         .animation(.easeOut(duration: 0.12), value: buttons)
         .animation(.spring(response: 0.2, dampingFraction: 0.6), value: scrolling)
+    }
+}
+
+/// A reward / punish press: a green thumbs-up or red thumbs-down badge with what it covered and the counts so far.
+struct FeedbackBadge: View {
+    let flash: HUDModel.FeedbackFlash
+    let scale: CGFloat
+    var body: some View {
+        let s = scale, good = flash.kind == .good
+        let color = good ? Theme.good : Theme.bad
+        HStack(spacing: 8 * s) {
+            Image(systemName: good ? "hand.thumbsup.fill" : "hand.thumbsdown.fill")
+                .font(.system(size: 13 * s, weight: .semibold))
+                .foregroundStyle(color)
+                .symbolEffect(.bounce, value: flash.id)
+            Text(flash.text).font(Theme.font(12 * s, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
+            Text("\(flash.good) good · \(flash.bad) bad").font(Theme.font(11 * s)).monospacedDigit().foregroundStyle(Theme.muted)
+        }
+        .padding(.horizontal, 10 * s).padding(.vertical, 5 * s)
+        .background(color.opacity(0.16), in: Capsule())
+        .overlay(Capsule().strokeBorder(color.opacity(0.45)))
     }
 }

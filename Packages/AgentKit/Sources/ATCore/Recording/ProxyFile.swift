@@ -104,6 +104,18 @@ public final class ProxyWriter: @unchecked Sendable {
         return out
     }
 
+    /// Adds a chunk that is already delta-coded and compressed (copied from another proxy with the
+    /// same size and chunk length). Only between whole chunks: nothing may be pending.
+    public func appendCompressedChunk(_ compressed: Data, frames count: Int) {
+        precondition(pendingCount == 0, "a compressed chunk can only follow whole chunks")
+        frameCount += count
+        queue.async { [self] in
+            handle.write(compressed)
+            index.append((offset, UInt32(compressed.count), UInt32(count)))
+            offset += UInt64(compressed.count)
+        }
+    }
+
     /// Flushes the last chunk and writes the index. Safe to call once.
     public func finish() throws {
         flushChunk()
@@ -165,6 +177,28 @@ public final class ProxyReader {
         let c = try chunk(i / chunkFrames)
         let o = (i % chunkFrames) * frameBytes
         c.withUnsafeBytes { dst.copyMemory(from: $0.baseAddress! + o, byteCount: frameBytes) }
+    }
+
+    /// Copies frames `range` into a new proxy at `url`. Whole chunks are copied without decoding
+    /// when the range starts on a chunk boundary; the rest is decoded and compressed again.
+    public func copy(frames range: Range<Int>, to url: URL) throws {
+        let lo = max(0, range.lowerBound), hi = min(frameCount, range.upperBound)
+        let w = try ProxyWriter(url: url, width: width, height: height, chunkFrames: chunkFrames)
+        var i = lo
+        if lo % chunkFrames == 0 {
+            while i + chunkFrames <= hi, i / chunkFrames < index.count, index[i / chunkFrames].count == chunkFrames {
+                let e = index[i / chunkFrames]
+                w.appendCompressedChunk(data.subdata(in: (data.startIndex + e.offset) ..< (data.startIndex + e.offset + e.size)), frames: e.count)
+                i += chunkFrames
+            }
+        }
+        var buf = Data(count: frameBytes)
+        while i < hi {
+            try buf.withUnsafeMutableBytes { try read(frame: i, into: $0.baseAddress!) }
+            buf.withUnsafeBytes { w.append($0) }
+            i += 1
+        }
+        try w.finish()
     }
 
     public func frame(_ i: Int) throws -> Data {

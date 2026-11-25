@@ -84,6 +84,8 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
     /// value head sees similar numbers whatever scale the game's rewards use.
     public var rewardScale: Double?
     public var rewardScaleSamples = 0
+    /// Where rewards come from: the game's data bar, the Judge, or both.
+    public var rewards = RewardSettings()
     public init() {}
 
     /// Slot for each name, adding new names (nil once all slots are taken).
@@ -96,7 +98,7 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case inputNames, hyperparameters, updates, episodes, bestReward, bestUpdate, rewardScale, rewardScaleSamples }
+    enum CodingKeys: String, CodingKey { case inputNames, hyperparameters, updates, episodes, bestReward, bestUpdate, rewardScale, rewardScaleSamples, rewards }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -108,6 +110,7 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
         bestUpdate = try? c.decodeIfPresent(Int.self, forKey: .bestUpdate)
         rewardScale = try? c.decodeIfPresent(Double.self, forKey: .rewardScale)
         rewardScaleSamples = (try? c.decodeIfPresent(Int.self, forKey: .rewardScaleSamples)) ?? 0
+        rewards = (try? c.decodeIfPresent(RewardSettings.self, forKey: .rewards)) ?? RewardSettings()
     }
 }
 

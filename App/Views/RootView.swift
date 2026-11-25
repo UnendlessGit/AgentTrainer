@@ -101,9 +101,9 @@ struct StatusCluster: View {
             if app.labels.running {
                 Button {
                     app.tab = .library
-                    app.autoLabelTarget = AutoLabelTarget(recordings: app.labels.recordings)
+                    app.autoLabelTarget = AutoLabelTarget(recordings: app.labels.recordings, mode: app.labels.markingFeedback ? .feedback : .instructions)
                 } label: {
-                    status(color: Theme.ai, "Labelling \(Int(app.labels.progress.fraction * 100))%" + (app.labels.progress.secondsLeft.map { " · \(LabelProgressLine.left($0)) left" } ?? ""))
+                    status(color: Theme.ai, "\(app.labels.markingFeedback ? "Marking" : "Labelling") \(Int(app.labels.progress.fraction * 100))%" + (app.labels.progress.secondsLeft.map { " · \(LabelProgressLine.left($0)) left" } ?? ""))
                 }
                 .buttonStyle(.plain)
                 .help(app.labels.progress.status)

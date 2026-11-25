@@ -38,6 +38,13 @@ public final class RLCollector: @unchecked Sendable {
         /// Decisions taken in the current episode (recorded or not).
         public var steps = 0
         public var recording = false
+        /// The Judge's newest verdict (when it gives rewards).
+        public var judge: JudgeVerdict?
+        /// Reward the Judge gave in the current episode.
+        public var judgeReward = 0.0
+        /// Judge-only episodes: seconds into the episode and its length.
+        public var elapsed: Double?
+        public var episodeLength: Double?
         public init() {}
     }
 
@@ -75,6 +82,11 @@ public final class RLCollector: @unchecked Sendable {
     public var viewSizes: [String: Int] = [:]
     /// Longest episode kept when the environment sets no time limit.
     public var maxEpisodeSeconds = 600.0
+    /// Rewards from a Judge (`rewards.source` judge or both). Set before play starts.
+    public var judge: JudgeScorer?
+    public var rewards = RewardSettings()
+    /// Presses a key (the reset key between Judge-only episodes). Loop thread.
+    public var pressKey: ((UInt16) -> Void)?
 
     private let lock = NSLock()
     private var hold = false
@@ -140,6 +152,13 @@ public final class RLCollector: @unchecked Sendable {
     func handle(_ bar: RLBar.Frame?, frameSize size: CGSize, controllable: Bool) -> Tick {
         lock.lock(); let holding = hold, auto = autoStart; lock.unlock()
         defer { publish() }
+        if judge != nil, rewards.source == .judge {
+            // a data bar on screen is still kept out of the model's view; its contents aren't used
+            if let f = bar, size.width > 0, size.height > 0 {
+                lastMask = CGRect(x: f.rect.minX / size.width, y: f.rect.minY / size.height, width: f.rect.width / size.width, height: f.rect.height / size.height)
+            }
+            return timed(controllable: controllable, holding: holding)
+        }
         guard let f = bar else {
             misses += 1
             // A frame or two without the bar (a hitch): keep playing with what we knew.
@@ -180,6 +199,8 @@ public final class RLCollector: @unchecked Sendable {
                 lastCumulative = f.reward
                 started = Date()
                 limit = f.timeLimit
+                status.judgeReward = 0
+                judge?.reset()
                 // Seen from its start: right after waiting or ending (not joined half-way). Games may
                 // add small rewards from their very first frame, so the reward isn't a reliable sign.
                 let fresh = sawBetween && (f.timeLimit == nil || (f.timeLeft ?? 0) >= (f.timeLimit ?? 0) - 2)
@@ -232,8 +253,94 @@ public final class RLCollector: @unchecked Sendable {
 
     /// Call after the model acted on a tick: what it saw and chose.
     public func record(frame rgb: Data, classes: [Int32], views: [String: Data] = [:]) {
+        if let j = judge, rewards.source.usesJudge {
+            // what this frame shows is the outcome of the decision before it
+            if let v = j.push(rgb, size: frameSize, classes: classes) {
+                status.judge = v
+                let r = Float(rewards.judgeStrength) * v.score / Float(max(1, stepRateHz))
+                if let w = writer, w.steps > 0 { w.reward(r); status.judgeReward += Double(r) }
+                badStreak = v.bad >= Float(rewards.badThreshold) ? badStreak + 1 : 0
+            }
+        }
         guard let w = writer else { return }
         w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent, views: views)
+    }
+
+    // MARK: Judge-only episodes
+
+    /// Decisions in a row the Judge has been sure something bad is happening.
+    private var badStreak = 0
+    /// Between Judge-only episodes: the next one starts at this time (after the reset key).
+    private var resumeAt = Date.distantPast
+
+    /// Episodes on a timer: there's no game to say when one starts or ends. Each lasts
+    /// `rewards.episodeSeconds` (or ends early when the Judge is sure something bad happened and a
+    /// reset key is set); between episodes the reset key is pressed and the game given time to reset.
+    private func timed(controllable: Bool, holding: Bool) -> Tick {
+        let now = Date()
+        status.episodeLength = rewards.episodeSeconds
+        if episode == nil {
+            status.elapsed = nil
+            if holding { status.phase = .holding; return Tick(act: false, observation: nil, masks: maskList, newEpisode: false) }
+            guard now >= resumeAt, controllable else { status.phase = .waiting; return Tick(act: false, observation: nil, masks: maskList, newEpisode: false) }
+            // start one
+            status.environmentEpisode += 1
+            episode = status.environmentEpisode
+            status.steps = 0; status.reward = 0; status.judgeReward = 0
+            started = now
+            limit = rewards.episodeSeconds
+            badStreak = 0
+            judge?.reset()
+            lastCumulative = 0
+            if let dir = directory {
+                let name = String(format: "ep-%06d-%@", kept + 1, UUID().uuidString.prefix(6) as CVarArg)
+                writer = try? RLEpisodeWriter(directory: dir.appendingPathComponent(name), frameSize: frameSize, slots: slotCount, inputCount: 0, viewSizes: viewSizes)
+            }
+            status.phase = .playing
+            status.recording = writer != nil
+            return Tick(act: true, observation: nil, masks: maskList, newEpisode: true)
+        }
+        let elapsed = now.timeIntervalSince(started)
+        status.elapsed = elapsed
+        status.reward = status.judgeReward
+        if !controllable {
+            if writer != nil { discard("You took over (or the game wasn't in front), so this episode isn't used for training") }
+            episode = nil
+            resumeAt = now
+            status.phase = .waiting
+            return Tick(act: false, observation: nil, masks: maskList, newEpisode: false)
+        }
+        let badFor = Double(badStreak) / Double(max(1, stepRateHz))
+        let clearlyBad = rewards.endOnBad && rewards.resetKey != nil && badFor >= rewards.badHoldSeconds
+        if elapsed >= rewards.episodeSeconds || clearlyBad {
+            finishTimed(reason: clearlyBad ? .failure : .timeout, terminal: clearlyBad)
+            episode = nil
+            if let key = rewards.resetKey.flatMap({ KeyCatalog.info($0)?.keyCode }) { pressKey?(key) }
+            resumeAt = now.addingTimeInterval(rewards.resetKey == nil ? 0.3 : rewards.resetWaitSeconds)
+            status.phase = holding ? .holding : .waiting
+            return Tick(act: false, observation: nil, masks: maskList, newEpisode: false)
+        }
+        status.phase = .playing
+        status.steps += 1
+        return Tick(act: true, observation: nil, masks: maskList, newEpisode: false)
+    }
+
+    private func finishTimed(reason: RLBar.EndReason, terminal: Bool) {
+        guard let w = writer else { return }
+        writer = nil
+        guard w.steps >= 2 else { w.discard(); return }
+        lock.lock(); kept += 1; let index = kept, version = policy; lock.unlock()
+        let meta = RLEpisodeMeta(index: index, environmentEpisode: status.environmentEpisode, steps: w.steps, reward: status.judgeReward, endReason: reason,
+                                 terminal: terminal, seconds: Date().timeIntervalSince(started), timeLimit: rewards.episodeSeconds, frameSize: frameSize,
+                                 slots: slotCount, inputSlots: [], stepRateHz: stepRateHz, usedActionHistory: usesActionHistory, policyVersion: version)
+        do {
+            try w.finish(meta)
+            onEpisode?(meta, w.directory)
+        } catch {
+            w.discard()
+            onDiscard?("Couldn't save the episode: \(error.localizedDescription)")
+        }
+        status.recording = false
     }
 
     /// Ends play: an episode in progress is thrown away (it didn't finish).
@@ -279,7 +386,7 @@ public final class RLCollector: @unchecked Sendable {
         lastCumulative = finalReward
         guard w.steps >= 2 else { w.discard(); return }
         lock.lock(); kept += 1; let index = kept, version = policy; lock.unlock()
-        let meta = RLEpisodeMeta(index: index, environmentEpisode: episode ?? 0, steps: w.steps, reward: Double(finalReward), endReason: reason,
+        let meta = RLEpisodeMeta(index: index, environmentEpisode: episode ?? 0, steps: w.steps, reward: Double(finalReward) + status.judgeReward, endReason: reason,
                                  terminal: terminal, seconds: Date().timeIntervalSince(started), timeLimit: limit, frameSize: frameSize,
                                  slots: slotCount, inputSlots: slots, stepRateHz: stepRateHz, usedActionHistory: usesActionHistory, policyVersion: version)
         do {

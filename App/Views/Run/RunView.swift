@@ -20,6 +20,7 @@ struct RunView: View {
                             TargetGrid(windows: app.windows, modelNumbers: run.selectedModel.map { Set($0.definition.architecture.extraViews.map(\.number)) }, disabled: run.isRunning)
                         }
                         if run.selectedModel?.definition.usesInstructions == true { instruction }
+                        RecordAICard(app: app)
                     }
                     .padding(.bottom, 32)
                 }
@@ -75,6 +76,8 @@ struct RunView: View {
                         }
                         .toggleStyle(.oled)
                         .disabled(run.isRunning)
+                        FeedbackRows(settings: app.settings, running: true)
+                        SplitRows(settings: app.settings, running: true)
                         HUDRows(title: "Run HUD", options: $run.prefs.hud, showsVision: true)
                         InsideSettingsRows(app: app, options: $run.prefs.hud.inside, model: run.selectedModel, running: run.isRunning, costMs: run.stats.insightMs)
                     }
@@ -226,6 +229,94 @@ struct BlockedKeysEditor: View {
                 (k, KeyCatalog.info(k).map { $0.id.hasPrefix("r") && $0.id != "return" ? "R " + $0.label : $0.label } ?? k)
             }, isOn: { blocked.contains($0) }) { k in
                 withAnimation(Theme.snappy) { if blocked.contains(k) { blocked.remove(k) } else { blocked.insert(k) } }
+            }
+        }
+    }
+}
+
+/// Run › Record the AI: saves the AI playing as an ordinary recording (its actions are the
+/// training data), with your reward / punish presses as good and bad moments.
+struct RecordAICard: View {
+    let app: AppModel
+
+    var body: some View {
+        let run = app.runner, st = app.settings.stored
+        let recording = run.isRecording
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                ZStack {
+                    Circle().fill(Theme.danger.opacity(recording ? 0.22 : 0.12)).frame(width: 40, height: 40)
+                    Circle().fill(Theme.danger).frame(width: recording ? 14 : 12, height: recording ? 14 : 12)
+                        .opacity(recording ? 1 : 0.85)
+                        .phaseAnimator(recording ? [1.0, 0.45] : [1.0]) { v, p in v.opacity(p) } animation: { _ in .easeInOut(duration: 0.8) }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(recording ? "Recording the AI" : "Record the AI").font(Theme.font(16, .semibold))
+                        if let since = run.recordingSince {
+                            TimelineView(.periodic(from: since, by: 1)) { ctx in
+                                Text(ctx.date.timeIntervalSince(since).durationText).font(Theme.font(14, .semibold)).monospacedDigit().foregroundStyle(Theme.dangerText)
+                            }
+                        }
+                    }
+                    Text(recording
+                         ? "Everything it does is saved as an ordinary recording. Reward and punish the moments that matter."
+                         : "Save the AI playing as an ordinary recording: its actions become training data, and your reward and punish presses mark good and bad moments for the Judge.")
+                        .font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                button
+            }
+            if run.isRunning || run.goodMarks + run.badMarks > 0 {
+                FeedbackStrip(good: run.goodMarks, bad: run.badMarks, settings: st, active: recording,
+                              inactiveHint: "Start recording (\(st.recordAIHotkey.display)), then reward and punish")
+                    .transition(.opacity)
+            }
+            footer
+        }
+        .padding(18)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(recording ? Theme.danger.opacity(0.45) : Theme.hairline, lineWidth: recording ? 1.5 : 1))
+        .animation(Theme.spring, value: recording)
+        .animation(Theme.spring, value: run.isRunning)
+    }
+
+    @ViewBuilder private var button: some View {
+        let run = app.runner, key = app.settings.stored.recordAIHotkey.display
+        if run.isRecording {
+            Button { run.toggleRecording() } label: { Label("Stop and save", systemImage: "stop.fill") }
+                .buttonStyle(.atSmallDestructive).help("Stops recording and saves (\(key)). The AI keeps playing.")
+        } else if run.isRunning {
+            Button { run.toggleRecording() } label: { Label("Record", systemImage: "record.circle") }
+                .buttonStyle(.atSmallPrimary).help("Start recording the AI (\(key))")
+        } else {
+            Button { Task { await run.startRecordingRun() } } label: { Label("Start and record", systemImage: "record.circle") }
+                .buttonStyle(.atSmall).disabled(run.isStarting || run.selectedModel?.checkpoints.isEmpty != false)
+                .help("Starts the AI and records it from the first moment. While it runs, \(key) starts and stops recording.")
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        let run = app.runner, lib = app.library
+        let folder = app.recorder.destination.standardizedFileURL == lib.fs.root.standardizedFileURL ? "Unsorted" : app.recorder.destination.lastPathComponent
+        HStack(spacing: 10) {
+            if run.savingRecording {
+                ProgressView().controlSize(.small)
+                Text(lib.splitting.isEmpty ? "Saving the recording…" : "Splitting the recording into parts…").font(Theme.font(12)).foregroundStyle(Theme.text2)
+            } else if let last = run.lastRecording {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.live).font(.system(size: 12))
+                Text("\(run.savedRecordings) saved · \(last.deletingPathExtension().lastPathComponent)").font(Theme.font(12)).foregroundStyle(Theme.text2).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Button("Show in Library") {
+                    app.library.selectedFolder = last.deletingLastPathComponent()
+                    app.libraryUI.selection = [last]
+                    app.libraryUI.anchor = last
+                    app.tab = .library
+                }
+                .buttonStyle(.atQuiet)
+            } else {
+                Text("Saved to \(folder) (Record tab › Save to)\(app.settings.stored.split.enabled ? ", split into parts of about \(String(format: "%g", app.settings.stored.split.minutes)) min" : "").")
+                    .font(Theme.font(12)).foregroundStyle(Theme.faint)
             }
         }
     }

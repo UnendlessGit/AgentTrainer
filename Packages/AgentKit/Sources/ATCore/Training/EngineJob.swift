@@ -48,6 +48,8 @@ public struct AutoLabelRequest: Codable, Sendable {
     /// Video the model watches per clip: frames per second and pixels per frame.
     public var framesPerSecond = 2.0
     public var maxPixels = LabelVideoDetail.standard.maxPixels
+    /// Set: mark good and bad moments by these rules instead of writing instructions.
+    public var feedbackRules: String?
     public init(recordings: [URL], modelDirectory: URL) { self.recordings = recordings; self.modelDirectory = modelDirectory }
 
     public init(from d: Decoder) throws {
@@ -63,6 +65,7 @@ public struct AutoLabelRequest: Codable, Sendable {
         replaceAutomatic = (try? c.decode(Bool.self, forKey: .replaceAutomatic)) ?? x.replaceAutomatic
         framesPerSecond = (try? c.decode(Double.self, forKey: .framesPerSecond)) ?? x.framesPerSecond
         maxPixels = (try? c.decode(Int.self, forKey: .maxPixels)) ?? x.maxPixels
+        feedbackRules = try? c.decodeIfPresent(String.self, forKey: .feedbackRules)
     }
 }
 
