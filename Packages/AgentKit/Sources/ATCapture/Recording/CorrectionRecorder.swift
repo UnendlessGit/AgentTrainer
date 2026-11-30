@@ -21,6 +21,9 @@ import ScreenCaptureKit
 /// The AI's input is recorded as synthetic events (`InputEventRecord.isSynthetic`), so the Library
 /// can tell the two apart.
 public final class CorrectionRecorder: @unchecked Sendable {
+    /// Longest stretch after the correction shortcut left out of training while you react.
+    public static let reactionSeconds = 0.5
+
     public struct Config: @unchecked Sendable {
         /// The window to capture; nil when frames are fed in with `process` (tests).
         public var target: CaptureTarget?
@@ -488,7 +491,13 @@ public final class CorrectionRecorder: @unchecked Sendable {
         var ann = RecordingAnnotations()
         if job.kind == .correction {
             let historyEnd = max(0, Double(Int64(job.begin) - Int64(first)) / 1e9)
-            ann.modelControlled = historyEnd > 0 ? [TimeRange(start: 0, end: historyEnd)] : []
+            // The shortcut freezes the AI before you act: until your first input (at most
+            // `reactionSeconds`) nobody is playing, and training on it would teach doing nothing
+            // exactly where the AI went wrong. It counts with the AI's part: context, not learned from.
+            let firstInput = rebased.first { !$0.isSynthetic && [.keyDown, .buttonDown, .mouseMove, .scroll, .flagsChanged].contains($0.kind)
+                && Double($0.timeNs) / 1e9 >= historyEnd }.map { Double($0.timeNs) / 1e9 }
+            let learnFrom = max(historyEnd, min(firstInput ?? .infinity, historyEnd + Self.reactionSeconds, meta.duration))
+            ann.modelControlled = learnFrom > 0 ? [TimeRange(start: 0, end: learnFrom)] : []
         }
         // your Trim presses (recordings of the AI only): those seconds are left out of training
         func sec(_ h: UInt64) -> Double { Double(Int64(h) - Int64(first)) / 1e9 }

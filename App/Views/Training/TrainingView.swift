@@ -142,11 +142,11 @@ struct TrainingView: View {
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(p.map { $0.step.formatted() } ?? "\(entry.definition.trainedSteps)").displayStyle(38).contentTransition(.numericText())
-                    Text("/ \((p?.totalSteps ?? entry.definition.training.totalSteps).formatted())").font(Theme.font(19, .semibold)).foregroundStyle(Theme.faint)
+                    Text(p.map { $0.runStep.formatted() } ?? "\(entry.definition.trainedSteps)").displayStyle(38).contentTransition(.numericText())
+                    Text("/ \((p?.runTotal ?? entry.definition.training.totalSteps).formatted())").font(Theme.font(19, .semibold)).foregroundStyle(Theme.faint)
                 }
                 GeometryReader { g in
-                    let f = Double(p?.step ?? entry.definition.trainedSteps) / Double(max(1, p?.totalSteps ?? entry.definition.training.totalSteps))
+                    let f = p?.runFraction ?? Double(entry.definition.trainedSteps) / Double(max(1, entry.definition.training.totalSteps))
                     ZStack(alignment: .leading) {
                         Capsule().fill(Theme.track)
                         Capsule().fill(Theme.text).frame(width: max(4, g.size.width * min(1, f)))

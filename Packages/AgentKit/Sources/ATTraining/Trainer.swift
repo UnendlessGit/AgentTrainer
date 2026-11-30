@@ -105,7 +105,7 @@ public final class Trainer: @unchecked Sendable {
         emit(.dataset(DatasetSummary(
             trainRecordings: trainRecs.count, validationRecordings: valRecs.count,
             trainSeconds: Double(trainSet.totalSteps) / Double(a.stepRateHz), validationSeconds: Double(valSet.totalSteps) / Double(a.stepRateHz),
-            trainClips: loader.clipsPerEpoch, validationClips: valSet.validationClips(limit: 24).count,
+            trainClips: loader.clipsPerEpoch, validationClips: valSet.validationClips(limit: 32).count,
             instructionCoverage: Double(withText) / Double(max(1, trainSet.totalSteps)),
             mouseUnitScale: def.actions.mouseUnitScale, batchSize: batch, accumulation: accumulation)))
 
@@ -117,8 +117,11 @@ public final class Trainer: @unchecked Sendable {
         let opt = FusedAdamW(learningRate: Float(hp.learningRate), betas: (Float(hp.beta1), Float(hp.beta2)), eps: 1e-8,
                              weightDecay: Float(hp.weightDecay), computeType: computeType)
         opt.keepsFP32 = PolicyModel.keepsFP32
+        // An unfinished run resumes with its schedule and optimizer. Anything else - a finished run,
+        // weights from RL Training, a checkpoint picked to start from - starts a new run from those
+        // weights: fresh optimizer, full warmup and schedule over `totalSteps` more steps.
         var startStep = 0
-        var resumeFrom = resumeCheckpoint(def)
+        var (resumeFrom, resuming) = startPoint(def, totalSteps: hp.totalSteps)
         while let ck = resumeFrom {
             do {
                 try master.loadWeights(from: ck.appendingPathComponent(ModelPackage.weights))
@@ -126,15 +129,21 @@ public final class Trainer: @unchecked Sendable {
             } catch WeightIOError.notFinite {
                 log("Skipping \(ck.lastPathComponent): its weights are broken (NaN) from an earlier failed run")
                 resumeFrom = previousCheckpoint(before: ck.lastPathComponent)
+                resuming = resumeFrom.map { continuesRun($0, totalSteps: hp.totalSteps) } ?? false
             }
         }
         if let ck = resumeFrom {
-            let optURL = ck.appendingPathComponent(ModelPackage.optimizer)
-            if FileManager.default.fileExists(atPath: optURL.path) {
-                opt.update(parameters: ModuleParameters.unflattened(try loadArrays(url: optURL)))
+            let st = Self.state(of: ck)
+            if resuming, let st {
+                opt.update(parameters: ModuleParameters.unflattened(try loadArrays(url: ck.appendingPathComponent(ModelPackage.optimizer))))
+                startStep = st.runStep ?? st.step
+                baseSteps = st.step - startStep
+                log("Resuming from \(ck.lastPathComponent) at step \(startStep) of \(hp.totalSteps)")
+            } else {
+                resuming = false
+                baseSteps = max(def.trainedSteps, newestCheckpointStep())
+                log("New training run of \(hp.totalSteps) steps from \(ck.lastPathComponent)")
             }
-            if let st = try? JSONDecoder().decode(CheckpointState.self, from: Data(contentsOf: ck.appendingPathComponent(ModelPackage.state))) { startStep = st.step }
-            log("Resuming from \(ck.lastPathComponent)")
         } else if let pre = AppPathsHelper.pretrained(def.initialization, root: request.pretrainedRoot) {
             let r = try P2PImporter.load(checkpoint: pre, into: master)
             log("Initialized from Pixel2Play (\(r))")
@@ -155,8 +164,14 @@ public final class Trainer: @unchecked Sendable {
         compute.visionGradientFrames = min(32, length)
         eval(master, compute)
 
-        if !def.architectureLocked {
+        // Run captures the pointer the way these recordings did.
+        let withCursor = trainRecs.filter(\.meta.showsCursor).count * 2 > trainRecs.count
+        if !def.architectureLocked || def.recordedWithCursor != withCursor {
+            if let was = def.recordedWithCursor, was != withCursor {
+                log("These recordings \(withCursor ? "show" : "hide") the mouse pointer (earlier ones didn't): Run will \(withCursor ? "show" : "hide") it too")
+            }
             def.architectureLocked = true
+            def.recordedWithCursor = withCursor
             try ModelPackage.write(def, to: request.modelURL)
         }
 
@@ -245,12 +260,13 @@ public final class Trainer: @unchecked Sendable {
         // a fresh run starts over (an old "best" from a previous run would not be comparable).
         var bestValidation = Double.infinity
         let bestDir = request.modelURL.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(Self.bestName)
-        if startStep > 0, let st = try? JSONDecoder().decode(CheckpointState.self, from: Data(contentsOf: bestDir.appendingPathComponent(ModelPackage.state))),
-           let v = st.validationLoss {
+        if resuming, let st = Self.state(of: bestDir), let v = st.validationLoss {
             bestValidation = v; bestStep = st.step
-        } else if startStep == 0 {
+        } else if !resuming && validator == nil {
+            // a new run without held-out recordings never writes a "best": don't leave an old one in use
             try? FileManager.default.removeItem(at: bestDir)
         }
+        // (a new run with validation replaces the old "best" at its first check)
         var checksWithoutImprovement = 0
         var stoppedEarly = false
         let logHandle = Self.openLog(request.modelURL)
@@ -275,8 +291,13 @@ public final class Trainer: @unchecked Sendable {
                 for _ in 0 ..< batch { clips.append(try loader.next()) }
                 mark("1 wait for data")
                 let S = a.frameSize, T = length
-                let frames = stacked(clips.map { augmenter(MLXArray($0.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType) })
-                let acts = MLXArray(clips.flatMap(\.classes), [clips.count, T, space.slotCount])
+                var classes: [Int32] = []
+                let frames = stacked(clips.map { c -> MLXArray in
+                    let (f, geometry) = augmenter.augment(MLXArray(c.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType)
+                    classes += geometry.map { Self.warpPointer(c.classes, $0, space: space) } ?? c.classes
+                    return f
+                })
+                let acts = MLXArray(classes, [clips.count, T, space.slotCount])
                 let mask = MLXArray(clips.flatMap(\.mask), [clips.count, T])
                 let (text, present) = textArrays(clips, dropout: true)
                 let keep = MLXArray(clips.flatMap { _ in Self.historyKeepMask(length: T, dropout: hp.historyDropout) }, [clips.count, T])
@@ -415,23 +436,23 @@ public final class Trainer: @unchecked Sendable {
             let dt = Date().timeIntervalSince(t0)
             if Date().timeIntervalSince(lastEmit) > 0.4 || step == hp.totalSteps {
                 lastEmit = Date()
-                let p = TrainingProgress(step: step, totalSteps: hp.totalSteps, epoch: loader.epochProgress, loss: losses[0],
+                let p = TrainingProgress(step: baseSteps + step, totalSteps: baseSteps + hp.totalSteps, epoch: loader.epochProgress, loss: losses[0],
                                          headLosses: Array(losses[1...]), learningRate: lr, gradNorm: gradNorm, secondsPerStep: dt,
                                          framesPerSecond: Double(batch * accumulation * length) / dt,
-                                         gpuMemoryGB: Double(MLX.GPU.activeMemory) / 1e9, peakMemoryGB: Double(MLX.GPU.peakMemory) / 1e9)
+                                         gpuMemoryGB: Double(MLX.GPU.activeMemory) / 1e9, peakMemoryGB: Double(MLX.GPU.peakMemory) / 1e9, runStart: baseSteps)
                 emit(.progress(p))
                 Self.append(logHandle, TrainingLogLine(progress: p))
             }
 
             if let v = validator, step % hp.validateEverySteps == 0 || step == hp.totalSteps {
                 emit(.phase(.validating, "Validating"))
-                if let m = v.run(model: compute, embed: { c in textArrays([c], dropout: false) }, language: { c in languageInputs([c]) }, views: { c in [c].viewInputs(a.extraViews, length: length).map { $0.inputs(from: $0.arrays) } }, step: step) {
+                if let m = v.run(model: compute, embed: { c in textArrays([c], dropout: false) }, language: { c in languageInputs([c]) }, views: { c in [c].viewInputs(a.extraViews, length: length).map { $0.inputs(from: $0.arrays) } }, step: baseSteps + step) {
                     emit(.validation(m))
                     Self.append(logHandle, TrainingLogLine(validation: m))
-                    let total = m.nll.enumerated().map { $0.element * ActionSpaceConfig.lossScale(classes: [space.keyClasses, space.pointerClasses, space.xClasses, space.yClasses][$0.offset]) }.reduce(0, +)
+                    let total = Self.selectionLoss(m, space: space)
                     if total < bestValidation {
                         bestValidation = total
-                        bestStep = step
+                        bestStep = baseSteps + step
                         checksWithoutImprovement = 0
                         if hp.saveBest {
                             try saveBest(master: master, step: step, validationLoss: total, trainLoss: lastLoss, epoch: loader.epochProgress)
@@ -463,17 +484,42 @@ public final class Trainer: @unchecked Sendable {
             try? ModelPackage.write(latest, to: request.modelURL)
         }
         if stoppedEarly {
-            emit(.phase(.finished, "Stopped early at step \(step): the held-out loss stopped improving (best at step \(bestStep ?? step))"))
+            emit(.phase(.finished, "Stopped early at step \(step): the held-out loss stopped improving (best at step \((bestStep ?? baseSteps + step) - baseSteps))"))
         } else {
             emit(.phase(stopRequested ? .stopped : .finished, stopRequested ? "Stopped at step \(step)" : "Finished \(step) steps"))
         }
     }
 
+    /// Absolute pointer labels moved with the picture's rotation / scale / shift, so a click is
+    /// still on what it was on (relative movement and keys don't change). `classes`: T × slots.
+    static func warpPointer(_ classes: [Int32], _ g: Augmenter.Geometry, space: ActionSpaceConfig) -> [Int32] {
+        guard space.mouseMode == .absolute, space.movesMouse else { return classes }
+        var c = classes
+        let ix = space.keySlots + space.pointerSlots, iy = ix + 1, cols = space.absoluteColumns, rows = space.absoluteRows
+        for t in stride(from: 0, to: c.count, by: space.slotCount) {
+            let (u, v) = g.map((Double(c[t + ix]) + 0.5) / Double(cols), (Double(c[t + iy]) + 0.5) / Double(rows))
+            c[t + ix] = Int32(min(cols - 1, max(0, Int(u * Double(cols)))))
+            c[t + iy] = Int32(min(rows - 1, max(0, Int(v * Double(rows)))))
+        }
+        return c
+    }
+
     static let bestName = "best"
+
+    /// What "best" and early stopping compare: the held-out loss averaged with the same loss when
+    /// the past actions are hidden. With past actions visible a model that copies itself scores
+    /// well while playing badly (the classic failure: it never learned to react to the screen);
+    /// half the weight on the history-hidden loss favours models that decide from what they see.
+    static func selectionLoss(_ m: ValidationMetrics, space: ActionSpaceConfig) -> Double {
+        let classes = [space.keyClasses, space.pointerClasses, space.xClasses, space.yClasses]
+        let total = m.nll.enumerated().map { $0.element * ActionSpaceConfig.lossScale(classes: classes[$0.offset]) }.reduce(0, +)
+        return total + 0.5 * (m.historyReliance ?? 0)
+    }
 
     /// Writes the current weights as checkpoint "best" (no optimizer state: it is a model to run,
     /// and training can still resume from it).
-    private func saveBest(master: PolicyModel, step: Int, validationLoss: Double, trainLoss: Double, epoch: Double) throws {
+    private func saveBest(master: PolicyModel, step runStep: Int, validationLoss: Double, trainLoss: Double, epoch: Double) throws {
+        let step = baseSteps + runStep
         let dir = request.modelURL.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(Self.bestName)
         let tmp = request.modelURL.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(".best-writing")
         try? FileManager.default.removeItem(at: tmp)
@@ -533,10 +579,13 @@ public final class Trainer: @unchecked Sendable {
         return minLR + (hp.learningRate - minLR) * 0.5 * (1 + cos(Double.pi * min(1, p)))
     }
 
-    static func autoBatch(_ a: PolicyArchitecture, limitGB: Double, bf16: Bool) -> Int {
+    /// Clips per batch for clips of `steps` decisions (default: the model's memory).
+    static func autoBatch(_ a: PolicyArchitecture, limitGB: Double, bf16: Bool, steps: Int? = nil) -> Int {
         // Measured on M3 Max: P2P-150M, 10 s @ 30 Hz clip ≈ 9.8 GB (bf16) / 19 GB (fp32).
-        let tokens = Double(a.contextSteps) / 300
-        let perClip = (bf16 ? 9.8 : 19.4) * Double(a.layers) / 10 * pow(Double(a.width) / 1024, 1.5) * pow(tokens, 1.6) + 1
+        func gb(_ t: Int) -> Double { (bf16 ? 9.8 : 19.4) * Double(a.layers) / 10 * pow(Double(a.width) / 1024, 1.5) * pow(Double(t) / 300, 1.6) }
+        let ctx = a.contextSteps, n = steps ?? ctx
+        // Attention never reaches further back than the memory: beyond it, memory grows ~linearly.
+        let perClip = (n <= ctx ? gb(n) : gb(ctx) * Double(n) / Double(ctx)) + 1
         return max(1, min(4, Int((limitGB * 0.85 - 2) / perClip)))
     }
 
@@ -547,25 +596,59 @@ public final class Trainer: @unchecked Sendable {
         return ModelPackage.checkpointNames(request.modelURL).filter { $0.hasPrefix("step-") && $0 < name }.last.map { dir.appendingPathComponent($0) }
     }
 
-    private func resumeCheckpoint(_ def: ModelDefinition) -> URL? {
-        let names = ModelPackage.checkpointNames(request.modelURL)
-        let dir = request.modelURL.appendingPathComponent(ModelPackage.checkpoints)
-        if let r = request.resumeFrom, names.contains(r) { return dir.appendingPathComponent(r) }
-        return names.filter { $0.hasPrefix("step-") }.last.map { dir.appendingPathComponent($0) }
+    /// Steps the model had before this run (checkpoint names and `trainedSteps` count over its whole life).
+    private var baseSteps = 0
+
+    static func state(of checkpoint: URL) -> CheckpointState? {
+        (try? Data(contentsOf: checkpoint.appendingPathComponent(ModelPackage.state))).flatMap { try? JSONDecoder().decode(CheckpointState.self, from: $0) }
     }
 
-    private func saveCheckpoint(master: PolicyModel, opt: FusedAdamW, def: inout ModelDefinition, step: Int, loss: Double, epoch: Double) throws {
+    /// A behaviour-training checkpoint from a run that hasn't reached `totalSteps` (its optimizer
+    /// state is saved with it). RL checkpoints and "best" have none: they start new runs.
+    func continuesRun(_ checkpoint: URL, totalSteps: Int) -> Bool {
+        guard FileManager.default.fileExists(atPath: checkpoint.appendingPathComponent(ModelPackage.optimizer).path),
+              let st = Self.state(of: checkpoint) else { return false }
+        return (st.runStep ?? st.step) < totalSteps
+    }
+
+    /// Where training starts and whether it resumes that run: the checkpoint picked to resume
+    /// from; else the newest checkpoint when its run is unfinished; else (a new run) the weights
+    /// Run uses (the active checkpoint), or the newest checkpoint.
+    func startPoint(_ def: ModelDefinition, totalSteps: Int) -> (URL?, Bool) {
+        let names = ModelPackage.checkpointNames(request.modelURL)
+        let dir = request.modelURL.appendingPathComponent(ModelPackage.checkpoints)
+        if let r = request.resumeFrom, names.contains(r) {
+            let u = dir.appendingPathComponent(r)
+            return (u, continuesRun(u, totalSteps: totalSteps))
+        }
+        let steps = names.filter { $0.hasPrefix("step-") }
+        if let newest = steps.last, continuesRun(dir.appendingPathComponent(newest), totalSteps: totalSteps) {
+            return (dir.appendingPathComponent(newest), true)
+        }
+        let start = def.activeCheckpoint.flatMap { names.contains($0) ? $0 : nil } ?? steps.last
+        return (start.map { dir.appendingPathComponent($0) }, false)
+    }
+
+    private func newestCheckpointStep() -> Int {
+        ModelPackage.checkpointNames(request.modelURL).filter { $0.hasPrefix("step-") }.compactMap { Int($0.dropFirst(5)) }.max() ?? 0
+    }
+
+    /// `runStep`: this run's step (the checkpoint is named by the model's overall step).
+    private func saveCheckpoint(master: PolicyModel, opt: FusedAdamW, def: inout ModelDefinition, step runStep: Int, loss: Double, epoch: Double) throws {
+        let step = baseSteps + runStep
         let name = CheckpointState.name(step: step)
         let dir = request.modelURL.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(name)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try master.saveWeights(to: dir.appendingPathComponent(ModelPackage.weights), metadata: ["step": "\(step)"])
         try save(arrays: Dictionary(uniqueKeysWithValues: opt.state().flattened()), url: dir.appendingPathComponent(ModelPackage.optimizer))
-        let state = CheckpointState(step: step, epoch: epoch, trainLoss: loss, validationLoss: nil, rngSeed: 0, dataCursor: 0)
+        let state = CheckpointState(step: step, epoch: epoch, trainLoss: loss, validationLoss: nil, rngSeed: 0, dataCursor: 0,
+                                    runStep: runStep, runSteps: def.training.totalSteps)
         try JSONEncoder().encode(state).write(to: dir.appendingPathComponent(ModelPackage.state))
         var latest = (try? ModelPackage.read(request.modelURL)) ?? def
         latest.trainedSteps = step
         latest.lastTrainedAt = Date()
         latest.actions.mouseUnitScale = def.actions.mouseUnitScale
+        latest.recordedWithCursor = def.recordedWithCursor
         latest.architectureLocked = true
         try ModelPackage.write(latest, to: request.modelURL)
         def = latest

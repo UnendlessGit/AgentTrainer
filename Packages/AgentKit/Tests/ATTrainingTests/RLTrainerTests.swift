@@ -38,14 +38,43 @@ final class RLTrainerTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(RLEpisodeMeta.self, from: JSONSerialization.data(withJSONObject: old)).constraints)
     }
 
-    func testClipsTrainEveryStepOnceWithContext() {
-        // via the public behaviour of clips(): 50 steps, clips of 20 overlapping by 10
+    func testClipsTrainEveryStepOnceWithFullMemory() {
+        // memory of 10 decisions (9 of context), 8 trained per clip
         let dir = FileManager.default.temporaryDirectory
         let t = RLTrainer(request: RLSessionRequest(modelURL: dir, sessionDirectory: dir, pretrainedRoot: dir, memoryLimitGB: 4), emit: { _ in })
-        t.setLengthForTesting(20)
-        let counts = t.trainedStepCounts(episodeSteps: [50, 7])
+        t.setClipsForTesting(context: 9, span: 8)
+        let counts = t.trainedStepCounts(episodeSteps: [50, 7, 17, 18])
         XCTAssertEqual(counts[0], Array(repeating: 1, count: 50))
         XCTAssertEqual(counts[1], Array(repeating: 1, count: 7))
+        XCTAssertEqual(counts[2], Array(repeating: 1, count: 17))
+        XCTAssertEqual(counts[3], Array(repeating: 1, count: 18))
+        // every trained decision sees as much of the past as it had while playing (attention
+        // reaches at most 9 back in both)
+        for c in t.clipsFor(steps: [50]) {
+            for (i, trained) in c.train.enumerated() where trained {
+                XCTAssertEqual(min(i, 9), min(c.start + i, 9), "step \(c.start + i) trained with \(i) decisions of context")
+            }
+        }
+    }
+
+    func testBootstrapAndCreditHorizon() {
+        // cut off with a known future: the bootstrap value stands in for it
+        let g = RLTrainer.gae(rewards: [0, 0], values: [0, 2], terminal: false, bootstrap: 4, gamma: 0.5, lambda: 1)
+        XCTAssertEqual(g.ret, [1, 2])
+        var hp = RLHyperparameters()
+        XCTAssertEqual(hp.lambda(rate: 30), pow(0.5, 1.0 / 30), accuracy: 1e-12) // 1 s half-life
+        hp.creditHalfLifeSeconds = nil; hp.gaeLambda = 0.9
+        XCTAssertEqual(hp.lambda(rate: 30), 0.9)
+    }
+
+    func testOldLambdaSettingsMigrate() throws {
+        func decode(_ lambda: Double) throws -> RLHyperparameters {
+            try JSONDecoder().decode(RLHyperparameters.self, from: JSONSerialization.data(withJSONObject: ["gaeLambda": lambda]))
+        }
+        XCTAssertEqual(try decode(0.95).creditHalfLifeSeconds, 1.0) // the old default → the new default
+        XCTAssertNil(try decode(0.9).creditHalfLifeSeconds)          // a chosen λ stays
+        let round = try JSONDecoder().decode(RLHyperparameters.self, from: JSONEncoder().encode(RLHyperparameters()))
+        XCTAssertEqual(round.creditHalfLifeSeconds, 1.0)
     }
 
     /// Slow (minutes): set AT_RL_LEARNING_TEST=1 to run it.
@@ -108,6 +137,7 @@ final class RLTrainerTests: XCTestCase {
             try model.loadWeights(from: w)
             model.train(false)
             let stepper = PolicyStepper(model: model)
+            stepper.computesValue = true // as in a game: PPO learns from the playing policy's own numbers
             var dirs: [URL] = [], hits = 0, total = 0
             for _ in 0 ..< 32 {
                 episodeIndex += 1
@@ -121,7 +151,7 @@ final class RLTrainerTests: XCTestCase {
                     let keys = Set(r.classes.prefix(space.keySlots))
                     let right = keys.contains(v > 0 ? aClass : dClass), wrong = keys.contains(v > 0 ? dClass : aClass)
                     let reward: Float = (right ? 1 : 0) - (wrong ? 1 : 0)
-                    writer.append(frame: frameData, classes: r.classes, values: [v], present: [true])
+                    writer.append(frame: frameData, classes: r.classes, values: [v], present: [true], logProb: r.logProb, value: r.value)
                     writer.reward(reward)
                     sum += Double(reward)
                     hits += right && !wrong ? 1 : 0; total += 1

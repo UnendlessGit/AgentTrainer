@@ -30,7 +30,12 @@ final class PreparedRecording {
     }
 }
 
-struct ClipRef: Hashable { let recording: Int; let start: Int }
+struct ClipRef: Hashable {
+    let recording: Int
+    let start: Int
+    /// Only the first `trainEnd` steps count (a recording's first clip, which the next clip overlaps).
+    var trainEnd: Int? = nil
+}
 
 /// Recordings resampled to the model's control rate and cut into clips of `length` timesteps.
 final class TrainingDataset {
@@ -54,23 +59,32 @@ final class TrainingDataset {
 
     var totalSteps: Int { recordings.reduce(0) { $0 + $1.stepCount } }
 
-    /// Clips with a random phase per recording (like P2P), skipping clips with almost nothing to learn.
+    /// Clips with a random phase per recording (like P2P), skipping clips with almost nothing to
+    /// learn. The steps before the phase get a clip of their own that trains only them, so no step
+    /// is trained twice in an epoch.
     func clips(seed: UInt64) -> [ClipRef] {
         var rng = SplitMix(seed)
         var out: [ClipRef] = []
         for (ri, r) in recordings.enumerated() {
             guard r.stepCount > length / 4 else { continue }
             let phase = r.stepCount > length ? Int(rng.next() % UInt64(length)) : 0
-            var s = phase - (phase > 0 ? length : 0)
-            while s < r.stepCount - length / 4 {
-                let start = max(0, s)
-                let end = min(r.stepCount, start + length)
-                let useful = r.lossMask[start ..< end].lazy.filter { $0 }.count
-                if useful >= length / 10 { out.append(ClipRef(recording: ri, start: start)) }
-                s += length
-            }
+            out += Self.plan(lossMask: r.lossMask, length: length, phase: phase).map { ClipRef(recording: ri, start: $0.start, trainEnd: $0.trainEnd) }
         }
         out.shuffle(using: &rng)
+        return out
+    }
+
+    /// One recording's clips (start, steps trained when not all) for a phase in 0..<length.
+    static func plan(lossMask: [Bool], length: Int, phase: Int) -> [(start: Int, trainEnd: Int?)] {
+        let n = lossMask.count
+        var out: [(start: Int, trainEnd: Int?)] = []
+        if phase > 0, lossMask[0 ..< min(phase, n)].lazy.filter({ $0 }).count >= length / 10 { out.append((0, phase)) }
+        var s = phase
+        while s < n - length / 4 {
+            let useful = lossMask[s ..< min(n, s + length)].lazy.filter { $0 }.count
+            if useful >= length / 10 { out.append((s, nil)) }
+            s += length
+        }
         return out
     }
 
@@ -368,7 +382,7 @@ final class ClipLoader: @unchecked Sendable {
                     FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), size: S,
                                                   at: CGPoint(x: rec.cursor[i].0, y: rec.cursor[i].1))
                 }
-                let valid = ref.start + t < rec.stepCount
+                let valid = ref.start + t < rec.stepCount && t < (ref.trainEnd ?? T)
                 classes += rec.classes[i]
                 mask.append(valid && rec.lossMask[i])
                 text.append(rec.text[i])

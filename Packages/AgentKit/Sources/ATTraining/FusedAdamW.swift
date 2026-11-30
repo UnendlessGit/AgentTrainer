@@ -62,16 +62,25 @@ final class FusedAdamW {
     /// Arrays to evaluate after an update.
     var arrays: [MLXArray] { Array(m.values) + Array(v.values) }
 
+    /// The L2 norm of all these gradients together (fp32).
+    static func globalNorm(_ grads: [MLXArray]) -> MLXArray {
+        sqrt(grads.reduce(MLXArray(Float(0))) { $0 + $1.asType(.float32).square().sum() })
+    }
+
     /// Clips the global gradient norm to `clip` (when > 0, exactly like `clipGradNorm`), applies the
     /// update to `master` and writes the low-precision copy into `compute`. Returns the norm.
-    func update(master: Module, compute: Module, gradients: ModuleParameters, clip: Float) -> MLXArray {
+    /// `norm`: the norm to clip by when these gradients are part of a larger step (several
+    /// optimizers updating one model); nil = these gradients' own norm.
+    func update(master: Module, compute: Module, gradients: ModuleParameters, clip: Float, norm: MLXArray? = nil) -> MLXArray {
         let grads = gradients.flattened()
         var total = MLXArray(Float(0)), scale = MLXArray(Float(1))
         if clip > 0 {
-            if normFn == nil {
-                normFn = compile { gs in [sqrt(gs.reduce(MLXArray(Float(0))) { $0 + $1.asType(.float32).square().sum() })] }
+            if let norm {
+                total = norm
+            } else {
+                if normFn == nil { normFn = compile { gs in [Self.globalNorm(gs)] } }
+                total = normFn!(grads.map(\.1))[0]
             }
-            total = normFn!(grads.map(\.1))[0]
             scale = which(total .< clip, MLXArray(Float(1)), clip / (total + 1e-6))
         }
         let params = Dictionary(uniqueKeysWithValues: master.parameters().flattened())

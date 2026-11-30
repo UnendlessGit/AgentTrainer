@@ -12,7 +12,7 @@ final class Validator {
     /// Label frequencies per head from the training data (for RCE).
     let frequencies: [[Double]]
 
-    init(dataset: TrainingDataset, space: ActionSpaceConfig, frequencies: [[Double]], maxClips: Int = 24) {
+    init(dataset: TrainingDataset, space: ActionSpaceConfig, frequencies: [[Double]], maxClips: Int = 32) {
         self.dataset = dataset
         self.space = space
         self.frequencies = frequencies

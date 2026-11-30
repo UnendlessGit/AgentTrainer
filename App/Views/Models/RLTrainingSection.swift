@@ -42,8 +42,8 @@ struct RLTrainingSection: View {
                     Rows(title: "Rewards") {
                         slider("Reward horizon", detail: "How far ahead the model plans. A reward this many seconds away counts half as much as one right now. Raise it when rewards come long after the actions that earned them.",
                                value: bind(\.rewardHalfLifeSeconds), range: 1 ... 30, step: 0.5, format: { String(format: "%.1f s", $0) })
-                        slider("Credit smoothing", detail: "How much the model trusts what really happened over its own guesses when deciding which actions earned a reward. Higher is more honest but noisier.",
-                               value: bind(\.gaeLambda), range: 0.8 ... 1, step: 0.01, format: { String(format: "%.2f", $0) })
+                        slider("Credit horizon", detail: "How long the model goes by what really happened, rather than its own guess of what's to come, when working out which actions earned a reward. Longer is more honest but noisier; around a second suits most games.",
+                               value: creditBinding, range: 0.1 ... 5, step: 0.1, format: { String(format: "%.1f s", $0) })
                     }
                 }
                 VStack(alignment: .leading, spacing: 18) {
@@ -68,7 +68,7 @@ struct RLTrainingSection: View {
                         Row(title: "Clips per step", detail: "Stretches of play learned from together. More is smoother and uses more memory.") {
                             NumberStepper(value: bind(\.minibatchClips), range: 1 ... 16)
                         }
-                        Row(title: "Clip length", detail: hp.clipLength == 0 ? "Decisions per clip: the model's memory length (\(def.architecture.contextSteps))." : "Decisions per clip. 0 uses the model's memory length.") {
+                        Row(title: "Clip length", detail: (hp.clipLength == 0 ? "Decisions learned from per clip: the model's memory length (\(def.architecture.contextSteps))." : "Decisions learned from per clip. 0 uses the model's memory length.") + " Each also gets the full memory before it, as when it played.") {
                             NumberStepper(value: bind(\.clipLength), range: 0 ... 512, step: 8)
                         }
                     }
@@ -138,6 +138,14 @@ struct RLTrainingSection: View {
 
     private func bind<T>(_ key: WritableKeyPath<RLHyperparameters, T>) -> Binding<T> {
         Binding(get: { hp[keyPath: key] }, set: { v in var h = hp; h[keyPath: key] = v; set(h) })
+    }
+
+    /// The credit horizon in seconds (a λ set before the horizon existed shows as its horizon).
+    private var creditBinding: Binding<Double> {
+        let rate = Double(def.architecture.stepRateHz)
+        return Binding(get: {
+            hp.creditHalfLifeSeconds ?? (hp.gaeLambda < 1 ? log(0.5) / log(max(hp.gaeLambda, 1e-6)) / rate : 5)
+        }, set: { v in var h = hp; h.creditHalfLifeSeconds = v; set(h) })
     }
 
     /// Careful / Normal / Fast; ten times higher for a new model.

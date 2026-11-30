@@ -12,7 +12,11 @@ public struct RLHyperparameters: Codable, Hashable, Sendable {
     public var clip = 0.2
     /// Reward this many seconds ahead counts half as much (sets the discount per decision).
     public var rewardHalfLifeSeconds = 6.0
-    /// GAE λ: bias/variance balance of the advantage estimate.
+    /// GAE λ as a half-life in seconds: how far ahead a decision is credited with what really
+    /// happened before the value estimate takes over (λ per decision follows from the rate, like
+    /// the discount). nil = use `gaeLambda` per decision as it is (a custom value from before).
+    public var creditHalfLifeSeconds: Double? = 1.0
+    /// GAE λ per decision, used only when `creditHalfLifeSeconds` is nil.
     public var gaeLambda = 0.95
     /// Exploration bonus: keeps the policy from becoming certain too early.
     public var entropyCoefficient = 0.003
@@ -47,8 +51,15 @@ public struct RLHyperparameters: Codable, Hashable, Sendable {
         pow(0.5, 1 / max(0.1, rewardHalfLifeSeconds * Double(rate)))
     }
 
+    /// GAE λ per decision at `rate` decisions per second. A fixed λ = 0.95 at 30 Hz only looked
+    /// ~0.6 s ahead before trusting the value estimate.
+    public func lambda(rate: Int) -> Double {
+        guard let s = creditHalfLifeSeconds else { return gaeLambda }
+        return pow(0.5, 1 / max(0.1, s * Double(rate)))
+    }
+
     enum CodingKeys: String, CodingKey {
-        case stepsPerUpdate, epochs, learningRate, clip, rewardHalfLifeSeconds, gaeLambda, entropyCoefficient, valueCoefficient
+        case stepsPerUpdate, epochs, learningRate, clip, rewardHalfLifeSeconds, gaeLambda, creditHalfLifeSeconds, entropyCoefficient, valueCoefficient
         case stayCloseCoefficient, valueWarmupUpdates, targetKL, gradientClip, clipLength, minibatchClips, saveEveryUpdates
     }
 
@@ -58,6 +69,13 @@ public struct RLHyperparameters: Codable, Hashable, Sendable {
         func v<T: Decodable>(_ k: CodingKeys, _ def: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? def }
         stepsPerUpdate = v(.stepsPerUpdate, x.stepsPerUpdate); epochs = v(.epochs, x.epochs); learningRate = v(.learningRate, x.learningRate)
         clip = v(.clip, x.clip); rewardHalfLifeSeconds = v(.rewardHalfLifeSeconds, x.rewardHalfLifeSeconds); gaeLambda = v(.gaeLambda, x.gaeLambda)
+        // Settings from before the half-life: the old default λ (0.95) becomes the new default
+        // half-life; a λ someone chose stays as it is.
+        if c.contains(.creditHalfLifeSeconds) {
+            creditHalfLifeSeconds = try? c.decodeIfPresent(Double.self, forKey: .creditHalfLifeSeconds)
+        } else {
+            creditHalfLifeSeconds = abs(gaeLambda - 0.95) < 1e-9 ? x.creditHalfLifeSeconds : nil
+        }
         entropyCoefficient = v(.entropyCoefficient, x.entropyCoefficient); valueCoefficient = v(.valueCoefficient, x.valueCoefficient)
         stayCloseCoefficient = v(.stayCloseCoefficient, x.stayCloseCoefficient); valueWarmupUpdates = v(.valueWarmupUpdates, x.valueWarmupUpdates)
         targetKL = v(.targetKL, x.targetKL); gradientClip = v(.gradientClip, x.gradientClip); clipLength = v(.clipLength, x.clipLength)
@@ -84,6 +102,9 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
     /// What "best" compares: the batch's mean reward minus its standard error, so a few lucky
     /// episodes don't win. nil = nothing comparable yet (older models compared raw means).
     public var bestScore: Double?
+    /// How much of the returns the playing value head explained at the last update (extends the
+    /// value warm-up while it's still poor).
+    public var lastExplainedVariance: Double?
     /// Rewards are divided by this before learning (running spread of discounted returns), so the
     /// value head sees similar numbers whatever scale the game's rewards use.
     public var rewardScale: Double?
@@ -100,7 +121,7 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case inputNames, hyperparameters, updates, episodes, bestReward, bestUpdate, bestScore, rewardScale, rewardScaleSamples }
+    enum CodingKeys: String, CodingKey { case inputNames, hyperparameters, updates, episodes, bestReward, bestUpdate, bestScore, lastExplainedVariance, rewardScale, rewardScaleSamples }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -111,6 +132,7 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
         bestReward = try? c.decodeIfPresent(Double.self, forKey: .bestReward)
         bestUpdate = try? c.decodeIfPresent(Int.self, forKey: .bestUpdate)
         bestScore = try? c.decodeIfPresent(Double.self, forKey: .bestScore)
+        lastExplainedVariance = try? c.decodeIfPresent(Double.self, forKey: .lastExplainedVariance)
         rewardScale = try? c.decodeIfPresent(Double.self, forKey: .rewardScale)
         rewardScaleSamples = (try? c.decodeIfPresent(Int.self, forKey: .rewardScaleSamples)) ?? 0
     }

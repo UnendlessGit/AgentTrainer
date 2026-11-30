@@ -107,6 +107,9 @@ public final class RLCollector: @unchecked Sendable {
     private var pendingValues: [Float] = []
     private var pendingPresent: [Bool] = []
     private var kept = 0
+    /// The episode is cut off at this decision (time cap): `record` finishes it with that
+    /// decision's value estimate as the future it still had, instead of adding the decision.
+    private var truncatePending = false
 
     /// - directory: where episodes are written (nil: play only, e.g. plain Run).
     public init(directory: URL?, frameSize: Int, slotCount: Int, stepRateHz: Int, usesActionHistory: Bool,
@@ -195,6 +198,8 @@ public final class RLCollector: @unchecked Sendable {
                 status.recording = writer != nil
                 return Tick(act: controllable, observation: ready ? observation(f) : nil, masks: maskList, newEpisode: true)
             }
+            // cut off last tick but the decision was never recorded: finish without a bootstrap value
+            if truncatePending { finish(reason: .timeout, terminal: false, finalReward: lastCumulative) }
             // reward since the last decision
             let delta = f.reward - lastCumulative
             lastCumulative = f.reward
@@ -205,7 +210,7 @@ public final class RLCollector: @unchecked Sendable {
                 discard("You took over (or the game wasn't in front), so this episode isn't used for training")
             }
             if Date().timeIntervalSince(started) > maxEpisodeSeconds, f.timeLimit == nil, writer != nil {
-                finish(reason: .timeout, terminal: false, finalReward: f.reward)
+                truncatePending = true // finished in `record`, with this state's value estimate
             }
             status.phase = .playing
             status.steps += 1
@@ -214,8 +219,11 @@ public final class RLCollector: @unchecked Sendable {
         case .ended, .waiting:
             sawBetween = true
             if writer != nil, episode == Int(f.episode) {
+                // Time running out is a real end when the model sees the time left (an input): there
+                // is no future to estimate. Without that input it looks like a cut-off.
+                let timeSeen = limit != nil && (usable.last ?? false)
                 finish(reason: f.state == .ended || f.endReason != .none ? f.endReason : .timeout,
-                       terminal: f.endReason == .success || f.endReason == .failure, finalReward: f.reward)
+                       terminal: f.endReason == .success || f.endReason == .failure || (f.endReason == .timeout && timeSeen), finalReward: f.reward)
             } else if writer != nil {
                 finish(reason: .none, terminal: false, finalReward: lastCumulative)
             }
@@ -233,10 +241,15 @@ public final class RLCollector: @unchecked Sendable {
         }
     }
 
-    /// Call after the model acted on a tick: what it saw and chose.
-    public func record(frame rgb: Data, classes: [Int32], views: [String: Data] = [:]) {
+    /// Call after the model acted on a tick: what it saw and chose, with the log-probability of that
+    /// choice and the value estimate the policy had (stored as the behaviour policy's numbers).
+    public func record(frame rgb: Data, classes: [Int32], views: [String: Data] = [:], logProb: Float? = nil, value: Float? = nil) {
         guard let w = writer else { return }
-        w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent, views: views)
+        if truncatePending {
+            finish(reason: .timeout, terminal: false, finalReward: lastCumulative, bootstrap: value)
+            return
+        }
+        w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent, views: views, logProb: logProb, value: value)
     }
 
     /// Ends play: an episode in progress is thrown away (it didn't finish).
@@ -275,7 +288,8 @@ public final class RLCollector: @unchecked Sendable {
         return ObservationInputs(values: MLXArray(pendingValues), slots: MLXArray(slots), present: MLXArray(pendingPresent))
     }
 
-    private func finish(reason: RLBar.EndReason, terminal: Bool, finalReward: Float) {
+    private func finish(reason: RLBar.EndReason, terminal: Bool, finalReward: Float, bootstrap: Float? = nil) {
+        truncatePending = false
         guard let w = writer else { return }
         writer = nil
         w.reward(finalReward - lastCumulative)
@@ -286,6 +300,7 @@ public final class RLCollector: @unchecked Sendable {
                                  terminal: terminal, seconds: Date().timeIntervalSince(started), timeLimit: limit, frameSize: frameSize,
                                  slots: slotCount, inputSlots: slots, stepRateHz: stepRateHz, usedActionHistory: usesActionHistory, policyVersion: version)
         meta.constraints = constraints
+        meta.bootstrapValue = terminal ? nil : bootstrap
         do {
             try w.finish(meta)
             onEpisode?(meta, w.directory)
@@ -297,6 +312,7 @@ public final class RLCollector: @unchecked Sendable {
     }
 
     private func discard(_ why: String) {
+        truncatePending = false
         writer?.discard()
         writer = nil
         status.recording = false

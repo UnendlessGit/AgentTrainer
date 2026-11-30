@@ -164,8 +164,9 @@ public final class AgentRuntime: @unchecked Sendable {
             self.lock.lock(); self.latest = f; self.lock.unlock()
         }
         capturer.onStop = { [weak self] e in self?.stop(reason: e?.localizedDescription ?? "Capture stopped") }
+        // the pointer as the model's training recordings had it
         let settings = CaptureSettings.fitting(target, maxHeight: options.captureMaxHeight, fps: options.captureFPS,
-                                               showsCursor: definition.actions.mouseMode != .absolute)
+                                               showsCursor: definition.capturesCursor)
         try await capturer.start(target, settings: settings, excluding: own)
         if !options.views.isEmpty {
             let feed = ViewFeed(views: options.views, findsBars: rl != nil)
@@ -357,6 +358,8 @@ public final class AgentRuntime: @unchecked Sendable {
         // the permissions let through; plain Run samples freely and filters at execution.
         stepper.constraints = rl != nil ? ActionConstraints(space: space, permissions: permissions) : ActionConstraints(space: space)
         rl?.constraints = stepper.constraints
+        // Episodes keep the playing policy's own log-probabilities and value estimates for PPO.
+        stepper.computesValue = rl != nil
         var next = HostClock.now()
         var tickTimes: [UInt64] = []
         var actionCount = 0
@@ -468,7 +471,9 @@ public final class AgentRuntime: @unchecked Sendable {
                 lock.lock(); stats.insightMs = stats.insightMs * 0.8 + r.milliseconds * 0.2; lock.unlock()
             }
             // Training in a game: keep exactly what the model saw and chose.
-            if tick != nil { rl?.record(frame: rgb, classes: result.classes, views: tokenViews ? viewData : [:]) }
+            if tick != nil {
+                rl?.record(frame: rgb, classes: result.classes, views: tokenViews ? viewData : [:], logProb: result.logProb, value: result.value)
+            }
             let t2 = HostClock.now()
             var action = space.decode(result.classes)
 
@@ -545,6 +550,7 @@ public final class AgentRuntime: @unchecked Sendable {
             fresh.temperature = stepper.temperature
             fresh.useActionHistory = stepper.useActionHistory
             fresh.constraints = stepper.constraints
+            fresh.computesValue = stepper.computesValue
             stepper = fresh
             lock.lock(); previous = nil; lock.unlock()
             onWeightsLoaded?(url, nil)

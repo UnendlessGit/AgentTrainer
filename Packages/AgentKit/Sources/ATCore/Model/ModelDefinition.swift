@@ -130,6 +130,12 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
     /// Reinforcement learning (nil until the model is first trained in a game). Models with it have
     /// an input encoder and a value head.
     public var reinforcement: ReinforcementSettings?
+    /// Whether the recordings it learned from showed the mouse pointer (most of them), so Run
+    /// captures the same way. nil = not known yet (Run shows it unless the model aims an absolute
+    /// pointer, which it sees as a drawn marker).
+    public var recordedWithCursor: Bool?
+    /// The pointer as Run should capture it.
+    public var capturesCursor: Bool { recordedWithCursor ?? (actions.mouseMode != .absolute) }
 
     public init(name: String, initialization: ModelInitialization, architecture: PolicyArchitecture,
                 actions: ActionSpaceConfig, training: TrainingHyperparameters) {
@@ -229,9 +235,15 @@ public struct CheckpointState: Codable, Hashable, Sendable {
     public var savedAt = Date()
     public var rngSeed: UInt64
     public var dataCursor: Int
-    public init(step: Int, epoch: Double, trainLoss: Double?, validationLoss: Double?, rngSeed: UInt64, dataCursor: Int) {
+    /// Behaviour training: this checkpoint's step within its run and the run's length (a run that
+    /// hasn't reached its length can be resumed with its schedule and optimizer). nil for
+    /// reinforcement learning and older checkpoints.
+    public var runStep: Int?
+    public var runSteps: Int?
+    public init(step: Int, epoch: Double, trainLoss: Double?, validationLoss: Double?, rngSeed: UInt64, dataCursor: Int,
+                runStep: Int? = nil, runSteps: Int? = nil) {
         self.step = step; self.epoch = epoch; self.trainLoss = trainLoss; self.validationLoss = validationLoss
-        self.rngSeed = rngSeed; self.dataCursor = dataCursor
+        self.rngSeed = rngSeed; self.dataCursor = dataCursor; self.runStep = runStep; self.runSteps = runSteps
     }
     public static func name(step: Int) -> String { String(format: "step-%07d", step) }
 }

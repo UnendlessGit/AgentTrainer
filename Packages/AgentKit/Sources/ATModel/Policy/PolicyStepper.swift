@@ -12,6 +12,12 @@ public struct StepResult: Sendable {
     public let logits: [[Float]]?
     /// The inside view (only when requested).
     public var insight: Insight? = nil
+    /// Log-probability of `classes` (all slots) under the distribution they were sampled from:
+    /// the constrained policy at the stepper's temperature. Reinforcement learning stores it as
+    /// the behaviour policy's probability. nil for forced classes.
+    public var logProb: Float? = nil
+    /// The value head's estimate for this step (models with RL parts, when `computesValue`).
+    public var value: Float? = nil
 }
 
 /// Streams a `PolicyModel` one timestep at a time with a fixed-size KV cache that holds the last
@@ -28,8 +34,10 @@ public final class PolicyStepper {
     public var temperature: Float = 1
     /// When false, past actions are hidden from the model (it decides from what it sees only).
     public var useActionHistory = true
-    /// RoPE positions are rebased once they exceed this (kept small enough for fp32 angle precision).
-    public var rebaseThreshold = 1 << 20
+    /// RoPE positions are rebased once they exceed this. fp32 rotation angles lose ~position × 6e-8
+    /// radians: 0.004 at 2^16 (training never goes past a few thousand), 0.06 at 2^20. Rebasing is
+    /// one cheap rotation of the cache every couple of minutes.
+    public var rebaseThreshold = 1 << 16
 
     private let layout: PolicyLayout
     let tps: Int
@@ -130,17 +138,34 @@ public final class PolicyStepper {
             let memory = withMemory ? inputs[4] : nil, memoryMask = withMemory ? inputs[5] : nil
             var embs: [MLXArray] = []
             var out: [MLXArray] = []
+            var logp = MLXArray(Float(0))
             for s in 0 ..< S {
                 let h = m.decoder.run(aOut: aOut, inputs: embs.isEmpty ? nil : concatenated(embs, axis: 1), memory: memory, memoryMask: memoryMask)
                 let logits = m.headLogits(slot: s, h[0..., h.dim(1) - 1, 0...]).asType(.float32)
                 let mask = Self.slotMask(s, allowed: allowed, previous: out.last, space: space, classes: counts[s])
                 let g = -log(-log(u[s, 0 ..< counts[s]]))
-                let cls = argMax(which(mask, logits / temp + g, MLXArray(ActionMasking.blocked)), axis: -1).asType(.int32)
+                let scaled = which(mask, logits / temp, MLXArray(ActionMasking.blocked))
+                let cls = argMax(scaled + g, axis: -1).asType(.int32)
+                logp = logp + Self.chosenLogProb(scaled, cls)
                 out.append(cls)
                 embs.append(m.embedSlot(s, cls).reshaped(1, 1, D))
             }
-            return [concatenated(out, axis: 0)]
+            return [concatenated(out, axis: 0), logp]
         }
+    }
+
+    /// `log softmax(z)[cls]` for logits `[1, C]` (already masked and tempered) and class `[1]`.
+    static func chosenLogProb(_ z: MLXArray, _ cls: MLXArray) -> MLXArray {
+        let lsm = z - logSumExp(z, axis: -1, keepDims: true)
+        return takeAlong(lsm, cls.reshaped(1, 1), axis: -1).sum()
+    }
+
+    /// Also compute the value head's estimate each step (`StepResult.value`), for RL episodes.
+    public var computesValue = false
+
+    private func valueEstimate(_ aOutState: MLXArray) -> MLXArray? {
+        guard computesValue, let head = model.rlValue else { return nil }
+        return head(aOutState).reshaped(-1)[0]
     }
 
     /// Classes slot `s` may take: its row of `allowed` (`[S, maxC]`) and, past the first slot of a
@@ -288,13 +313,17 @@ public final class PolicyStepper {
         if forced == nil && !returnLogits {
             let maxC = m.actions.slotClassCounts.max()!
             let u = MLXRandom.uniform(low: Float(1e-9), high: 1, [S, maxC])
-            let classes = memory != nil
-                ? compiledDecodeWithMemory([aOutState, u, MLXArray(max(temperature, 1e-4)), allowed, memory!, memoryMask!])[0]
-                : compiledDecode([aOutState, u, MLXArray(max(temperature, 1e-4)), allowed])[0]
-            eval(classes, keys, values)
+            let decoded = memory != nil
+                ? compiledDecodeWithMemory([aOutState, u, MLXArray(max(temperature, 1e-4)), allowed, memory!, memoryMask!])
+                : compiledDecode([aOutState, u, MLXArray(max(temperature, 1e-4)), allowed])
+            let classes = decoded[0], logp = decoded[1]
+            let v = valueEstimate(aOutState)
+            eval([classes, logp] + (v.map { [$0] } ?? []), keys, values)
             let c = canonical(classes.asArray(Int32.self))
             previous = MLXArray(c).reshaped(1, S)
             var result = StepResult(classes: c, logits: nil)
+            result.logProb = logp.item(Float.self)
+            result.value = v?.item(Float.self)
             if let request {
                 result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
                                          aOutState: aOutState, lang: langTokens, chosen: c, frame: frame)
@@ -305,6 +334,7 @@ public final class PolicyStepper {
         var inputs: [MLXArray] = []
         var sampled: [MLXArray] = []
         var allLogits: [MLXArray] = []
+        var logp = MLXArray(Float(0))
         let counts = m.actions.slotClassCounts
         for s in 0 ..< S {
             let h = m.decoder.run(aOut: aOutState, inputs: inputs.isEmpty ? nil : concatenated(inputs, axis: 1), memory: memory, memoryMask: memoryMask)
@@ -312,23 +342,29 @@ public final class PolicyStepper {
             let cls: MLXArray
             // Returned logits stay raw (parity checks); sampling is constrained like the compiled path.
             let mask = Self.slotMask(s, allowed: allowed, previous: sampled.last, space: m.actions, classes: counts[s])
+            let scaled = which(mask, temperature > 0 ? logits / temperature : logits, MLXArray(ActionMasking.blocked))
             if let f = forced {
                 cls = MLXArray([f[s]])
             } else if temperature <= 0 {
-                cls = argMax(which(mask, logits, MLXArray(ActionMasking.blocked)), axis: -1).asType(.int32)
+                cls = argMax(scaled, axis: -1).asType(.int32)
             } else {
                 let u = MLXRandom.uniform(low: Float(1e-9), high: 1, logits.shape)
-                cls = argMax(which(mask, logits / temperature - log(-log(u)), MLXArray(ActionMasking.blocked)), axis: -1).asType(.int32)
+                cls = argMax(scaled - log(-log(u)), axis: -1).asType(.int32)
+                logp = logp + Self.chosenLogProb(scaled, cls)
             }
             sampled.append(cls)
             if returnLogits { allLogits.append(logits) }
             inputs.append(m.embedSlot(s, cls).reshaped(1, 1, D))
         }
         let classes = concatenated(sampled, axis: 0)
-        if returnLogits { eval(classes, keys, values, allLogits) } else { eval(classes, keys, values) }
+        let v = valueEstimate(aOutState)
+        let sampledLogp = forced == nil && temperature > 0
+        eval([classes, logp] + allLogits + (v.map { [$0] } ?? []), keys, values)
         let c = forced ?? canonical(classes.asArray(Int32.self))
         previous = MLXArray(c).reshaped(1, S)
         var result = StepResult(classes: c, logits: returnLogits ? allLogits.map { $0.asArray(Float.self) } : nil)
+        result.logProb = sampledLogp ? logp.item(Float.self) : nil
+        result.value = v?.item(Float.self)
         if let request {
             result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
                                      aOutState: aOutState, lang: langTokens, chosen: c, frame: frame)

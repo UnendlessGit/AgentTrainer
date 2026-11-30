@@ -81,6 +81,18 @@ import Testing
         #expect(abs(g1 - g2).max().item(Float.self) / abs(g1).max().item(Float.self) < 1e-4)
     }
 
+    /// Stratified stem sampling (several clips) leaves the tokens exactly what a plain forward gives.
+    @Test func stratifiedStemSamplingKeepsValues() {
+        var a = tinyArchitecture(); a.stochasticDepth = 0; a.dropout = 0
+        let m = PolicyModel(architecture: a, actions: .gameDefault)
+        let frames = MLXRandom.randInt(low: 0, high: 256, [12, 32, 32, 3]).asType(.uint8)
+        m.train(false)
+        let plain = m.imageTokens(frames)
+        m.setTraining(); m.freezeBatchNormStatistics(); m.visionGradientFrames = 4
+        let sampled = m.imageTokens(frames, groups: 3)
+        #expect(abs(plain - sampled).max().item(Float.self) < 1e-4)
+    }
+
     @Test func smallPresetsHaveValidShapes() {
         for a in [PolicyArchitecture.tiny5M, .small10M, .medium22M] {
             #expect(a.width % a.heads == 0 && a.headDim == 64)

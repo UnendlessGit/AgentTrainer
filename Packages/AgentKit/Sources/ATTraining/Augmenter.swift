@@ -18,9 +18,28 @@ struct Augmenter {
     private func chance(_ p: Double) -> Bool { Double.random(in: 0 ..< 1) < p }
     private func u(_ a: Float, _ b: Float) -> Float { Float.random(in: a ... b) }
 
+    /// The rotation / scale / shift applied to a clip (shifts in pixels), about the picture's centre.
+    struct Geometry: Equatable {
+        let angle: Float, scale: Float, tx: Float, ty: Float, size: Int
+
+        /// Where a point of the original picture (normalised 0...1, top-left origin) is in the warped
+        /// one (the warp samples source = R(−angle)/scale · (out − c) + c − t, so out = scale · R(angle) · (src − c + t) + c).
+        func map(_ u: Double, _ v: Double) -> (Double, Double) {
+            let S = Double(size), c = (S - 1) / 2
+            let dx = u * S - 0.5 - c + Double(tx), dy = v * S - 0.5 - c + Double(ty)
+            let ca = cos(Double(angle)) * Double(scale), sa = sin(Double(angle)) * Double(scale)
+            let ox = ca * dx - sa * dy + c, oy = sa * dx + ca * dy + c
+            return (min(1, max(0, (ox + 0.5) / S)), min(1, max(0, (oy + 0.5) / S)))
+        }
+    }
+
     /// `frames`: `[T, S, S, 3]` uint8 (or float 0-255). Returns the same shape in `dtype`, values 0-255.
-    func callAsFunction(_ frames: MLXArray, dtype: DType = .float32) -> MLXArray {
-        guard strength > 0, !enabled.isEmpty else { return frames.asType(dtype) }
+    func callAsFunction(_ frames: MLXArray, dtype: DType = .float32) -> MLXArray { augment(frames, dtype: dtype).0 }
+
+    /// Like `callAsFunction`, plus the geometry it applied (nil = none), so labels that are
+    /// positions on the picture (an absolute pointer) can move with it.
+    func augment(_ frames: MLXArray, dtype: DType = .float32) -> (MLXArray, Geometry?) {
+        guard strength > 0, !enabled.isEmpty else { return (frames.asType(dtype), nil) }
         let s = strength
         let S = frames.dim(1)
 
@@ -29,6 +48,7 @@ struct Augmenter {
         if enabled.contains(.spatial) { angle = u(-3, 3) * s * .pi / 180; scale = 1 + u(-0.04, 0.04) * s; ty = u(-0.01, 0.01) * s }
         if enabled.contains(.translation), chance(0.25) { tx = u(-0.03, 0.03) * s }
         let geometry = angle != 0 || scale != 1 || tx != 0 || ty != 0
+        let applied = geometry ? Geometry(angle: angle, scale: scale, tx: tx * Float(S), ty: ty * Float(S), size: S) : nil
         // Draw the photometric choices up front, so the common case (geometry only) is a single pass.
         let doColor = enabled.contains(.color) && chance(0.25)
         let doPlanck = enabled.contains(.planckian) && chance(0.25)
@@ -40,7 +60,7 @@ struct Augmenter {
         var x: MLXArray
         if geometry && frames.dtype == .uint8 {
             x = Self.warpUInt8(frames, angle: angle, scale: scale, tx: tx * Float(S), ty: ty * Float(S), final: onlyGeometry, dtype: onlyGeometry ? dtype : .float32)
-            if onlyGeometry { return x }
+            if onlyGeometry { return (x, applied) }
         } else {
             x = frames.asType(.float32)
             if geometry { x = warp(x, angle: angle, scale: scale, tx: tx * Float(S), ty: ty * Float(S)) }
@@ -66,7 +86,7 @@ struct Augmenter {
             let sigma = u(2, 12) * s
             x = x + MLXRandom.normal(x.shape) * sigma
         }
-        return clip(x, min: 0, max: 255).round().asType(dtype)
+        return (clip(x, min: 0, max: 255).round().asType(dtype), applied)
     }
 
     static func hueMatrix(_ hue: Float) -> [Float] {

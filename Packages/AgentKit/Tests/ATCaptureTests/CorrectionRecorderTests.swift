@@ -68,7 +68,9 @@ final class CorrectionRecorderTests: XCTestCase {
         XCTAssertEqual(meta.duration, 13, accuracy: 0.05)
         let ann = RecordingIO.readAnnotations(first)
         XCTAssertEqual(ann.modelControlled.count, 1)
-        XCTAssertEqual(ann.modelControlled[0].end, 10, accuracy: 0.05, "the 10 s before the correction are the AI's history")
+        // the 10 s before the correction are the AI's history, and so is the 0.2 s before you pressed D
+        // (the shortcut froze the AI; nobody was playing yet)
+        XCTAssertEqual(ann.modelControlled[0].end, 10.2, accuracy: 0.05, "the AI's history runs until your first input")
         let frames = try RecordingIO.readFrames(first)
         XCTAssertEqual(frames.count, 391, accuracy: 2)
         XCTAssertEqual(frames.first?.timeNs, 0)
@@ -85,6 +87,7 @@ final class CorrectionRecorderTests: XCTestCase {
         let second = try XCTUnwrap(sorted.first { $0 != first })
         let m2 = try RecordingIO.readMeta(second)
         XCTAssertEqual(m2.duration, 12, accuracy: 0.05)
-        XCTAssertEqual(RecordingIO.readAnnotations(second).modelControlled.first?.end ?? 0, 10, accuracy: 0.05)
+        // no input of yours after the shortcut: at most 0.5 s of reaction is left out
+        XCTAssertEqual(RecordingIO.readAnnotations(second).modelControlled.first?.end ?? 0, 10 + CorrectionRecorder.reactionSeconds, accuracy: 0.05)
     }
 }

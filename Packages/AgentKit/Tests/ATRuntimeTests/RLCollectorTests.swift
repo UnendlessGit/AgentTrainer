@@ -8,12 +8,13 @@ final class RLCollectorTests: XCTestCase {
     let schema = RLSchema(inputs: [RLInputSpec(name: "pad.x", min: -10, max: 10), RLInputSpec(name: "speed", min: 0, max: 20)])
     var counter: UInt16 = 0
 
-    func frame(_ state: RLBar.State, episode: UInt16, reward: Float, reason: RLBar.EndReason = .none, left: Double? = 10, values: [Float] = [0.5, -0.25]) -> RLBar.Frame {
+    func frame(_ state: RLBar.State, episode: UInt16, reward: Float, reason: RLBar.EndReason = .none, left: Double? = 10, values: [Float] = [0.5, -0.25],
+               limit: Double? = 10) -> RLBar.Frame {
         counter &+= 1
         let chunks = schema.chunks()
         let i = Int(counter) % chunks.count
         let c = chunks[i] + Array(repeating: 0, count: RLBar.chunkBytes - chunks[i].count)
-        var f = RLBar.Frame(state: state, endReason: reason, counter: counter, episode: episode, timeLeft: state == .playing ? left : 0, timeLimit: 10,
+        var f = RLBar.Frame(state: state, endReason: reason, counter: counter, episode: episode, timeLeft: limit == nil ? nil : state == .playing ? left : 0, timeLimit: limit,
                             reward: reward, schemaHash: schema.hash, chunkIndex: i, chunkCount: chunks.count, chunk: c, values: values)
         f.rect = CGRect(x: 0, y: 900, width: 1000, height: 100)
         return f
@@ -87,6 +88,53 @@ final class RLCollectorTests: XCTestCase {
         _ = goes
         _ = c.handle(frame(.waiting, episode: 1, reward: 3), frameSize: size, controllable: true)
         XCTAssertEqual(c.currentStatus.phase, .holding)
+    }
+
+    /// Running out of the game's time is a real end when the model sees the time left, and each
+    /// decision keeps the log-probability and value the playing policy had.
+    func testTimeUpIsAnEndWithTimeAsAnInputAndStatsAreStored() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rlc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = RLCollector(directory: dir, frameSize: 8, slotCount: 3, stepRateHz: 20, usesActionHistory: false,
+                            assignSlots: { $0.indices.map { $0 } }, pressGo: {})
+        let size = CGSize(width: 1000, height: 1000)
+        for _ in 0 ..< 6 { _ = c.handle(frame(.waiting, episode: 0, reward: 0), frameSize: size, controllable: true) }
+        for k in 0 ..< 3 {
+            _ = c.handle(frame(.playing, episode: 1, reward: Float(k), left: 10 - Double(k)), frameSize: size, controllable: true)
+            c.record(frame: Data(repeating: 0, count: 192), classes: [0, 0, 0], logProb: -Float(k) - 1, value: Float(k) / 2)
+        }
+        _ = c.handle(frame(.ended, episode: 1, reward: 3, reason: .timeout), frameSize: size, controllable: true)
+        let ep = try RLEpisode(directory: try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).first!)
+        XCTAssertTrue(ep.meta.terminal)
+        XCTAssertNil(ep.meta.bootstrapValue)
+        XCTAssertEqual(ep.behaviorLogProbs, [-1, -2, -3])
+        XCTAssertEqual(ep.behaviorValues, [0, 0.5, 1])
+    }
+
+    /// An episode cut off by the length cap keeps the value estimate of the state it stopped in.
+    func testCutOffKeepsTheValueOfWhereItStopped() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rlc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = RLCollector(directory: dir, frameSize: 8, slotCount: 3, stepRateHz: 20, usesActionHistory: false,
+                            assignSlots: { $0.indices.map { $0 } }, pressGo: {})
+        c.maxEpisodeSeconds = 0.05
+        var kept: [RLEpisodeMeta] = []
+        c.onEpisode = { meta, _ in kept.append(meta) }
+        let size = CGSize(width: 1000, height: 1000)
+        for _ in 0 ..< 6 { _ = c.handle(frame(.waiting, episode: 0, reward: 0, limit: nil), frameSize: size, controllable: true) }
+        for k in 0 ..< 2 {
+            XCTAssertTrue(c.handle(frame(.playing, episode: 1, reward: Float(k), limit: nil), frameSize: size, controllable: true).act)
+            c.record(frame: Data(repeating: 0, count: 192), classes: [0, 0, 0], logProb: -1, value: 1)
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        XCTAssertTrue(c.handle(frame(.playing, episode: 1, reward: 2, limit: nil), frameSize: size, controllable: true).act)
+        c.record(frame: Data(repeating: 0, count: 192), classes: [0, 0, 0], logProb: -1, value: 7)
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(kept.first?.steps, 2)
+        XCTAssertEqual(kept.first?.terminal, false)
+        XCTAssertEqual(kept.first?.bootstrapValue, 7)
+        let ep = try RLEpisode(directory: try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).first!)
+        XCTAssertEqual(ep.rewards, [1, 1]) // the last decision still gets what followed it
     }
 
     func testJoiningMidEpisodeDoesNotRecordIt() {

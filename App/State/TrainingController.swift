@@ -44,7 +44,7 @@ final class TrainingController {
     var isActive: Bool { [.preparing, .training, .validating, .paused, .saving].contains(phase) }
     var footerLine: String? {
         guard isActive, let p = progress.last else { return isActive ? message : nil }
-        return phase == .paused ? "Training paused" : "Training \(Int(Double(p.step) / Double(max(p.totalSteps, 1)) * 100))%"
+        return phase == .paused ? "Training paused" : "Training \(Int(p.runFraction * 100))%"
     }
 
     var eta: Double? {

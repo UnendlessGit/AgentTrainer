@@ -62,12 +62,20 @@ public struct TrainingProgress: Codable, Hashable, Sendable {
     public var framesPerSecond: Double
     public var gpuMemoryGB: Double
     public var peakMemoryGB: Double
+    /// The model's step when this training run began (`step` and `totalSteps` count over the
+    /// model's whole life, so charts continue across runs). nil in older logs = 0.
+    public var runStart: Int?
     public init(step: Int, totalSteps: Int, epoch: Double, loss: Double, headLosses: [Double], learningRate: Double, gradNorm: Double,
-                secondsPerStep: Double, framesPerSecond: Double, gpuMemoryGB: Double, peakMemoryGB: Double) {
+                secondsPerStep: Double, framesPerSecond: Double, gpuMemoryGB: Double, peakMemoryGB: Double, runStart: Int? = nil) {
         self.step = step; self.totalSteps = totalSteps; self.epoch = epoch; self.loss = loss; self.headLosses = headLosses
         self.learningRate = learningRate; self.gradNorm = gradNorm; self.secondsPerStep = secondsPerStep
         self.framesPerSecond = framesPerSecond; self.gpuMemoryGB = gpuMemoryGB; self.peakMemoryGB = peakMemoryGB
+        self.runStart = runStart
     }
+    /// Steps done and planned in this run.
+    public var runStep: Int { step - (runStart ?? 0) }
+    public var runTotal: Int { totalSteps - (runStart ?? 0) }
+    public var runFraction: Double { Double(runStep) / Double(max(runTotal, 1)) }
 }
 
 public struct DatasetSummary: Codable, Hashable, Sendable {

@@ -384,7 +384,8 @@ final class RunController {
         let scratch = settings.paths.cacheRoot.appendingPathComponent("correction-buffer", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         var cfg = CorrectionRecorder.Config(target: target,
-                                            settings: CaptureSettings.fitting(target, maxHeight: st.captureMaxHeight, fps: st.captureFPS, showsCursor: st.showsCursor),
+                                            // the pointer as the model sees it in Run, so corrections train on the same picture
+                                            settings: CaptureSettings.fitting(target, maxHeight: st.captureMaxHeight, fps: st.captureFPS, showsCursor: model.capturesCursor),
                                             destination: folder, scratch: scratch,
                                             appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
                                             modelName: model.name)

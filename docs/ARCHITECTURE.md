@@ -39,11 +39,22 @@ Frames carry ScreenCaptureKit's display time; input events carry their CGEvent t
 ## Training
 
 - fp32 master weights + AdamW state, bf16 compute model (3× faster, half the memory of fp32).
-- **Stem gradient sampling**: a random subset of frames (32/clip) goes through EfficientNet with gradients scaled N/K (unbiased), the rest without gradients. BatchNorm statistics are frozen (clips are single-recording, so batch statistics would be biased). 10 s clips at 30 Hz train at ~1.4 s/clip, ~11 GB peak.
+- **Stem gradient sampling**: a random subset of frames (32 per batch, the same number from each clip) goes through EfficientNet with gradients scaled N/K (unbiased), the rest without gradients. BatchNorm statistics are frozen (clips are single-recording, so batch statistics would be biased). 10 s clips at 30 Hz train at ~1.4 s/clip, ~11 GB peak.
 - P2P loss (CE / log #classes per head + z-loss), warmup + cosine schedule, gradient clipping, P2P's clip-consistent augmentations.
 - **Anti-copycat action-history dropout** (beyond P2P): past-action tokens are hidden in random spans and replaced by a learned "unknown" token, forcing decisions from vision. In the Test Arena this raised vision-only agreement with the expert from 34% to 78%.
 - Validation on held-out *recordings*: per-head NLL/perplexity, relative cross-entropy vs. label frequency, key/click onset F1, mouse direction/correlation, visual reliance (frames shuffled in time), history reliance (past actions hidden), language reliance (instruction removed). The stem runs once per validation clip; the four passes reuse its tokens.
-- **Best model and early stopping** (both optional): every validation that lowers the held-out loss saves checkpoint `best` (never pruned; Run uses it unless another is pinned). Early stopping ends the run after N checks without improvement.
+- **Best model and early stopping** (both optional): every validation that lowers the held-out loss saves checkpoint `best` (never pruned; Run uses it unless another is pinned). The loss compared is the average of the held-out loss with past actions visible and with them hidden, so a model that copies itself doesn't win on history alone. Early stopping ends the run after N checks without improvement.
+- **Runs**: an unfinished run resumes with its schedule and optimizer state. Anything else (a finished run, weights from RL Training, a checkpoint picked to start from) starts a new run from those weights with a fresh optimizer and its own warmup and schedule; step numbers keep counting over the model's life.
+- **Absolute pointer labels** move with the augmentation's rotation, scale and shift, so a click stays on what it was on.
+- **Corrections**: the moments between pressing the correction shortcut and your first input (at most 0.5 s) are left out of the loss; the pointer is captured the way the model's training recordings had it (also in Run).
+
+### RL Training (PPO)
+
+- While it plays, the runtime stores with every decision the log-probability of the sampled action (under the constrained policy) and the value head's estimate; PPO uses these as the behaviour policy and the old values instead of recomputing them. Episodes cut off by the length cap keep the value of the state they stopped in (bootstrap); running out of a game's time limit is a real end when the time left is one of the model's inputs.
+- Clips put a full memory of context before every trained decision (`memory − 1` decisions, then the trained span), so training sees exactly what the model saw while playing; attention never reaches further back than the memory.
+- GAE: the discount and the credit horizon (λ) are both half-lives in seconds, converted at the model's rate.
+- The PPO step (forward + backward) is one compiled graph; gradient clipping uses the norm of everything one step updates (both optimizers).
+- `rl-best` keeps the weights that played the best batch, judged by mean reward minus its standard error.
 
 ### Training speed (same math, measured on the Compact 60M model, 10 s × 30 Hz clips, batch 3)
 

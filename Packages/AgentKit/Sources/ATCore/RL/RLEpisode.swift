@@ -8,6 +8,8 @@ import Foundation
 ///     rewards.f32    steps (reward that followed each decision)
 ///     inputs.f32     steps × inputCount (values scaled to -1...1)
 ///     present.u8     steps × inputCount (1 = the value was there)
+///     logp.f32       steps (log-probability of the sampled action under the policy that played)
+///     values.f32     steps (that policy's value estimate for each decision)
 ///     view-<id>.u8   steps × s × s × 3 per extra camera view (token mode; black when missing)
 ///     view-<id>.present.u8  steps (1 = the view had a fresh picture)
 ///
@@ -40,6 +42,9 @@ public struct RLEpisodeMeta: Codable, Sendable, Hashable {
     /// What the policy was allowed to sample (training scores the actions under the same limits).
     /// nil = recorded before constraints were stored.
     public var constraints: ActionConstraints?
+    /// Value estimate of the state after the last decision, for an episode cut off (not ended):
+    /// the future it still had. nil = unknown (training falls back to the last decision's value).
+    public var bootstrapValue: Float?
 
     public init(index: Int, environmentEpisode: Int, steps: Int, reward: Double, endReason: RLBar.EndReason, terminal: Bool, seconds: Double,
                 timeLimit: Double?, frameSize: Int, slots: Int, inputSlots: [Int32], stepRateHz: Int, usedActionHistory: Bool, policyVersion: Int) {
@@ -53,6 +58,7 @@ public struct RLEpisodeMeta: Codable, Sendable, Hashable {
 public final class RLEpisodeWriter {
     public let directory: URL
     private let frames: FileHandle, actions: FileHandle, rewards: FileHandle, inputs: FileHandle, present: FileHandle
+    private let logps: FileHandle, values: FileHandle
     private let slots: Int, inputCount: Int, frameBytes: Int
     public let viewSizes: [String: Int]
     private var viewFiles: [String: (frames: FileHandle, present: FileHandle)] = [:]
@@ -72,12 +78,15 @@ public final class RLEpisodeWriter {
         }
         frames = try open("frames.u8"); actions = try open("actions.i32"); rewards = try open("rewards.f32")
         inputs = try open("inputs.f32"); present = try open("present.u8")
+        logps = try open("logp.f32"); values = try open("values.f32")
         for id in viewSizes.keys { viewFiles[id] = (try open("view-\(id).u8"), try open("view-\(id).present.u8")) }
     }
 
-    /// One decision: what the model saw, what it chose and the inputs it had. Its reward comes later
-    /// (`reward(_:)`), once the next frame shows what the decision led to.
-    public func append(frame: Data, classes: [Int32], values: [Float], present p: [Bool], views: [String: Data] = [:]) {
+    /// One decision: what the model saw, what it chose and the inputs it had, and (when known) the
+    /// log-probability of that choice and the value estimate the policy had while playing. Its
+    /// reward comes later (`reward(_:)`), once the next frame shows what the decision led to.
+    public func append(frame: Data, classes: [Int32], values: [Float], present p: [Bool], views: [String: Data] = [:],
+                       logProb: Float? = nil, value: Float? = nil) {
         precondition(frame.count == frameBytes && classes.count == slots)
         for (id, f) in viewFiles {
             let s = viewSizes[id]!, n = s * s * 3
@@ -91,6 +100,7 @@ public final class RLEpisodeWriter {
         if v.count < inputCount { v += Array(repeating: 0, count: inputCount - v.count); q += Array(repeating: false, count: inputCount - q.count) }
         write(inputs, Array(v.prefix(inputCount)))
         present.write(Data(q.prefix(inputCount).map { $0 ? 1 : 0 }))
+        write(logps, [logProb ?? .nan]); write(self.values, [value ?? .nan])
         steps += 1
     }
 
@@ -103,7 +113,7 @@ public final class RLEpisodeWriter {
     public func finish(_ meta: RLEpisodeMeta) throws {
         if steps > 0 { write(rewards, [pendingReward ?? 0]) }
         pendingReward = nil
-        for h in [frames, actions, rewards, inputs, present] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try h.close() }
+        for h in [frames, actions, rewards, inputs, present, logps, values] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try h.close() }
         var m = meta
         if !viewSizes.isEmpty { m.viewSizes = viewSizes }
         try JSONEncoder().encode(m).write(to: directory.appendingPathComponent("meta.json"))
@@ -111,7 +121,7 @@ public final class RLEpisodeWriter {
 
     /// Stops without keeping anything.
     public func discard() {
-        for h in [frames, actions, rewards, inputs, present] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try? h.close() }
+        for h in [frames, actions, rewards, inputs, present, logps, values] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try? h.close() }
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -133,6 +143,10 @@ public struct RLEpisode: Sendable {
     /// Extra views' frames (memory-mapped, `steps × s × s × 3`) and presence, by view id.
     public var viewFrames: [String: Data] = [:]
     public var viewPresent: [String: [Bool]] = [:]
+    /// The playing policy's log-probability of each sampled action and its value estimates, when
+    /// every step has them (nil for episodes recorded without them: training recomputes).
+    public var behaviorLogProbs: [Float]?
+    public var behaviorValues: [Float]?
 
     public var inputCount: Int { meta.inputSlots.count }
 
@@ -153,6 +167,13 @@ public struct RLEpisode: Sendable {
               inputs.count == n * k, present.count == n * k else {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "Episode \(directory.lastPathComponent) is incomplete"])
         }
+        func stats(_ name: String) -> [Float]? {
+            guard let v = try? read(name, Float.self), v.count == n, v.allSatisfy(\.isFinite) else { return nil }
+            return v
+        }
+        behaviorLogProbs = stats("logp.f32")
+        behaviorValues = stats("values.f32")
+        if behaviorLogProbs == nil || behaviorValues == nil { behaviorLogProbs = nil; behaviorValues = nil }
         for (id, s) in meta.viewSizes ?? [:] {
             let f = try Data(contentsOf: directory.appendingPathComponent("view-\(id).u8"), options: .alwaysMapped)
             let p = try Data(contentsOf: directory.appendingPathComponent("view-\(id).present.u8")).map { $0 != 0 }

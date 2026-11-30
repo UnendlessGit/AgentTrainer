@@ -1,6 +1,7 @@
 import ATCore
 import Foundation
 import MLX
+import MLXNN
 import MLXRandom
 import Testing
 @testable import ATModel
@@ -100,6 +101,40 @@ import Testing
                 #expect(c[space.keySlots + space.pointerSlots + 1] == Int32(space.zeroYClass))
             }
         }
+    }
+
+    /// What the stepper records while playing (log-probability of the sampled action, value
+    /// estimate) is what the training forward computes for the same steps: PPO's behaviour numbers.
+    @Test func playedLogProbsAndValuesMatchTheTrainingForward() {
+        MLXRandom.seed(21)
+        var space = ActionSpaceConfig.gameDefault
+        space.movesMouse = false
+        let model = PolicyModel(architecture: tinyArchitecture(), actions: space, reinforcement: true)
+        // give the (zero-initialised) value head something to say
+        let w = model.parameters().flattened().first { $0.0 == "rl_value.out.weight" }!.1
+        model.update(parameters: ModuleParameters.unflattened([("rl_value.out.weight", MLXRandom.normal(w.shape) * 0.5)]))
+        model.train(false)
+        let T = 6, S = space.slotCount
+        let frames = MLXRandom.randInt(low: 0, high: 256, [T, 32, 32, 3]).asType(.uint8)
+        let stepper = PolicyStepper(model: model)
+        stepper.computesValue = true
+        var classes: [Int32] = [], logps: [Float] = [], values: [Float] = []
+        for t in 0 ..< T {
+            let r = stepper.step(frame: frames[t], text: nil)
+            classes += r.classes; logps.append(r.logProb!); values.append(r.value!)
+        }
+        let (logits, v) = model.forwardWithValues(frames: frames.reshaped(1, T, 32, 32, 3), actionsIn: MLXArray(classes, [1, T, S]),
+                                                  text: MLXArray.zeros([1, T, 768]), textPresent: MLXArray.zeros([1, T], dtype: .bool))
+        let limits = ActionConstraints(space: space)
+        let kinds: [ActionSpaceConfig.SlotKind] = [.key, .pointer, .x, .y]
+        let allowed = kinds.map { k -> MLXArray? in let r = limits.allowed(k, in: space); return MLXArray(r, [1, 1, 1, r.count]) }
+        let (lp, _) = ActionMasking.logProbAndEntropy(logits, actions: MLXArray(classes, [1, T, S]), space: space, allowed: allowed)
+        let full = lp.reshaped(-1).asArray(Float.self), fullV = v.reshaped(-1).asArray(Float.self)
+        for t in 0 ..< T {
+            #expect(abs(full[t] - logps[t]) < 2e-3, "step \(t): played log-prob \(logps[t]) vs training \(full[t])")
+            #expect(abs(fullV[t] - values[t]) < 2e-3, "step \(t): played value \(values[t]) vs training \(fullV[t])")
+        }
+        #expect(values.contains { abs($0) > 1e-3 })
     }
 
     @Test func trainingNeverAttendsBeyondTheMemory() {

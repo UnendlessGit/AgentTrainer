@@ -212,8 +212,9 @@ public final class PolicyModel: Module {
 
     // MARK: Pieces shared by training and streaming
 
-    /// uint8 `[N, H, W, 3]` RGB → `[N, D]` image tokens (P2P: `/255`, no mean/std).
-    func imageTokens(_ frames: MLXArray) -> MLXArray {
+    /// uint8 `[N, H, W, 3]` RGB → `[N, D]` image tokens (P2P: `/255`, no mean/std). `groups`: the
+    /// frames are that many clips of equal length; gradient frames are spread evenly over them.
+    func imageTokens(_ frames: MLXArray, groups: Int = 1) -> MLXArray {
         let n = frames.dim(0)
         guard training, visionGradientFrames > 0, n > visionGradientFrames else { return vision(normalize(frames)) + imgPos }
         // Stem gradient sampling: every frame goes through the EfficientNet stem without gradients,
@@ -229,10 +230,13 @@ public final class PolicyModel: Module {
         }
         // Each frame goes through the stem once: the k sampled frames with gradients, the rest
         // without. The sampled frames' gradient is scaled by n/k; `(sub − stopGradient(sub))` is
-        // exactly zero, so their values are untouched.
-        let k = visionGradientFrames
-        let perm = argSort(MLXRandom.uniform(0 ..< 1, [n]))
-        let gradIdx = perm[0 ..< k], restIdx = perm[k...]
+        // exactly zero, so their values are untouched. Sampling is stratified by clip (the same
+        // number from each), so every clip of the batch steers the stem every step.
+        let g = groups > 1 && n % groups == 0 && visionGradientFrames >= groups ? groups : 1
+        let per = n / g, kg = visionGradientFrames / g, k = kg * g
+        let order = argSort(MLXRandom.uniform(0 ..< 1, [g, per]), axis: -1).asType(.int32) + (MLXArray(Int32(0) ..< Int32(g)) * Int32(per)).expandedDimensions(axis: 1)
+        let gradIdx = order[0..., 0 ..< kg].reshaped(-1), restIdx = order[0..., kg...].reshaped(-1)
+        let perm = concatenated([gradIdx, restIdx], axis: 0)
         let sub = vision.stem(normalize(frames[gradIdx])).reshaped(k, -1)
         let rest = stopGradient(vision.stem(normalize(frames[restIdx]))).reshaped(n - k, -1)
         let scaled = sub + (sub - stopGradient(sub)) * (Float(n) / Float(k) - 1)
@@ -434,7 +438,7 @@ public final class PolicyModel: Module {
         if let o = observationExtra(observations) { extras.append(o) }
         let thinkingExtra: MLXArray? = extras.isEmpty ? nil : extras.dropFirst().reduce(extras[0], +)
         let mainFrames = architecture.views.map { ViewTiling.compose(main: frames, views: $0, inputs: views) } ?? frames
-        let img = precomputed ?? imageTokens(mainFrames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4))).reshaped(B, T, 1, D)
+        let img = precomputed ?? imageTokens(mainFrames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4)), groups: B).reshaped(B, T, 1, D)
         let txt = textTokens(text.reshaped(B * T, -1), present: textPresent.reshaped(B * T)).reshaped(B, T, 1, D)
         var think = broadcast(thinking.expandedDimensions(axes: [0, 1]), to: [B, T, architecture.thinkingTokens, D])
         if let extra = thinkingExtra {
