@@ -33,8 +33,8 @@ Measured on an M3 Max (36 GB):
 ## Build and install
 
 ```bash
-scripts/build.sh      # Release build + signing verification
-scripts/install.sh    # installs to /Applications, keeps permissions
+scripts/install.sh    # builds and installs to /Applications, keeps permissions (use this for every app build)
+scripts/build.sh      # Release build + signing verification only (leaves a copy in build/: install instead)
 scripts/test.sh       # unit tests
 ```
 
