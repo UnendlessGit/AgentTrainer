@@ -40,6 +40,22 @@ public final class RLTrainer: @unchecked Sendable {
     /// The PPO step compiled into one graph (forward, backward), and its gradients' names.
     private var ppoStep: (([MLXArray]) -> [MLXArray])?
     private var ppoGradKeys: [String] = []
+
+    /// Switches back to earlier behaviour, one piece at a time (controlled experiments, tests).
+    struct Ablation {
+        /// Clips of the memory length overlapping by half (trained decisions see half a memory or more).
+        var halfMemoryClips = false
+        /// Ignore the log-probabilities and values stored while playing; score with the current weights.
+        var recomputeStats = false
+        /// Clip each optimizer's gradients by their own norm.
+        var perOptimizerClip = false
+        var noCompile = false
+        /// Seeds minibatch order (nil = random).
+        var shuffleSeed: UInt64?
+    }
+    var ablation = Ablation()
+    /// Gradient steps of the last update (experiments).
+    private(set) var lastUpdateSteps = 0
     private var sinceCheckpoint = 0
     private var gradientSteps = 0
 
@@ -104,6 +120,7 @@ public final class RLTrainer: @unchecked Sendable {
         // Every trained decision gets a full memory of context (attention never reaches further).
         context = a.contextSteps - 1
         span = hp.clipLength > 0 ? hp.clipLength : a.contextSteps
+        if ablation.halfMemoryClips { span = max(1, a.contextSteps / 2); context = a.contextSteps - span }
         length = context + span
         master = PolicyModel(architecture: a, actions: def.actions, reinforcement: true)
         let names = ModelPackage.checkpointNames(request.modelURL)
@@ -397,7 +414,7 @@ public final class RLTrainer: @unchecked Sendable {
     private func ppoLossAndGradients(_ inputs: [MLXArray]) -> ([MLXArray], [(String, MLXArray)]) {
         let model = compute!
         let vg = valueAndGrad(model: model) { [unowned self] (m: PolicyModel, x: [MLXArray]) -> [MLXArray] in self.ppoLoss(m, x) }
-        guard ProcessInfo.processInfo.environment["AT_NO_COMPILE"] == nil else {
+        guard ProcessInfo.processInfo.environment["AT_NO_COMPILE"] == nil, !ablation.noCompile else {
             let (outs, grads) = vg(model, inputs)
             return (outs, grads.flattened())
         }
@@ -472,7 +489,10 @@ public final class RLTrainer: @unchecked Sendable {
         var oldLogp = episodes.map { $0.behaviorLogProbs ?? [Float](repeating: 0, count: $0.meta.steps) }
         var values = episodes.map { $0.behaviorValues ?? [Float](repeating: 0, count: $0.meta.steps) }
         var refLogp = episodes.map { [Float](repeating: 0, count: $0.meta.steps) }
-        let stored = episodes.map { $0.behaviorLogProbs != nil }
+        let stored = episodes.map { $0.behaviorLogProbs != nil && !ablation.recomputeStats }
+        if ablation.recomputeStats {
+            for e in episodes.indices { oldLogp[e] = [Float](repeating: 0, count: episodes[e].meta.steps); values[e] = oldLogp[e] }
+        }
         if stored.contains(false) { log("\(stored.filter { !$0 }.count) episode(s) without stored play statistics: scoring them now") }
         let scoreClips = reference != nil ? cs : cs.filter { !stored[$0.episode] }
         if !scoreClips.isEmpty {
@@ -523,7 +543,11 @@ public final class RLTrainer: @unchecked Sendable {
         var stopEarly = false
         for _ in 0 ..< max(1, hp.epochs) {
             epochsRun += 1
-            let order = cs.shuffled()
+            var order = cs.shuffled()
+            if let seed = ablation.shuffleSeed {
+                var rng = SplitMix(seed &+ UInt64(updateNumber * 131 + epochsRun))
+                order = cs.shuffled(using: &rng)
+            }
             for chunk in stride(from: 0, to: order.count, by: batch).map({ Array(order[$0 ..< min(order.count, $0 + batch)]) }) {
                 let b = makeBatch(chunk, episodes)
                 let B = chunk.count, T = length
@@ -550,7 +574,7 @@ public final class RLTrainer: @unchecked Sendable {
                 func isNew(_ k: String) -> Bool { k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") }
                 let heads = flat.filter { warmup ? $0.0.hasPrefix("rl_value") : isNew($0.0) }
                 let rest = warmup ? [] : flat.filter { !isNew($0.0) }
-                let norm = hp.gradientClip > 0 ? FusedAdamW.globalNorm((heads + rest).map(\.1)) : nil
+                let norm = hp.gradientClip > 0 && !ablation.perOptimizerClip ? FusedAdamW.globalNorm((heads + rest).map(\.1)) : nil
                 var pending: [MLXArray] = []
                 if !heads.isEmpty {
                     pending.append(headOpt.update(master: master, compute: compute, gradients: ModuleParameters.unflattened(heads), clip: Float(hp.gradientClip), norm: norm))
@@ -571,6 +595,7 @@ public final class RLTrainer: @unchecked Sendable {
             if stopEarly { break }
         }
         let n = Double(max(count, 1))
+        lastUpdateSteps = count
 
         // Explained variance of the returns by the old values.
         let rv = ret.flatMap { $0 }, vv = values.flatMap { $0 }

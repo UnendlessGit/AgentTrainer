@@ -232,7 +232,7 @@ public final class PolicyModel: Module {
         // without. The sampled frames' gradient is scaled by n/k; `(sub − stopGradient(sub))` is
         // exactly zero, so their values are untouched. Sampling is stratified by clip (the same
         // number from each), so every clip of the batch steers the stem every step.
-        let g = groups > 1 && n % groups == 0 && visionGradientFrames >= groups ? groups : 1
+        let g = Self.stratifiedStemSampling && groups > 1 && n % groups == 0 && visionGradientFrames >= groups ? groups : 1
         let per = n / g, kg = visionGradientFrames / g, k = kg * g
         let order = argSort(MLXRandom.uniform(0 ..< 1, [g, per]), axis: -1).asType(.int32) + (MLXArray(Int32(0) ..< Int32(g)) * Int32(per)).expandedDimensions(axis: 1)
         let gradIdx = order[0..., 0 ..< kg].reshaped(-1), restIdx = order[0..., kg...].reshaped(-1)
@@ -358,6 +358,8 @@ public final class PolicyModel: Module {
         }
     }
 
+    /// Spread stem-gradient frames evenly over a batch's clips (off: anywhere in the batch; experiments).
+    nonisolated(unsafe) public static var stratifiedStemSampling = true
     /// The original two-pass stem sampling (for equivalence checks).
     nonisolated(unsafe) public static var legacyStemSampling = false
     /// Switches every training-speed optimisation back to the original code path (equivalence checks).
