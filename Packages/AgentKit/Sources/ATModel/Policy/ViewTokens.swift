@@ -76,13 +76,13 @@ extension PolicyModel {
     func stemFeatures(_ frames: MLXArray) -> MLXArray {
         let n = frames.dim(0)
         guard training, visionGradientFrames > 0, n > visionGradientFrames else {
-            return vision.stem(normalize(frames)).reshaped(n, -1)
+            return stemChunked(normalize(frames)).reshaped(n, -1)
         }
         let k = visionGradientFrames
         let perm = argSort(MLXRandom.uniform(0 ..< 1, [n]))
         let gradIdx = perm[0 ..< k], restIdx = perm[k...]
         let sub = vision.stem(normalize(frames[gradIdx])).reshaped(k, -1)
-        let rest = stopGradient(vision.stem(normalize(frames[restIdx]))).reshaped(n - k, -1)
+        let rest = stopGradient(stemChunked(normalize(frames[restIdx]))).reshaped(n - k, -1)
         let scaled = sub + (sub - stopGradient(sub)) * (Float(n) / Float(k) - 1)
         return concatenated([scaled, rest], axis: 0)[argSort(perm)]
     }

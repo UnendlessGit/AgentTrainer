@@ -93,6 +93,19 @@ import Testing
         #expect(abs(plain - sampled).max().item(Float.self) < 1e-4)
     }
 
+    /// The stem in chunks (small GPU dispatches, so a game sharing the GPU isn't starved) gives the same tokens.
+    @Test func chunkedStemMatchesOneDispatch() {
+        var a = tinyArchitecture(); a.stochasticDepth = 0; a.dropout = 0
+        let m = PolicyModel(architecture: a, actions: .gameDefault)
+        m.train(false)
+        let frames = MLXRandom.randInt(low: 0, high: 256, [10, 32, 32, 3]).asType(.uint8)
+        let whole = m.imageTokens(frames)
+        let saved = PolicyModel.stemChunk
+        PolicyModel.stemChunk = 3
+        defer { PolicyModel.stemChunk = saved }
+        #expect(abs(whole - m.imageTokens(frames)).max().item(Float.self) < 1e-5)
+    }
+
     @Test func smallPresetsHaveValidShapes() {
         for a in [PolicyArchitecture.tiny5M, .small10M, .medium22M] {
             #expect(a.width % a.heads == 0 && a.headDim == 64)

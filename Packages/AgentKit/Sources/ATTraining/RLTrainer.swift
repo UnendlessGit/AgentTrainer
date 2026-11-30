@@ -163,7 +163,9 @@ public final class RLTrainer: @unchecked Sendable {
         opt.keepsFP32 = PolicyModel.keepsFP32
         headOpt = FusedAdamW(learningRate: Float(Self.headRate(hp)), betas: (0.9, 0.999), eps: 1e-8, weightDecay: 0, computeType: .bfloat16)
         headOpt.keepsFP32 = PolicyModel.keepsFP32
-        batch = max(1, min(hp.minibatchClips, Trainer.autoBatch(a, limitGB: request.memoryLimitGB, bf16: true, steps: length)))
+        // Frames per gradient step stay at what a 4-clip batch of one memory used to be: bigger
+        // steps make GPU work long enough for macOS to stop it (GPU timeout) while a game renders.
+        batch = max(1, min(hp.minibatchClips, Trainer.autoBatch(a, limitGB: request.memoryLimitGB, bf16: true, steps: length), Self.maxFramesPerStep / length))
         if !def.architectureLocked {
             def.architectureLocked = true
             try ModelPackage.write(def, to: request.modelURL)
@@ -313,6 +315,8 @@ public final class RLTrainer: @unchecked Sendable {
     }
 
     static func headRate(_ hp: RLHyperparameters) -> Double { max(hp.learningRate * 10, 3e-4) }
+    /// Most frames in one PPO minibatch (4 clips of a 10 s memory at 30 Hz).
+    static let maxFramesPerStep = 1200
     /// Decisions the reward scale remembers (~15 updates of 2k decisions).
     static let rewardScaleMemory = 30_000
 

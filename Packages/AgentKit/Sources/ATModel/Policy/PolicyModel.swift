@@ -216,7 +216,9 @@ public final class PolicyModel: Module {
     /// frames are that many clips of equal length; gradient frames are spread evenly over them.
     func imageTokens(_ frames: MLXArray, groups: Int = 1) -> MLXArray {
         let n = frames.dim(0)
-        guard training, visionGradientFrames > 0, n > visionGradientFrames else { return vision(normalize(frames)) + imgPos }
+        guard training, visionGradientFrames > 0, n > visionGradientFrames else {
+            return vision.norm(vision.proj(stemChunked(normalize(frames)).reshaped(n, -1))) + imgPos
+        }
         // Stem gradient sampling: every frame goes through the EfficientNet stem without gradients,
         // a random subset is recomputed with gradients (scaled by n/k so the estimate is unbiased).
         // BatchNorm statistics are frozen in training, so both passes give identical values.
@@ -238,10 +240,22 @@ public final class PolicyModel: Module {
         let gradIdx = order[0..., 0 ..< kg].reshaped(-1), restIdx = order[0..., kg...].reshaped(-1)
         let perm = concatenated([gradIdx, restIdx], axis: 0)
         let sub = vision.stem(normalize(frames[gradIdx])).reshaped(k, -1)
-        let rest = stopGradient(vision.stem(normalize(frames[restIdx]))).reshaped(n - k, -1)
+        let rest = stopGradient(stemChunked(normalize(frames[restIdx]))).reshaped(n - k, -1)
         let scaled = sub + (sub - stopGradient(sub)) * (Float(n) / Float(k) - 1)
         let mixed = concatenated([scaled, rest], axis: 0)[argSort(perm)]
         return vision.norm(vision.proj(mixed)) + imgPos
+    }
+
+    /// Frames per EfficientNet dispatch. One convolution over thousands of frames can run long
+    /// enough for macOS to stop it (GPU timeout) when a game is using the GPU at the same time;
+    /// smaller dispatches let the game's work in between. Same result.
+    nonisolated(unsafe) public static var stemChunk = 256
+
+    /// The stem over normalised frames `[N, H, W, 3]`, in chunks of `stemChunk` frames.
+    func stemChunked(_ x: MLXArray) -> MLXArray {
+        let n = x.dim(0), c = max(1, Self.stemChunk)
+        guard n > c else { return vision.stem(x) }
+        return concatenated(stride(from: 0, to: n, by: c).map { vision.stem(x[$0 ..< min(n, $0 + c)]) }, axis: 0)
     }
 
     /// Stem + projection for `[N, H, W, 3]` frames without gradients (profiling).
