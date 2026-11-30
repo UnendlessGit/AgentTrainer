@@ -1,6 +1,5 @@
 @testable import ATCore
 @testable import ATRuntime
-import ATModel
 import Foundation
 import MLX
 import XCTest
@@ -99,50 +98,5 @@ final class RLCollectorTests: XCTestCase {
         // first sight is an episode already 5 s in with reward 3
         for _ in 0 ..< 6 { _ = c.handle(frame(.playing, episode: 4, reward: 3, left: 5), frameSize: size, controllable: true) }
         XCTAssertFalse(c.currentStatus.recording)
-    }
-}
-
-/// Judge-only RL: episodes on a timer, the reset key between them, the Judge's verdicts as rewards.
-final class JudgeEpisodeTests: XCTestCase {
-    func testJudgeOnlyEpisodesRunOnATimerWithJudgeRewards() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("judge-rl-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let size = 64
-        let judge = JudgeModel(frameSize: size, context: 4, grayscale: false)
-        eval(judge)
-        let info = JudgeInfo(checkpoint: "test", frameSize: size, grayscale: false, every: 2, context: 4, rateHz: 10,
-                             recordings: 1, goodSeconds: 1, badSeconds: 1, neutralSeconds: 1, steps: 1, seconds: 1)
-        let c = RLCollector(directory: dir, frameSize: size, slotCount: 2, stepRateHz: 20, usesActionHistory: false,
-                            assignSlots: { $0.map { _ in 0 } }, pressGo: {})
-        c.judge = JudgeScorer(judge: judge, info: info)
-        var r = RewardSettings()
-        r.source = .judge; r.episodeSeconds = 0.4; r.resetKey = "r"; r.resetWaitSeconds = 0.1; r.judgeStrength = 2
-        c.rewards = r
-        var pressed: [UInt16] = []
-        c.pressKey = { pressed.append($0) }
-        var kept: [(RLEpisodeMeta, URL)] = []
-        c.onEpisode = { kept.append(($0, $1)) }
-        let rgb = Data((0 ..< size * size * 3).map { UInt8($0 % 251) })
-        let start = Date()
-        var newEpisodes = 0
-        while kept.count < 2, Date().timeIntervalSince(start) < 5 {
-            let t = c.handle(nil, frameSize: .zero, controllable: true)
-            if t.newEpisode { newEpisodes += 1 }
-            if t.act { c.record(frame: rgb, classes: [1, 0]) }
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        XCTAssertEqual(kept.count, 2, "two timed episodes")
-        XCTAssertGreaterThanOrEqual(newEpisodes, 2, "an episode too short to keep (a slow machine) is simply not kept")
-        XCTAssertTrue(pressed.allSatisfy { $0 == KeyCatalog.info("r")!.keyCode } && pressed.count >= 1, "the reset key is pressed between episodes")
-        let (meta, url) = kept[0]
-        XCTAssertEqual(meta.endReason, .timeout)
-        XCTAssertFalse(meta.terminal)
-        XCTAssertEqual(meta.seconds, 0.4, accuracy: 0.1)
-        let ep = try RLEpisode(directory: url)
-        XCTAssertEqual(ep.meta.inputSlots, [])
-        XCTAssertGreaterThan(ep.rewards.filter { $0 != 0 }.count, 2, "the Judge rewards decisions")
-        XCTAssertEqual(Double(ep.rewards.reduce(0, +)), meta.reward, accuracy: 1e-4, "the episode's reward is the Judge's sum")
-        // every reward is within the Judge's strength per decision
-        XCTAssertTrue(ep.rewards.allSatisfy { abs($0) <= 2 / 20 + 1e-6 })
     }
 }

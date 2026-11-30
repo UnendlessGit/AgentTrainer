@@ -93,7 +93,7 @@ final class ModelStore {
             d.architectureLocked = false; d.trainedSteps = 0; d.activeCheckpoint = nil; d.lastTrainedAt = nil
             // RL progress goes too; its settings and the game's input names stay.
             if var r = d.reinforcement {
-                r.updates = 0; r.episodes = 0; r.bestReward = nil; r.bestUpdate = nil; r.rewardScale = nil; r.rewardScaleSamples = 0
+                r.updates = 0; r.episodes = 0; r.bestReward = nil; r.bestUpdate = nil; r.bestScore = nil; r.rewardScale = nil; r.rewardScaleSamples = 0
                 d.reinforcement = r
             }
             try ModelPackage.write(d, to: e.url)

@@ -28,10 +28,10 @@ final class RecorderController {
     var errorMessage: String?
     var lastSaved: URL?
     let hud = HUDPanelController()
-    /// Good / bad presses in the recording under way (seconds from its start).
-    private(set) var marks = RecordingAnnotations()
-    var goodMarks: Int { marks.feedback.filter { $0.kind == .good }.count }
-    var badMarks: Int { marks.feedback.filter { $0.kind == .bad }.count }
+    /// Trim presses in the recording under way (seconds from its start, left out of training).
+    private(set) var trims = RecordingAnnotations()
+    /// Trim presses so far in this recording.
+    private(set) var trimCount = 0
     private var ownApps: [SCRunningApplication] { windows.ownApps }
     private var session: RecordingSession?
     private var statsTimer: Timer?
@@ -113,7 +113,7 @@ final class RecorderController {
             session = s
             phase = .recording
             errorMessage = nil
-            marks = RecordingAnnotations()
+            trims = RecordingAnnotations(); trimCount = 0
             hud.show(mode: .record, options: settings.stored.recordHUD, on: target.frame) { [weak self, weak s] in
                 guard let s else { return }
                 self?.hud.model.push(s.live.snapshot)
@@ -212,26 +212,23 @@ final class RecorderController {
         library.refresh()
     }
 
-    /// Reward / punish shortcut: marks the seconds around now (Record › Good and bad) as good or bad.
-    func mark(_ kind: FeedbackMark.Kind) {
+    /// Trim shortcut: leaves the seconds around now (Record › Trim) out of training.
+    func trim() {
         guard phase == .recording, let s = session, let first = s.firstFrameHostNs else { return }
         let now = HostClock.now()
         guard now > first else { return }
-        let t = Double(now - first) / 1e9
-        let w = settings.stored.feedbackWindow
-        let r = w.range(at: t)
-        marks.addFeedback(FeedbackMark(start: r.start, end: r.end, kind: kind, source: .key, at: t))
-        hud.flashFeedback(kind, text: "\(kind == .good ? "Rewarded" : "Punished") \(w.description)")
+        let w = settings.stored.trimWindow
+        let r = w.range(at: Double(now - first) / 1e9)
+        trims.exclude(from: r.start, to: r.end)
+        trimCount += 1
+        hud.flashTrim("Trimmed \(w.description)", count: trimCount)
     }
 
-    /// Writes the good / bad presses into the saved recording (marks running past its end are cut there).
-    private func saveMarks(to url: URL) {
-        guard !marks.feedback.isEmpty, let d = try? RecordingIO.readMeta(url).duration else { return }
+    /// Writes the trimmed seconds into the saved recording as excluded (cut at its end).
+    private func saveTrims(to url: URL) {
+        guard !trims.excluded.isEmpty, let d = try? RecordingIO.readMeta(url).duration else { return }
         var ann = RecordingIO.readAnnotations(url)
-        for var m in marks.feedback where m.start < d {
-            m.end = min(m.end, d + 0.05)
-            ann.addFeedback(m)
-        }
+        for t in trims.excluded where t.start < d { ann.exclude(from: t.start, to: min(t.end, d)) }
         try? RecordingIO.writeAnnotations(ann, to: url)
     }
 
@@ -258,7 +255,7 @@ final class RecorderController {
             lastSaved = url
             stats = s.stats
             applyTrim(to: url)
-            saveMarks(to: url)
+            saveTrims(to: url)
             let split = settings.stored.split
             if split.enabled, split.parts(forSeconds: stats.elapsed) > 1 {
                 library.split(url, options: split) { [weak self] parts in

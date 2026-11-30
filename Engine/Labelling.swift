@@ -90,31 +90,6 @@ enum LabelJob {
                 let started = Date()
                 for (i, url) in req.recordings.enumerated() {
                     if host.shouldStop { break }
-                    if req.feedbackRules != nil {
-                        // Good and bad by the person's rules. Their own marks always win over automatic ones.
-                        let oldAuto = Set(RecordingIO.readAnnotations(url).feedback.filter { $0.source == .auto }.map(\.id))
-                        if req.replaceAutomatic {
-                            var ann = RecordingIO.readAnnotations(url)
-                            ann.feedback.removeAll { oldAuto.contains($0.id) }
-                            try? RecordingIO.writeAnnotations(ann, to: url)
-                        }
-                        let base = footageDone
-                        try labeler.markFeedback(recording: url, request: req, shouldStop: { host.shouldStop }, progress: { p in
-                            let doneNow = base + p.fraction * durations[i]
-                            let elapsed = Date().timeIntervalSince(started)
-                            let left: Double? = doneNow > 1 && elapsed > 20 ? (footage - doneNow) * elapsed / doneNow : nil
-                            emit(.labelProgress(recording: i, of: req.recordings.count, fraction: footage > 0 ? doneNow / footage : 0, secondsLeft: left, status: p.status))
-                        }, onMark: { m in
-                            var ann = RecordingIO.readAnnotations(url)
-                            // never over the person's own marks
-                            guard !ann.feedback.contains(where: { $0.source != .auto && $0.end > m.start && $0.start < m.end }) else { return }
-                            ann.addFeedback(m)
-                            try? RecordingIO.writeAnnotations(ann, to: url)
-                            emit(.feedbackMarked(recording: url, mark: m))
-                        })
-                        footageDone += durations[i]
-                        continue
-                    }
                     let oldAuto = Set(RecordingIO.readAnnotations(url).segments.filter { $0.source == .auto }.map(\.id))
                     var processedTo = 0.0
                     func save(_ seg: TextSegment) {

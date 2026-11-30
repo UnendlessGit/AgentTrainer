@@ -169,6 +169,8 @@ public final class RLTrainer: @unchecked Sendable {
 
     struct Batch {
         var frames: MLXArray, actions: MLXArray, keep: MLXArray, text: MLXArray, present: MLXArray
+        /// Classes each clip's episode could sample, per slot group (keys, pointer, x, y): `[B, 1, 1, C]` bool.
+        var allowed: [MLXArray]
         var obs: ObservationInputs?
         /// Extra camera views (token mode), nil without them.
         var views: ViewInputs?
@@ -209,22 +211,31 @@ public final class RLTrainer: @unchecked Sendable {
         return (inputs, arrays)
     }
 
+    /// What an episode's policy could sample (episodes from before constraints were stored: the
+    /// model's own limits, which is what sampling used then apart from the sorted-set rule).
+    func constraints(_ ep: RLEpisode) -> ActionConstraints { ep.meta.constraints ?? ActionConstraints(space: def.actions) }
+
     func makeBatch(_ cs: [Clip], _ episodes: [RLEpisode]) -> Batch {
         let T = length, S = def.architecture.frameSize, slots = def.actions.slotCount
         let fb = S * S * 3
         let K = max(1, cs.map { episodes[$0.episode].inputCount }.max() ?? 1)
+        let space = def.actions
         var frames = Data(count: cs.count * T * fb)
         var acts = [Int32](), keep = [Bool](), vals = [Float](), ids = [Int32](), pres = [Bool]()
         frames.withUnsafeMutableBytes { dst in
             for (b, c) in cs.enumerated() {
                 let ep = episodes[c.episode]
                 let n = ep.meta.steps, k = ep.inputCount
+                let limits = constraints(ep)
                 for t in 0 ..< T {
                     let i = min(c.start + t, n - 1)
                     ep.frames.withUnsafeBytes { src in
                         (dst.baseAddress! + (b * T + t) * fb).copyMemory(from: src.baseAddress! + i * fb, byteCount: fb)
                     }
-                    acts += ep.actions[i * slots ..< (i + 1) * slots]
+                    // Classes the constraints rule out (only in older episodes) had no effect: score
+                    // what was really done (e.g. a still mouse) instead.
+                    acts += ep.meta.constraints == nil ? limits.sanitize(Array(ep.actions[i * slots ..< (i + 1) * slots]), space: space)
+                                                       : Array(ep.actions[i * slots ..< (i + 1) * slots])
                     keep.append(ep.meta.usedActionHistory)
                     for j in 0 ..< K {
                         if j < k {
@@ -239,11 +250,34 @@ public final class RLTrainer: @unchecked Sendable {
         let B = cs.count
         let anyInputs = pres.contains(true)
         let vb = viewBatch(cs, episodes)
+        let kinds: [ActionSpaceConfig.SlotKind] = [.key, .pointer, .x, .y]
+        let allowed = kinds.map { kind -> MLXArray in
+            let rows = cs.map { constraints(episodes[$0.episode]).allowed(kind, in: space) }
+            return MLXArray(rows.flatMap { $0 }, [B, 1, 1, rows[0].count])
+        }
         return Batch(frames: MLXArray(frames, [B, T, S, S, 3], dtype: .uint8), actions: MLXArray(acts, [B, T, slots]),
                      keep: MLXArray(keep, [B, T]), text: MLXArray.zeros([B, T, def.architecture.textEmbeddingDim]),
-                     present: MLXArray.zeros([B, T], dtype: .bool),
+                     present: MLXArray.zeros([B, T], dtype: .bool), allowed: allowed,
                      obs: anyInputs ? ObservationInputs(values: MLXArray(vals, [B, T, K]), slots: MLXArray(ids, [B, T, K]), present: MLXArray(pres, [B, T, K])) : nil,
                      views: vb?.0, viewArrays: vb?.1 ?? [])
+    }
+
+    /// The language inputs a screen-text / typing model gets while playing a game: no instruction
+    /// and no embedded screen text (the runtime runs RL without the text encoder), so the decoder
+    /// memory is just the "nothing" token. PPO must score the policy that played, so it gets the
+    /// same. nil for models without language extensions.
+    func playLanguage(batch B: Int, steps T: Int) -> LanguageInputs? {
+        let a = def.architecture
+        guard a.usesDecoderMemory else { return nil }
+        var l = LanguageInputs()
+        if a.screenText {
+            let K = a.screenTextItems
+            l.screenEmbeddings = MLXArray.zeros([B, T, K, a.textEmbeddingDim])
+            l.screenBoxes = MLXArray.zeros([B, T, K, 5])
+            l.screenMask = MLXArray.zeros([B, T, K], dtype: .bool)
+        }
+        if a.literalTyping { l.typingBytes = MLXArray.full([B, T, a.typingBytes], values: MLXArray(Int32(256))) }
+        return l
     }
 
     static func headRate(_ hp: RLHyperparameters) -> Double { max(hp.learningRate * 10, 3e-4) }
@@ -259,23 +293,23 @@ public final class RLTrainer: @unchecked Sendable {
 
     // MARK: Policy maths
 
-    /// Log-probability of the taken action (all slots) and the scaled entropy, per step: `[B, T]` each.
-    static func logProbAndEntropy(_ l: PolicyLogits, actions: MLXArray, space: ActionSpaceConfig) -> (MLXArray, MLXArray) {
-        let ks = space.keySlots, ps = space.pointerSlots
-        let groups: [(MLXArray, MLXArray, Int)] = [
-            (l.keys, actions[.ellipsis, 0 ..< ks], space.keyClasses),
-            (l.pointer, actions[.ellipsis, ks ..< ks + ps], space.pointerClasses),
-            (l.x, actions[.ellipsis, (ks + ps) ..< (ks + ps + 1)], space.xClasses),
-            (l.y, actions[.ellipsis, (ks + ps + 1) ..< (ks + ps + 2)], space.yClasses),
-        ]
-        var logp = MLXArray(Float(0)), ent = MLXArray(Float(0))
-        for (lg, lb, classes) in groups {
-            let lf = lg.asType(.float32)
-            let lsm = lf - logSumExp(lf, axis: -1, keepDims: true)
-            logp = logp + takeAlong(lsm, lb.expandedDimensions(axis: -1).asType(.int32), axis: -1).squeezed(axis: -1).sum(axis: -1)
-            ent = ent + (-(exp(lsm) * lsm).sum(axis: -1)).sum(axis: -1) * Float(ActionSpaceConfig.lossScale(classes: classes))
-        }
-        return (logp, ent)
+    /// Log-probability of the taken action (all slots) and the scaled entropy, per step: `[B, T]`
+    /// each, under the same constraints the policy sampled with (sorted key / pointer sets, the
+    /// classes it was allowed). Slots that had a single choice (a still mouse) add nothing to
+    /// either, so they can't be pushed around by PPO or the entropy bonus.
+    static func logProbAndEntropy(_ l: PolicyLogits, actions: MLXArray, space: ActionSpaceConfig, allowed: [MLXArray]) -> (MLXArray, MLXArray) {
+        ActionMasking.logProbAndEntropy(l, actions: actions, space: space, allowed: allowed)
+    }
+
+    /// Lower confidence bound of an update's mean episode reward (mean − standard error), so a
+    /// batch that got lucky with a few episodes doesn't become the best model.
+    static func rewardScore(_ rewards: [Double]) -> Double {
+        let n = Double(rewards.count)
+        guard n > 0 else { return -.infinity }
+        let m = rewards.reduce(0, +) / n
+        guard n > 1 else { return m }
+        let sd = (rewards.map { ($0 - m) * ($0 - m) }.reduce(0, +) / (n - 1)).squareRoot()
+        return m - sd / n.squareRoot()
     }
 
     static func masked(_ x: MLXArray, _ m: MLXArray) -> MLXArray {
@@ -328,6 +362,22 @@ public final class RLTrainer: @unchecked Sendable {
             settings.rewardScaleSamples = min(200_000, settings.rewardScaleSamples + all.count)
         }
 
+        // 0. Best model so far? Judged on the weights that played these episodes (the current
+        //    ones, before this update changes them), so that's what "rl-best" keeps.
+        let meanReward = episodes.map(\.meta.reward).reduce(0, +) / Double(episodes.count)
+        let playedBy = settings.updates
+        var isBest = false
+        if episodes.allSatisfy({ $0.meta.policyVersion == playedBy }) {
+            let score = Self.rewardScore(episodes.map(\.meta.reward))
+            if score > (settings.bestScore ?? -.infinity) {
+                settings.bestScore = score
+                settings.bestReward = meanReward
+                settings.bestUpdate = playedBy
+                isBest = true
+                try saveCheckpoint(named: RLCheckpoints.best, note: meanReward)
+            }
+        }
+
         let cs = clips(episodes)
         // 1. Old policy, values and the starting model, once.
         compute.train(false)
@@ -335,12 +385,15 @@ public final class RLTrainer: @unchecked Sendable {
         var values = oldLogp, refLogp = oldLogp
         for chunk in stride(from: 0, to: cs.count, by: batch).map({ Array(cs[$0 ..< min(cs.count, $0 + batch)]) }) {
             let b = makeBatch(chunk, episodes)
-            let (logits, v) = compute.forwardWithValues(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, observations: b.obs, views: b.views)
-            let (lp, _) = Self.logProbAndEntropy(logits, actions: b.actions, space: space)
+            let lang = playLanguage(batch: chunk.count, steps: length)
+            let (logits, v) = compute.forwardWithValues(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep,
+                                                        language: lang, observations: b.obs, views: b.views)
+            let (lp, _) = Self.logProbAndEntropy(logits, actions: b.actions, space: space, allowed: b.allowed)
             var rp: MLXArray?
             if let ref = reference {
-                let rl = ref(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, observations: b.obs, views: b.views)
-                rp = Self.logProbAndEntropy(rl, actions: b.actions, space: space).0
+                let rl = ref(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, language: lang,
+                             observations: b.obs, views: b.views)
+                rp = Self.logProbAndEntropy(rl, actions: b.actions, space: space, allowed: b.allowed).0
             }
             eval(lp, v)
             if let rp { eval(rp) }
@@ -371,19 +424,22 @@ public final class RLTrainer: @unchecked Sendable {
         // 3. PPO passes.
         let clipRange = Float(hp.clip)
         let views = tokenViews
-        let lossFn = valueAndGrad(model: compute) { (m: PolicyModel, x: [MLXArray]) -> [MLXArray] in
+        let lossFn = valueAndGrad(model: compute) { [self] (m: PolicyModel, x: [MLXArray]) -> [MLXArray] in
             // x: frames, actions, keep, text, present, mask, adv, ret, oldLogp, oldValue, refLogp, warm,
-            //    [view frames, view presence]×views, [obs values, slots, present]
+            //    allowed keys, pointer, x, y, [view frames, view presence]×views, [obs values, slots, present]
+            let v0 = 16
             var vi: ViewInputs?
             if !views.isEmpty {
                 var inp = ViewInputs()
-                for (j, v) in views.enumerated() { inp.frames[v.id] = x[12 + 2 * j]; inp.present[v.id] = x[13 + 2 * j] }
+                for (j, v) in views.enumerated() { inp.frames[v.id] = x[v0 + 2 * j]; inp.present[v.id] = x[v0 + 1 + 2 * j] }
                 vi = inp
             }
-            let o0 = 12 + 2 * views.count
+            let o0 = v0 + 2 * views.count
             let obs = x.count > o0 ? ObservationInputs(values: x[o0], slots: x[o0 + 1], present: x[o0 + 2]) : nil
-            let (logits, v) = m.forwardWithValues(frames: x[0], actionsIn: x[1], text: x[3], textPresent: x[4], historyKeep: x[2], observations: obs, views: vi)
-            let (lp, ent) = Self.logProbAndEntropy(logits, actions: x[1], space: space)
+            let lang = playLanguage(batch: x[0].dim(0), steps: x[0].dim(1))
+            let (logits, v) = m.forwardWithValues(frames: x[0], actionsIn: x[1], text: x[3], textPresent: x[4], historyKeep: x[2], language: lang,
+                                                  observations: obs, views: vi)
+            let (lp, ent) = Self.logProbAndEntropy(logits, actions: x[1], space: space, allowed: Array(x[12 ..< 16]))
             let mask = x[5]
             // clamped so a big change can never overflow (PPO clips it to 1 ± ε anyway)
             let logRatio = clip(lp - x[8], min: -20, max: 20)
@@ -424,6 +480,7 @@ public final class RLTrainer: @unchecked Sendable {
                 }
                 var inputs = [b.frames, b.actions, b.keep, b.text, b.present, MLXArray(mask, [B, T]), MLXArray(a, [B, T]), MLXArray(rt, [B, T]),
                               MLXArray(olp, [B, T]), MLXArray(ov, [B, T]), MLXArray(reference == nil ? olp : rlp, [B, T]), MLXArray(Float(warmup ? 1 : 0))]
+                inputs += b.allowed
                 inputs += b.viewArrays
                 if let o = b.obs { inputs += [o.values, o.slots, o.present] }
                 let (outs, grads) = lossFn(compute, inputs)
@@ -463,30 +520,20 @@ public final class RLTrainer: @unchecked Sendable {
         let resid = zip(rv, vv).map { ($0 - $1) * ($0 - $1) }.reduce(0, +) / Float(rv.count)
         let explained = varR > 1e-8 ? Double(1 - resid / varR) : 0
 
-        // 4. Bookkeeping, weights for the next episodes, checkpoints.
-        let meanReward = episodes.map(\.meta.reward).reduce(0, +) / Double(episodes.count)
+        // 4. Bookkeeping, weights for the next episodes, checkpoints ("rl-best" was saved in step 0).
         settings.updates = updateNumber
         settings.episodes += episodes.count
-        var isBest = false
-        if !warmup, meanReward > (settings.bestReward ?? -.infinity) {
-            settings.bestReward = meanReward
-            settings.bestUpdate = updateNumber
-            isBest = true
-        }
         // The app adds input names to the same file while playing: keep its list, change only ours.
         var latest = (try? ModelPackage.read(request.modelURL)) ?? def!
         var merged = latest.reinforcement ?? settings
         merged.updates = settings.updates; merged.episodes = settings.episodes
-        merged.bestReward = settings.bestReward; merged.bestUpdate = settings.bestUpdate
+        merged.bestReward = settings.bestReward; merged.bestUpdate = settings.bestUpdate; merged.bestScore = settings.bestScore
         merged.rewardScale = settings.rewardScale; merged.rewardScaleSamples = settings.rewardScaleSamples
         latest.reinforcement = merged
         def = latest
         let weights = try saveSessionWeights()
         sinceCheckpoint += 1
         var checkpoint: String?
-        if isBest {
-            try saveCheckpoint(named: RLCheckpoints.best, note: meanReward)
-        }
         if sinceCheckpoint >= max(1, hp.saveEveryUpdates) {
             checkpoint = try saveCheckpoint(named: nil, note: meanReward)
             sinceCheckpoint = 0

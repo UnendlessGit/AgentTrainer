@@ -42,9 +42,9 @@ final class HUDModel {
     var correcting = false
     /// A short message (e.g. "Correction saved") shown under the status for a few seconds.
     var notice: String?
-    /// A reward / punish press just now (shown as a green or red badge for a moment).
-    struct FeedbackFlash: Equatable { let id = UUID(); let kind: FeedbackMark.Kind; let text: String; let good: Int; let bad: Int }
-    var feedback: FeedbackFlash?
+    /// A Trim press just now (shown as a badge for a moment).
+    struct TrimFlash: Equatable { let id = UUID(); let text: String; let count: Int }
+    var trim: TrimFlash?
     /// Run: recording the AI since this moment (nil = not recording).
     var recordingSince: Date?
     /// Every key used since the HUD was shown, in the order first pressed. Keys stay once used.

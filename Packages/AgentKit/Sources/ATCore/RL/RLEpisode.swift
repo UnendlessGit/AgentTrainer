@@ -37,6 +37,9 @@ public struct RLEpisodeMeta: Codable, Sendable, Hashable {
     public var endedAt = Date()
     /// Extra camera views stored with the episode (id → square size); nil = none.
     public var viewSizes: [String: Int]?
+    /// What the policy was allowed to sample (training scores the actions under the same limits).
+    /// nil = recorded before constraints were stored.
+    public var constraints: ActionConstraints?
 
     public init(index: Int, environmentEpisode: Int, steps: Int, reward: Double, endReason: RLBar.EndReason, terminal: Bool, seconds: Double,
                 timeLimit: Double?, frameSize: Int, slots: Int, inputSlots: [Int32], stepRateHz: Int, usedActionHistory: Bool, policyVersion: Int) {

@@ -25,9 +25,6 @@ final class LabelController {
     private(set) var recordings: [URL] = []
     /// Instructions written in the current (or last) run.
     var written: Int { writtenIDs.count }
-    /// Marking good and bad by rules (instead of writing instructions): the marks made this run.
-    private(set) var markingFeedback = false
-    private(set) var recentMarks: [(recording: URL, mark: FeedbackMark)] = []
     private var writtenIDs = Set<UUID>()
     var lastError: String?
     /// The latest instructions written in this run, newest last (a merged one replaces its earlier version).
@@ -82,23 +79,7 @@ final class LabelController {
         // The conversation counts when it's about these recordings (or about some of them).
         if !chat.isEmpty, chatRecordings.isEmpty || !Set(chatRecordings).isDisjoint(with: urls) { req.conversation = chat }
         guard let data = try? JSONEncoder().encode(EngineJob.autoLabel(req)) else { return }
-        running = true; markingFeedback = false; lastError = nil; writtenIDs = []; recent = []; recordings = urls
-        progress = Progress(recording: 0, count: urls.count, status: "Starting")
-        engine()?.submit(data) { [weak self] _, err in
-            DispatchQueue.main.async { MainActor.assumeIsolated { if let err { self?.running = false; self?.lastError = err } } }
-        }
-    }
-
-    /// Marks good and bad moments in `urls` by the person's `rules` (Library › Good and bad › Auto).
-    func markFeedback(_ urls: [URL], rules: String) {
-        guard !running, !urls.isEmpty, modelReady, !rules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let o = settings.stored.labelOptions
-        var req = AutoLabelRequest(recordings: urls, modelDirectory: modelDirectory)
-        req.maxPixels = o.video.maxPixels
-        req.replaceAutomatic = o.replaceAutomatic
-        req.feedbackRules = rules
-        guard let data = try? JSONEncoder().encode(EngineJob.autoLabel(req)) else { return }
-        running = true; markingFeedback = true; lastError = nil; writtenIDs = []; recent = []; recentMarks = []; recordings = urls
+        running = true; lastError = nil; writtenIDs = []; recent = []; recordings = urls
         progress = Progress(recording: 0, count: urls.count, status: "Starting")
         engine()?.submit(data) { [weak self] _, err in
             DispatchQueue.main.async { MainActor.assumeIsolated { if let err { self?.running = false; self?.lastError = err } } }
@@ -199,10 +180,6 @@ final class LabelController {
 
     private func handle(_ e: TrainingEvent) {
         switch e {
-        case .feedbackMarked(let url, let m):
-            recentMarks.append((url, m))
-            if recentMarks.count > 60 { recentMarks.removeFirst(recentMarks.count - 60) }
-            revisions[url, default: 0] += 1
         case .labelProgress(let r, let n, let f, let left, let status):
             progress = Progress(recording: r, count: n, fraction: f, secondsLeft: left, status: status)
         case .labelled(let url, let seg):

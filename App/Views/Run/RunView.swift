@@ -76,7 +76,7 @@ struct RunView: View {
                         }
                         .toggleStyle(.oled)
                         .disabled(run.isRunning)
-                        FeedbackRows(settings: app.settings, running: true)
+                        TrimRows(settings: app.settings, running: true)
                         SplitRows(settings: app.settings, running: true)
                         HUDRows(title: "Run HUD", options: $run.prefs.hud, showsVision: true)
                         InsideSettingsRows(app: app, options: $run.prefs.hud.inside, model: run.selectedModel, running: run.isRunning, costMs: run.stats.insightMs)
@@ -235,7 +235,7 @@ struct BlockedKeysEditor: View {
 }
 
 /// Run › Record the AI: saves the AI playing as an ordinary recording (its actions are the
-/// training data), with your reward / punish presses as good and bad moments.
+/// training data), with your Trim presses left out of training.
 struct RecordAICard: View {
     let app: AppModel
 
@@ -260,16 +260,16 @@ struct RecordAICard: View {
                         }
                     }
                     Text(recording
-                         ? "Everything it does is saved as an ordinary recording. Reward and punish the moments that matter."
-                         : "Save the AI playing as an ordinary recording: its actions become training data, and your reward and punish presses mark good and bad moments for the Judge.")
+                         ? "Everything it does is saved as an ordinary recording. Trim the moments it shouldn't learn from."
+                         : "Save the AI playing as an ordinary recording: its actions become training data. Press Trim to leave a mistake out.")
                         .font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
                 button
             }
-            if run.isRunning || run.goodMarks + run.badMarks > 0 {
-                FeedbackStrip(good: run.goodMarks, bad: run.badMarks, settings: st, active: recording,
-                              inactiveHint: "Start recording (\(st.recordAIHotkey.display)), then reward and punish")
+            if run.isRunning || run.trimCount > 0 {
+                TrimStrip(count: run.trimCount, settings: st, active: recording,
+                          inactiveHint: "Start recording (\(st.recordAIHotkey.display)), then trim")
                     .transition(.opacity)
             }
             footer

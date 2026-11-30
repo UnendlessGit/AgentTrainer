@@ -159,13 +159,12 @@ struct StoredSettings: Codable {
     var correctionHotkey = Hotkey(keyCode: 0x1A, command: true) // ⌘7
     /// Start / stop (and save) RL Training.
     var rlHotkey = Hotkey(keyCode: 0x1C, command: true) // ⌘8
-    /// While recording (yourself, or the AI in Run): mark the moment good / bad.
-    var rewardHotkey = Hotkey(keyCode: 0x19, command: true) // ⌘9
-    var punishHotkey = Hotkey(keyCode: 0x1D, command: true) // ⌘0
+    /// While recording (yourself, or the AI in Run): trim the seconds around now (left out of training).
+    var trimHotkey = Hotkey(keyCode: 0x19, command: true) // ⌘9
     /// While the AI runs: start / stop recording it (saved as an ordinary recording).
     var recordAIHotkey = Hotkey(keyCode: 0x17, command: true) // ⌘5
-    /// Which seconds a reward / punish press covers.
-    var feedbackWindow = FeedbackWindow()
+    /// Which seconds a Trim press covers.
+    var trimWindow = TrimWindow()
     /// Long recordings (yours and the AI's) are cut into parts of about this length.
     var split = SplitOptions()
     var recordHUD = HUDOptions()
@@ -190,11 +189,9 @@ struct StoredSettings: Codable {
     /// The labelling model Auto Label uses (`LanguageModels.labelers` id); nil = the best downloaded one.
     var labelerModelID: String?
     var labelOptions = LabelOptions()
-    /// Auto Label › Good and bad: the rules it marks recordings by.
-    var feedbackRules = ""
 
     /// Every AgentTrainer shortcut: never recorded as input, never replayed, never a takeover.
-    var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey, rlHotkey, rewardHotkey, punishHotkey, recordAIHotkey] }
+    var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey, rlHotkey, trimHotkey, recordAIHotkey] }
 
     /// Whether another shortcut uses the same key or button.
     func isDuplicate(_ path: KeyPath<StoredSettings, Hotkey>) -> Bool {
@@ -204,7 +201,7 @@ struct StoredSettings: Codable {
     /// New shortcuts (absent from the saved settings) move to a free combination when their default
     /// is already used by another shortcut.
     mutating func resolveNewHotkeys(saved: Set<String>) {
-        let fresh: [(String, WritableKeyPath<StoredSettings, Hotkey>)] = [("recordAIHotkey", \.recordAIHotkey), ("rewardHotkey", \.rewardHotkey), ("punishHotkey", \.punishHotkey)]
+        let fresh: [(String, WritableKeyPath<StoredSettings, Hotkey>)] = [("recordAIHotkey", \.recordAIHotkey), ("trimHotkey", \.trimHotkey)]
         let candidates: [Hotkey] = [0x17, 0x19, 0x1D, 0x14, 0x13, 0x12].flatMap { code in
             [Hotkey(keyCode: UInt16(code), command: true), Hotkey(keyCode: UInt16(code), command: true, option: true), Hotkey(keyCode: UInt16(code), command: true, shift: true)]
         }

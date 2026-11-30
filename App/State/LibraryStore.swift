@@ -144,6 +144,23 @@ final class LibraryStore {
         }
     }
 
+    /// Good and bad marks (from 1.9) are gone from AgentTrainer: removes any still saved in the
+    /// library's recordings, in the background. Everything else in their annotations stays.
+    func stripOldMarks() {
+        let urls = all.map(\.url)
+        Task.detached(priority: .utility) {
+            var n = 0
+            for u in urls {
+                let file = u.appendingPathComponent(RecordingPackage.annotations)
+                guard let data = try? Data(contentsOf: file),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], obj["feedback"] != nil else { continue }
+                // annotations no longer read marks, so writing them back leaves them out
+                if (try? RecordingIO.writeAnnotations(RecordingIO.readAnnotations(u), to: u)) != nil { n += 1 }
+            }
+            if n > 0 { NSLog("AgentTrainer: removed good / bad marks from \(n) recording(s)") }
+        }
+    }
+
     /// Sets one instruction for the whole of each recording (replacing any previous whole-recording one).
     func setInstruction(_ text: String, for urls: [URL]) {
         perform {

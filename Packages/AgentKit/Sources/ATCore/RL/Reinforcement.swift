@@ -77,15 +77,17 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
     /// Updates and episodes so far, over all sessions.
     public var updates = 0
     public var episodes = 0
-    /// Best average episode reward so far (over the episodes of one update) and its checkpoint.
+    /// Average episode reward of the best batch so far, and the update whose weights played it
+    /// (saved as checkpoint "rl-best"; 0 = the starting weights).
     public var bestReward: Double?
     public var bestUpdate: Int?
+    /// What "best" compares: the batch's mean reward minus its standard error, so a few lucky
+    /// episodes don't win. nil = nothing comparable yet (older models compared raw means).
+    public var bestScore: Double?
     /// Rewards are divided by this before learning (running spread of discounted returns), so the
     /// value head sees similar numbers whatever scale the game's rewards use.
     public var rewardScale: Double?
     public var rewardScaleSamples = 0
-    /// Where rewards come from: the game's data bar, the Judge, or both.
-    public var rewards = RewardSettings()
     public init() {}
 
     /// Slot for each name, adding new names (nil once all slots are taken).
@@ -98,7 +100,7 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case inputNames, hyperparameters, updates, episodes, bestReward, bestUpdate, rewardScale, rewardScaleSamples, rewards }
+    enum CodingKeys: String, CodingKey { case inputNames, hyperparameters, updates, episodes, bestReward, bestUpdate, bestScore, rewardScale, rewardScaleSamples }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -108,9 +110,9 @@ public struct ReinforcementSettings: Codable, Hashable, Sendable {
         episodes = (try? c.decodeIfPresent(Int.self, forKey: .episodes)) ?? 0
         bestReward = try? c.decodeIfPresent(Double.self, forKey: .bestReward)
         bestUpdate = try? c.decodeIfPresent(Int.self, forKey: .bestUpdate)
+        bestScore = try? c.decodeIfPresent(Double.self, forKey: .bestScore)
         rewardScale = try? c.decodeIfPresent(Double.self, forKey: .rewardScale)
         rewardScaleSamples = (try? c.decodeIfPresent(Int.self, forKey: .rewardScaleSamples)) ?? 0
-        rewards = (try? c.decodeIfPresent(RewardSettings.self, forKey: .rewards)) ?? RewardSettings()
     }
 }
 

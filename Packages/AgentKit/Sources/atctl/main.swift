@@ -45,10 +45,6 @@ do {
         try EmbedCommand.run(rest)
     case "label":
         try LabelCommand.run(rest)
-    case "judge-test":
-        try JudgeCommand.run(rest)
-    case "judge-review":
-        try JudgeReviewCommand.run(rest)
     case "attn-bench":
         AttentionBench.run(batch: Int(rest.first ?? "3") ?? 3, steps: Int(rest.dropFirst().first ?? "300") ?? 300, width: 768, heads: 12)
     case "parts-bench":

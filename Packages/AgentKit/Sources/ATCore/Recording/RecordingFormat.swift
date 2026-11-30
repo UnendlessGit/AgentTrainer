@@ -159,11 +159,9 @@ public struct RecordingAnnotations: Codable, Hashable, Sendable {
     public var excluded: [TimeRange] = []
     /// Ranges where a model (not the human) was in control - kept as history, masked from the loss.
     public var modelControlled: [TimeRange] = []
-    /// Moments marked good or bad (see `FeedbackMark`).
-    public var feedback: [FeedbackMark] = []
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case segments, excluded, modelControlled, feedback }
+    enum CodingKeys: String, CodingKey { case segments, excluded, modelControlled }
 
     /// Fields added in later versions decode as empty from older recordings.
     public init(from d: Decoder) throws {
@@ -171,7 +169,6 @@ public struct RecordingAnnotations: Codable, Hashable, Sendable {
         segments = try c.decodeIfPresent([TextSegment].self, forKey: .segments) ?? []
         excluded = try c.decodeIfPresent([TimeRange].self, forKey: .excluded) ?? []
         modelControlled = try c.decodeIfPresent([TimeRange].self, forKey: .modelControlled) ?? []
-        feedback = (try? c.decodeIfPresent([FeedbackMark].self, forKey: .feedback)) ?? []
     }
 
     /// Instruction active at time `t` (latest segment containing it).

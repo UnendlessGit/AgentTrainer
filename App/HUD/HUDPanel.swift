@@ -16,7 +16,7 @@ final class HUDPanelController {
         model.mode = mode
         model.options = options
         model.reset()
-        good = 0; bad = 0; model.feedback = nil
+        model.trim = nil
         guard options.enabled else { hide(); return }
         if panel == nil {
             let p = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
@@ -53,24 +53,21 @@ final class HUDPanelController {
         }
     }
 
-    /// Shows a reward / punish press as a green or red badge, with the counts so far.
-    func flashFeedback(_ kind: FeedbackMark.Kind, text: String, seconds: Double = 2.2) {
-        good += kind == .good ? 1 : 0
-        bad += kind == .bad ? 1 : 0
-        model.feedback = HUDModel.FeedbackFlash(kind: kind, text: text, good: good, bad: bad)
-        feedbackTask?.cancel()
-        feedbackTask = Task { [weak self] in
+    /// Shows a Trim press as a badge, with how many so far.
+    func flashTrim(_ text: String, count: Int, seconds: Double = 2.2) {
+        model.trim = HUDModel.TrimFlash(text: text, count: count)
+        trimTask?.cancel()
+        trimTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
-            self?.model.feedback = nil
+            self?.model.trim = nil
         }
     }
-    private var feedbackTask: Task<Void, Never>?
-    private var good = 0, bad = 0
+    private var trimTask: Task<Void, Never>?
 
     func hide() {
         timer?.invalidate(); timer = nil
-        feedbackTask?.cancel(); model.feedback = nil; good = 0; bad = 0; model.recordingSince = nil
+        trimTask?.cancel(); model.trim = nil; model.recordingSince = nil
         noticeTask?.cancel(); model.notice = nil; model.correcting = false
         panel?.orderOut(nil)
     }

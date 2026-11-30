@@ -7,8 +7,7 @@ import Testing
 @testable import ATModel
 
 @Suite(.serialized) struct InsightTests {
-    func run(_ request: InsightRequest, steps: Int = 5) -> (StepResult, PolicyModel) {
-        MLXRandom.seed(11)
+    static func makeModel() -> PolicyModel {
         var a = tinyArchitecture()
         a.frameSize = 64
         let model = PolicyModel(architecture: a, actions: .gameDefault)
@@ -16,13 +15,23 @@ import Testing
         let ckpt = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AgentTrainer/Pretrained/p2p-150M/checkpoint.ckpt")
         if FileManager.default.fileExists(atPath: ckpt.path) { try? P2PImporter.loadVisionStem(checkpoint: ckpt, into: model) }
         model.train(false)
+        return model
+    }
+
+    /// `deterministic`: frames from fixed keys and forced (not sampled) actions at every step, so two
+    /// runs see identical inputs even while other suites use MLX's global random state in parallel.
+    func run(_ request: InsightRequest, steps: Int = 5, model given: PolicyModel? = nil, deterministic: Bool = false) -> (StepResult, PolicyModel) {
+        MLXRandom.seed(11)
+        let model = given ?? Self.makeModel()
         let stepper = PolicyStepper(model: model, contextSteps: 4)
         let S = model.actions.slotCount
         var last: StepResult!
         for t in 0 ..< steps {
-            let frame = MLXRandom.randInt(low: 0, high: 256, [64, 64, 3]).asType(.uint8)
+            let frame = deterministic ? MLXRandom.randInt(low: 0, high: 256, [64, 64, 3], key: MLXRandom.key(UInt64(100 + t))).asType(.uint8)
+                                      : MLXRandom.randInt(low: 0, high: 256, [64, 64, 3]).asType(.uint8)
             let forced = (0 ..< S).map { _ in Int32(0) }
-            last = stepper.step(frame: frame, text: nil, forced: t == steps - 1 ? forced : nil, returnLogits: t == steps - 1, insight: t == steps - 1 ? request : nil)
+            last = stepper.step(frame: frame, text: nil, forced: t == steps - 1 || deterministic ? forced : nil, returnLogits: t == steps - 1,
+                                insight: t == steps - 1 ? request : nil)
         }
         return (last, model)
     }
@@ -62,10 +71,10 @@ import Testing
 
     /// The compiled gradient pass gives the same heatmap as the plain one.
     @Test func compiledHeatmapMatchesPlain() throws {
-        let (a, _) = run(InsightRequest(heatmap: .decision, intents: false))
+        let (a, model) = run(InsightRequest(heatmap: .decision, intents: false), deterministic: true)
         PolicyStepper.compilesInsight = false
         defer { PolicyStepper.compilesInsight = true }
-        let (b, _) = run(InsightRequest(heatmap: .decision, intents: false))
+        let (b, _) = run(InsightRequest(heatmap: .decision, intents: false), model: model, deterministic: true)
         let x = try #require(a.insight?.heat), y = try #require(b.insight?.heat)
         let worst = zip(x, y).map { abs($0 - $1) }.max() ?? 0
         #expect(worst < 0.02, "compiled vs plain differ by \(worst)")

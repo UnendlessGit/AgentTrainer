@@ -108,11 +108,7 @@ struct LabelProgressLine: View {
         var parts = ["\(Int(p.fraction * 100))%"]
         if p.count > 1 { parts.append("recording \(min(p.recording + 1, p.count)) of \(p.count)") }
         if let left = p.secondsLeft { parts.append("about \(Self.left(left)) left") }
-        if labels.markingFeedback {
-            parts.append("\(labels.recentMarks.count) mark\(labels.recentMarks.count == 1 ? "" : "s")")
-        } else {
-            parts.append("\(labels.written) instruction\(labels.written == 1 ? "" : "s")")
-        }
+        parts.append("\(labels.written) instruction\(labels.written == 1 ? "" : "s")")
         return parts.joined(separator: " · ")
     }
 

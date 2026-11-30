@@ -43,7 +43,7 @@ struct HUDView: View {
         // New keys widen the layout; the panel follows smoothly.
         .animation(.spring(response: 0.45, dampingFraction: 0.86), value: model.seen)
         .animation(Theme.snappy, value: model.notice)
-        .animation(Theme.snappy, value: model.feedback)
+        .animation(Theme.snappy, value: model.trim)
         .animation(Theme.snappy, value: model.correcting)
         .foregroundStyle(Theme.text)
         .opacity(model.options.opacity)
@@ -60,8 +60,8 @@ struct HUDView: View {
                     .foregroundStyle(Theme.text2).lineLimit(1)
                     .transition(.opacity.combined(with: .move(edge: right ? .trailing : .leading)))
             }
-            if let f = model.feedback {
-                FeedbackBadge(flash: f, scale: s)
+            if let f = model.trim {
+                TrimBadge(flash: f, scale: s)
                     .id(f.id)
                     .transition(.asymmetric(insertion: .scale(scale: 0.85, anchor: right ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
             }
@@ -338,23 +338,22 @@ struct MouseHUD: View {
     }
 }
 
-/// A reward / punish press: a green thumbs-up or red thumbs-down badge with what it covered and the counts so far.
-struct FeedbackBadge: View {
-    let flash: HUDModel.FeedbackFlash
+/// A Trim press: what it left out of training, and how many so far.
+struct TrimBadge: View {
+    let flash: HUDModel.TrimFlash
     let scale: CGFloat
     var body: some View {
-        let s = scale, good = flash.kind == .good
-        let color = good ? Theme.good : Theme.bad
+        let s = scale
         HStack(spacing: 8 * s) {
-            Image(systemName: good ? "hand.thumbsup.fill" : "hand.thumbsdown.fill")
+            Image(systemName: "scissors")
                 .font(.system(size: 13 * s, weight: .semibold))
-                .foregroundStyle(color)
+                .foregroundStyle(Theme.warning)
                 .symbolEffect(.bounce, value: flash.id)
             Text(flash.text).font(Theme.font(12 * s, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-            Text("\(flash.good) good · \(flash.bad) bad").font(Theme.font(11 * s)).monospacedDigit().foregroundStyle(Theme.muted)
+            Text("\(flash.count) trim\(flash.count == 1 ? "" : "s")").font(Theme.font(11 * s)).monospacedDigit().foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 10 * s).padding(.vertical, 5 * s)
-        .background(color.opacity(0.16), in: Capsule())
-        .overlay(Capsule().strokeBorder(color.opacity(0.45)))
+        .background(Theme.warning.opacity(0.14), in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.warning.opacity(0.4)))
     }
 }

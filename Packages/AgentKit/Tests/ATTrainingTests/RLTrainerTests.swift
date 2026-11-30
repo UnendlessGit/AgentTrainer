@@ -17,6 +17,27 @@ final class RLTrainerTests: XCTestCase {
         XCTAssertEqual(h.ret, [0.5, 1])
     }
 
+    func testBestRewardScorePenalisesLuckyBatches() {
+        // same mean, but one batch is a single lucky outlier among poor episodes
+        let steady = RLTrainer.rewardScore([2, 2, 2, 2])
+        let lucky = RLTrainer.rewardScore([0, 0, 0, 8])
+        XCTAssertEqual(steady, 2, accuracy: 1e-9)
+        XCTAssertLessThan(lucky, steady)
+        XCTAssertEqual(RLTrainer.rewardScore([3]), 3)
+    }
+
+    func testEpisodeConstraintsRoundTrip() throws {
+        var meta = RLEpisodeMeta(index: 1, environmentEpisode: 1, steps: 2, reward: 0, endReason: .timeout, terminal: false, seconds: 1,
+                                 timeLimit: nil, frameSize: 32, slots: 8, inputSlots: [], stepRateHz: 10, usedActionHistory: true, policyVersion: 0)
+        meta.constraints = ActionConstraints(keys: [true, false, true], mouseMoves: false)
+        let back = try JSONDecoder().decode(RLEpisodeMeta.self, from: JSONEncoder().encode(meta))
+        XCTAssertEqual(back.constraints, meta.constraints)
+        // and files written before constraints existed still read
+        var old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(meta)) as! [String: Any]
+        old["constraints"] = nil
+        XCTAssertNil(try JSONDecoder().decode(RLEpisodeMeta.self, from: JSONSerialization.data(withJSONObject: old)).constraints)
+    }
+
     func testClipsTrainEveryStepOnceWithContext() {
         // via the public behaviour of clips(): 50 steps, clips of 20 overlapping by 10
         let dir = FileManager.default.temporaryDirectory
@@ -117,7 +138,9 @@ final class RLTrainerTests: XCTestCase {
             XCTAssertNil(failure)
             if failure != nil { break }
         }
-        // The trained policy presses A for a positive input and not for a negative one.
+        // The trained policy presses A for a positive input and not for a negative one. Measured on
+        // sampled actions: with sorted-set decoding A can come after another (free) key, so the
+        // first slot's probability alone doesn't say whether A is pressed.
         var pA: [Float: Float] = [:]
         do {
             lock.lock(); let w = weights!; lock.unlock()
@@ -126,8 +149,14 @@ final class RLTrainerTests: XCTestCase {
             model.train(false)
             for v: Float in [1, -1] {
                 let st = PolicyStepper(model: model)
-                let r = st.step(frame: frame, text: nil, returnLogits: true, observation: ObservationInputs(values: MLXArray([v]), slots: MLXArray([Int32(0)]), present: MLXArray([true])))
-                pA[v] = softmax(MLXArray(r.logits![0]), axis: -1).asArray(Float.self)[Int(aClass)]
+                var pressed = 0
+                let n = 200
+                for _ in 0 ..< n {
+                    st.reset()
+                    let r = st.step(frame: frame, text: nil, observation: ObservationInputs(values: MLXArray([v]), slots: MLXArray([Int32(0)]), present: MLXArray([true])))
+                    if r.classes.prefix(space.keySlots).contains(aClass) { pressed += 1 }
+                }
+                pA[v] = Float(pressed) / Float(n)
             }
         }
         trainer.stop()

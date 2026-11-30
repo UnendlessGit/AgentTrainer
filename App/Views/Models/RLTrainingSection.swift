@@ -19,7 +19,6 @@ struct RLTrainingSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             overview
-            RewardSettingsRows(app: app, entry: entry, rewards: rewardsBinding, locked: training)
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 18) {
                     Rows(title: "Each update", footer: "The model plays whole episodes, then pauses the game to learn from them. Updates happen between episodes, never in the middle of one.") {
@@ -89,7 +88,7 @@ struct RLTrainingSection: View {
                             Text("RL Training").font(Theme.font(16, .semibold))
                             if training { Pill(text: "Training now", color: Theme.ai) }
                         }
-                        Text("The model plays a game and learns from rewards: the game's own (AgentTrainer's data bar), a Judge you teach from marked recordings, or both. \(isNew ? "This model hasn't learned anything yet, so it starts from bolder settings." : "It keeps what it learned from recordings and improves from there.") Changes apply the next time RL Training starts.")
+                        Text("The model plays a game that shows AgentTrainer's data bar and learns from the rewards the game gives it. \(isNew ? "This model hasn't learned anything yet, so it starts from bolder settings." : "It keeps what it learned from recordings and improves from there.") Changes apply the next time RL Training starts.")
                             .font(Theme.font(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
@@ -129,11 +128,6 @@ struct RLTrainingSection: View {
             LabeledSlider(title: title, value: value, range: range, step: step, format: format)
             Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
-    }
-
-    private var rewardsBinding: Binding<RewardSettings> {
-        Binding(get: { def.reinforcement?.rewards ?? RewardSettings() },
-                set: { v in var r = def.reinforcement ?? ReinforcementSettings(); r.rewards = v; def.reinforcement = r })
     }
 
     private func set(_ h: RLHyperparameters) {

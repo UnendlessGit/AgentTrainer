@@ -201,7 +201,7 @@ enum UISnapshotter {
             let urls = Array(app.library.all.prefix(state == "many" ? 3 : 1).map(\.url))
             guard !urls.isEmpty else { NSApp.terminate(nil); return }
             if state == "chat" || state == "live" { app.labels.previewForSnapshot(recordings: urls, live: state == "live") }
-            app.autoLabelTarget = AutoLabelTarget(recordings: urls, mode: state == "feedback" ? .feedback : .instructions)
+            app.autoLabelTarget = AutoLabelTarget(recordings: urls)
             try? await Task.sleep(for: .seconds(2))
             if let sheet = NSApp.windows.compactMap(\.attachedSheet).first, let view = sheet.contentView,
                let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -213,13 +213,8 @@ enum UISnapshotter {
         }
         for tab in AppTab.allCases where only == nil || only == tab.rawValue {
             app.tab = tab
-            if tab == .library, CommandLine.arguments.contains("--judge-curve"), let r = app.libraryUI.selection.first ?? app.library.all.first?.url,
-               let m = app.models.models.first(where: { app.judges.info(for: $0) != nil }) {
-                try? await Task.sleep(for: .seconds(1))
-                app.judges.check(r, with: m)
-            }
             let wait = CommandLine.arguments.firstIndex(of: "--snapshot-wait").flatMap { Double(CommandLine.arguments[$0 + 1]) }
-            try? await Task.sleep(for: .seconds(wait ?? (tab == .recordings ? 4 : CommandLine.arguments.contains("--judge-curve") ? 20 : 1.5)))
+            try? await Task.sleep(for: .seconds(wait ?? (tab == .recordings ? 4 : 1.5)))
             guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }), let view = window.contentView?.superview ?? window.contentView else {
                 FileHandle.standardError.write(Data("snapshot: no visible window for \(tab.rawValue) (\(NSApp.windows.count) windows)\n".utf8))
                 continue

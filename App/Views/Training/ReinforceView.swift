@@ -34,7 +34,6 @@ struct ReinforceView: View {
                 .scrollBounceBehavior(.basedOnSize)
                 ScrollView {
                     VStack(spacing: 16) {
-                        RewardSettingsRows(app: app, entry: entry, rewards: rewardsBinding, locked: rl.isActive)
                         CheckpointsCard(app: app, entry: entry, rl: true)
                         RLLearningCard(app: app, entry: entry)
                         resources
@@ -74,18 +73,6 @@ struct ReinforceView: View {
             .padding(.horizontal, 16).padding(.vertical, 12)
             .background(Theme.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-    }
-
-    /// The model's reward settings, saved with it as they change.
-    private var rewardsBinding: Binding<RewardSettings> {
-        Binding(get: { entry.definition.reinforcement?.rewards ?? RewardSettings() },
-                set: { v in
-                    var def = entry.definition
-                    var r = def.reinforcement ?? ReinforcementSettings()
-                    r.rewards = v
-                    def.reinforcement = r
-                    app.models.saveEdits(def)
-                })
     }
 
     // MARK: Header
@@ -312,7 +299,6 @@ struct GameConnectionPanel: View {
 
     var body: some View {
         let env = app.reinforce.env
-        let judgeOnly = (model?.definition.reinforcement?.rewards.source ?? .game) == .judge
         return Panel {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -336,11 +322,7 @@ struct GameConnectionPanel: View {
                             .font(Theme.font(13)).lineLimit(1).foregroundStyle(t == nil ? Theme.warning : Theme.text2)
                     }
                 }
-                if judgeOnly {
-                    Text(active ? "Judge only: no data bar needed. Episodes run on a timer\(model?.definition.reinforcement?.rewards.resetKey != nil ? ", with the reset key between them" : "")."
-                         : "Judge only: works in any game, no data bar needed. The Judge rewards what it learned is good from your marked recordings.")
-                        .font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                } else if active {
+                if active {
                     HStack(spacing: 8) {
                         Circle().fill(env.phase == .searching ? Theme.warning : Theme.live).frame(width: 7, height: 7)
                         Text(connection(env)).font(Theme.font(12.5)).foregroundStyle(Theme.text2)

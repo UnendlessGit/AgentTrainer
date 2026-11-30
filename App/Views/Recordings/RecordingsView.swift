@@ -43,7 +43,7 @@ struct RecordingsView: View {
                         LabeledSlider(title: "Trim end", value: $settings.stored.trimEndSeconds, range: 0 ... 10, step: 0.5, format: Self.trimText)
                     }
                     .disabled(rec.isBusy)
-                    FeedbackRows(settings: settings)
+                    TrimRows(settings: settings)
                     SplitRows(settings: settings)
                     Rows(title: "Input", footer: "Only events while the recorded window is in front are kept when that option is on.") {
                         Toggle("Keyboard", isOn: $settings.stored.input.keyboard)
@@ -104,7 +104,7 @@ struct RecordingsView: View {
                 }
             }
             HStack(spacing: 16) {
-                FeedbackStrip(good: rec.goodMarks, bad: rec.badMarks, settings: app.settings.stored, active: rec.phase == .recording)
+                TrimStrip(count: rec.trimCount, settings: app.settings.stored, active: rec.phase == .recording)
                 Spacer(minLength: 12)
                 splitStatus
             }

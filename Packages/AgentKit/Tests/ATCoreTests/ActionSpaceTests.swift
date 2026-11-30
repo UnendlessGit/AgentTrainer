@@ -12,6 +12,24 @@ import Testing
         #expect(bucketize(0, ActionSpaceConfig.p2pYEdges) == 8)
     }
 
+    @Test func constraintsSanitizeToWhatWasDone() {
+        var space = ActionSpaceConfig.p2p
+        space.movesMouse = false
+        let c = ActionConstraints(space: space)
+        #expect(c.allowed(.x, in: space).filter { $0 }.count == 1 && c.allowed(.x, in: space)[space.zeroXClass])
+        #expect(c.allowed(.key, in: space).allSatisfy { $0 })
+        // a random mouse bin while the mouse is off becomes "no movement"; sets stay canonical
+        let raw: [Int32] = [5, 3, 0, 0, 2, 0, 4, 1]
+        #expect(c.sanitize(raw, space: space) == [3, 5, 0, 0, 2, 0, Int32(space.zeroXClass), Int32(space.zeroYClass)])
+        // a blocked key drops out and the rest closes up
+        let noW = ActionConstraints(keys: [true, false] + Array(repeating: true, count: space.keyClasses - 2))
+        #expect(noW.sanitize([1, 4, 0, 0, 0, 0, 11, 8], space: ActionSpaceConfig.p2p) == [4, 0, 0, 0, 0, 0, 11, 8])
+        // an absolute pointer keeps placing clicks even when relative movement is off
+        var abs = ActionSpaceConfig.appDefault
+        abs.movesMouse = true
+        #expect(ActionConstraints(mouseMoves: false).allowed(.x, in: abs).allSatisfy { $0 })
+    }
+
     @Test func p2pSpaceHasPixel2PlaySizes() {
         let a = ActionSpaceConfig.p2p
         #expect(a.keyClasses == 20 && a.pointerClasses == 4 && a.xClasses == 23 && a.yClasses == 17)

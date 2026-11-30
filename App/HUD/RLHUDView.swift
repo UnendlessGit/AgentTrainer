@@ -1,4 +1,3 @@
-import ATCore
 import SwiftUI
 
 /// The HUD during RL Training: what's happening, the current episode, how rewards are going and the
@@ -46,7 +45,6 @@ struct RLHUDView: View {
                 metric("Time left", st.timeLeft.map { $0.durationText } ?? "–")
                 metric("Average (20)", st.average.map(Self.signed) ?? "–")
             }
-            if st.judgeOn { JudgeMeter(verdict: st.judge, scale: s).frame(width: 330 * s) }
             RewardSparkline(rewards: st.rewards, scale: s)
                 .frame(width: 330 * s, height: 54 * s)
             HStack(spacing: 6 * s) {
@@ -120,36 +118,5 @@ struct RewardSparkline: View {
                 ctx.fill(Path(ellipseIn: CGRect(x: c.x - 3 * scale, y: c.y - 3 * scale, width: 6 * scale, height: 6 * scale)), with: .color(Theme.live))
             }
         }
-    }
-}
-
-/// The Judge's verdict right now: a bar that leans green (good) or red (bad) from the middle.
-struct JudgeMeter: View {
-    let verdict: JudgeVerdict?
-    var scale: CGFloat = 1
-
-    var body: some View {
-        let s = scale
-        let v = CGFloat(verdict?.score ?? 0)
-        let word = verdict.map { $0.good > max($0.bad, $0.neutral) ? "Good" : $0.bad > max($0.good, $0.neutral) ? "Bad" : "Neutral" } ?? "Watching…"
-        let color = v > 0.05 ? Theme.good : v < -0.05 ? Theme.bad : Theme.muted
-        HStack(spacing: 10 * s) {
-            Image(systemName: "checkmark.seal.fill").font(.system(size: 12 * s)).foregroundStyle(color)
-            Text("Judge").font(Theme.font(12 * s, .semibold)).foregroundStyle(Theme.text2)
-            GeometryReader { g in
-                let w = g.size.width, mid = w / 2
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.08))
-                    Rectangle().fill(color)
-                        .frame(width: abs(v) * mid, height: g.size.height)
-                        .offset(x: v >= 0 ? mid : mid - abs(v) * mid)
-                    Rectangle().fill(Color.white.opacity(0.35)).frame(width: 1.5 * s).offset(x: mid - 0.75 * s)
-                }
-                .clipShape(Capsule())
-            }
-            .frame(height: 8 * s)
-            Text(word).font(Theme.font(12 * s, .semibold)).foregroundStyle(color).frame(width: 64 * s, alignment: .trailing)
-        }
-        .animation(.easeOut(duration: 0.15), value: verdict?.score)
     }
 }

@@ -78,8 +78,7 @@ struct SettingsView: View {
                 HotkeyRow(title: "Pause / resume the AI", hotkey: $settings.stored.pauseHotkey, conflict: settings.stored.isDuplicate(\.pauseHotkey)) { app.registerHotkeys() }
                 HotkeyRow(title: "Correct the AI (take over / hand back)", hotkey: $settings.stored.correctionHotkey, conflict: settings.stored.isDuplicate(\.correctionHotkey)) { app.registerHotkeys() }
                 HotkeyRow(title: "Record the AI while it runs (start / stop)", hotkey: $settings.stored.recordAIHotkey, conflict: settings.stored.isDuplicate(\.recordAIHotkey)) { app.registerHotkeys() }
-                HotkeyRow(title: "Reward: mark this moment good (while recording)", hotkey: $settings.stored.rewardHotkey, conflict: settings.stored.isDuplicate(\.rewardHotkey)) { app.registerHotkeys() }
-                HotkeyRow(title: "Punish: mark this moment bad (while recording)", hotkey: $settings.stored.punishHotkey, conflict: settings.stored.isDuplicate(\.punishHotkey)) { app.registerHotkeys() }
+                HotkeyRow(title: "Trim: leave these seconds out of training (while recording)", hotkey: $settings.stored.trimHotkey, conflict: settings.stored.isDuplicate(\.trimHotkey)) { app.registerHotkeys() }
                 HotkeyRow(title: "Start / stop RL Training (saves)", hotkey: $settings.stored.rlHotkey, conflict: settings.stored.isDuplicate(\.rlHotkey)) { app.registerHotkeys() }
                 HotkeyRow(title: "Replay the armed recording (Library)", hotkey: $settings.stored.replayHotkey, conflict: settings.stored.isDuplicate(\.replayHotkey)) { app.registerHotkeys() }
                 HotkeyRow(title: "Emergency stop", hotkey: $settings.stored.emergencyHotkey, conflict: settings.stored.isDuplicate(\.emergencyHotkey)) { app.registerHotkeys() }

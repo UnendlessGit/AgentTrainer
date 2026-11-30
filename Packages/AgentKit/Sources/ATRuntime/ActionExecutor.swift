@@ -23,6 +23,18 @@ public struct ActionPermissions: Codable, Hashable, Sendable {
     }
 }
 
+extension ActionConstraints {
+    /// The model's limits plus these permissions: blocked keys, buttons, scrolling and (relative)
+    /// mouse movement can't be sampled. Used when training in a game, where every sampled class is
+    /// scored as if it was done; plain Run keeps filtering at execution instead.
+    public init(space: ActionSpaceConfig, permissions p: ActionPermissions) {
+        let keys = [true] + space.keys.map { p.allows(key: $0) }
+        let pointer = [true] + space.pointerEvents.map { $0.isScroll ? p.scroll : p.mouseButtons }
+        self.init(keys: keys.allSatisfy { $0 } ? nil : keys, pointer: pointer.allSatisfy { $0 } ? nil : pointer,
+                  mouseMoves: space.movesMouse && p.mouseMovement)
+    }
+}
+
 public enum MouseOutputMode: String, Codable, CaseIterable, Hashable, Sendable {
     /// Moves the pointer and reports the delta (apps, games with a visible cursor).
     case pointer

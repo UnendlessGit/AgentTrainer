@@ -124,21 +124,47 @@ public final class PolicyStepper {
         let m = model
         let S = m.actions.slotCount, D = m.width
         let counts = m.actions.slotClassCounts
+        let space = m.actions
         return compile { (inputs: [MLXArray]) -> [MLXArray] in
-            let aOut = inputs[0], u = inputs[1], temp = inputs[2]
-            let memory = withMemory ? inputs[3] : nil, memoryMask = withMemory ? inputs[4] : nil
+            let aOut = inputs[0], u = inputs[1], temp = inputs[2], allowed = inputs[3]
+            let memory = withMemory ? inputs[4] : nil, memoryMask = withMemory ? inputs[5] : nil
             var embs: [MLXArray] = []
             var out: [MLXArray] = []
             for s in 0 ..< S {
                 let h = m.decoder.run(aOut: aOut, inputs: embs.isEmpty ? nil : concatenated(embs, axis: 1), memory: memory, memoryMask: memoryMask)
                 let logits = m.headLogits(slot: s, h[0..., h.dim(1) - 1, 0...]).asType(.float32)
+                let mask = Self.slotMask(s, allowed: allowed, previous: out.last, space: space, classes: counts[s])
                 let g = -log(-log(u[s, 0 ..< counts[s]]))
-                let cls = argMax(logits / temp + g, axis: -1).asType(.int32)
+                let cls = argMax(which(mask, logits / temp + g, MLXArray(ActionMasking.blocked)), axis: -1).asType(.int32)
                 out.append(cls)
                 embs.append(m.embedSlot(s, cls).reshaped(1, 1, D))
             }
             return [concatenated(out, axis: 0)]
         }
+    }
+
+    /// Classes slot `s` may take: its row of `allowed` (`[S, maxC]`) and, past the first slot of a
+    /// key or pointer group, the sorted-set rule after the previous slot's class.
+    static func slotMask(_ s: Int, allowed: MLXArray, previous: MLXArray?, space: ActionSpaceConfig, classes: Int) -> MLXArray {
+        var mask = allowed[s, 0 ..< classes]
+        let ks = space.keySlots, ps = space.pointerSlots
+        let inGroup = (s > 0 && s < ks) || (s > ks && s < ks + ps)
+        if inGroup, let previous { mask = mask .&& ActionMasking.sequence(previous: previous, classes: classes) }
+        return mask
+    }
+
+    /// What the model may do (sorted key / pointer sets always apply). nil = the model's own
+    /// limits (`ActionConstraints(space:)`). Reinforcement learning stores these with each episode.
+    public var constraints: ActionConstraints? {
+        didSet { allowedTable = nil }
+    }
+    private var allowedTable: MLXArray?
+    private var allowed: MLXArray {
+        if let t = allowedTable { return t }
+        let t = ActionMasking.slotTable(model.actions, constraints ?? ActionConstraints(space: model.actions))
+        eval(t)
+        allowedTable = t
+        return t
     }
     /// Backbone output at `a_out` from the last step (diagnostics).
     public private(set) var lastAOutState: MLXArray?
@@ -263,8 +289,8 @@ public final class PolicyStepper {
             let maxC = m.actions.slotClassCounts.max()!
             let u = MLXRandom.uniform(low: Float(1e-9), high: 1, [S, maxC])
             let classes = memory != nil
-                ? compiledDecodeWithMemory([aOutState, u, MLXArray(max(temperature, 1e-4)), memory!, memoryMask!])[0]
-                : compiledDecode([aOutState, u, MLXArray(max(temperature, 1e-4))])[0]
+                ? compiledDecodeWithMemory([aOutState, u, MLXArray(max(temperature, 1e-4)), allowed, memory!, memoryMask!])[0]
+                : compiledDecode([aOutState, u, MLXArray(max(temperature, 1e-4)), allowed])[0]
             eval(classes, keys, values)
             let c = canonical(classes.asArray(Int32.self))
             previous = MLXArray(c).reshaped(1, S)
@@ -279,17 +305,20 @@ public final class PolicyStepper {
         var inputs: [MLXArray] = []
         var sampled: [MLXArray] = []
         var allLogits: [MLXArray] = []
+        let counts = m.actions.slotClassCounts
         for s in 0 ..< S {
             let h = m.decoder.run(aOut: aOutState, inputs: inputs.isEmpty ? nil : concatenated(inputs, axis: 1), memory: memory, memoryMask: memoryMask)
             let logits = m.headLogits(slot: s, h[0..., h.dim(1) - 1, 0...]).asType(.float32)
             let cls: MLXArray
+            // Returned logits stay raw (parity checks); sampling is constrained like the compiled path.
+            let mask = Self.slotMask(s, allowed: allowed, previous: sampled.last, space: m.actions, classes: counts[s])
             if let f = forced {
                 cls = MLXArray([f[s]])
             } else if temperature <= 0 {
-                cls = argMax(logits, axis: -1).asType(.int32)
+                cls = argMax(which(mask, logits, MLXArray(ActionMasking.blocked)), axis: -1).asType(.int32)
             } else {
                 let u = MLXRandom.uniform(low: Float(1e-9), high: 1, logits.shape)
-                cls = argMax(logits / temperature - log(-log(u)), axis: -1).asType(.int32)
+                cls = argMax(which(mask, logits / temperature - log(-log(u)), MLXArray(ActionMasking.blocked)), axis: -1).asType(.int32)
             }
             sampled.append(cls)
             if returnLogits { allLogits.append(logits) }
@@ -330,16 +359,9 @@ public final class PolicyStepper {
         return t
     }
 
-    /// The model samples each slot separately; training only ever shows sorted, de-duplicated,
-    /// zero-padded key / pointer sets. Feed back (and return) the same canonical form.
-    func canonical(_ c: [Int32]) -> [Int32] {
-        let ks = model.actions.keySlots, ps = model.actions.pointerSlots
-        func group(_ r: Range<Int>) -> [Int32] {
-            let v = Array(Set(c[r].filter { $0 > 0 })).sorted()
-            return Array((v + Array(repeating: 0, count: r.count)).prefix(r.count))
-        }
-        return group(0 ..< ks) + group(ks ..< ks + ps) + Array(c[(ks + ps)...])
-    }
+    /// Training only ever shows sorted, de-duplicated, zero-padded key / pointer sets. Sampling is
+    /// constrained to that form already (`ActionMasking`); this keeps it so for forced classes too.
+    func canonical(_ c: [Int32]) -> [Int32] { model.actions.canonical(c) }
 
     private func textTokenFor(_ text: [Float]?) -> MLXArray {
         if let t = textToken, textCacheKey == text { return t }

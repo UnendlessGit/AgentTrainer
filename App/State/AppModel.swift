@@ -48,8 +48,6 @@ final class AppModel {
     let windows = WindowSelection()
     /// Models' mind maps (inside view).
     let mindMaps: MindMapController
-    /// Models' Judges (rewards from marked recordings).
-    let judges: JudgeController
     var tab: AppTab = .recordings
     var selectedModelID: UUID?
     /// Training tab: Behaviour Training (from recordings) or RL Training (from a game's rewards).
@@ -77,7 +75,6 @@ final class AppModel {
         training = TrainingController(settings: s, models: models, library: library)
         runner = RunController(settings: s, models: models)
         mindMaps = MindMapController(settings: s, models: models, training: training)
-        judges = JudgeController(settings: s, models: models, library: library)
         reinforce = ReinforceController(settings: s, models: models, runner: runner)
         recorder.windows = windows
         runner.windows = windows
@@ -87,6 +84,7 @@ final class AppModel {
         replay = ReplayController(settings: s, runner: runner)
         selectedModelID = models.models.first?.id
         runner.library = library
+        library.stripOldMarks()
         runner.correctionDestination = { [weak recorder, weak library] in recorder?.destination ?? library?.fs.root ?? s.paths.libraryRoot }
         labels.onFinished = { [weak library] in library?.refresh() }
         registerHotkeys()
@@ -110,20 +108,21 @@ final class AppModel {
             guard let self else { return }
             Task { await self.reinforce.toggle(model: self.models.entry(self.selectedModelID) ?? self.models.models.first) }
         }
-        HotkeyCenter.shared.register(9, st.rewardHotkey) { [weak self] in self?.feedback(.good) }
-        HotkeyCenter.shared.register(10, st.punishHotkey) { [weak self] in self?.feedback(.bad) }
+        HotkeyCenter.shared.register(9, st.trimHotkey) { [weak self] in self?.trim() }
         HotkeyCenter.shared.register(11, st.recordAIHotkey) { [weak self] in self?.runner.toggleRecording() }
     }
 
-    /// Reward / punish: marks the moment in whatever is being recorded (you in Record, or the AI in Run).
-    func feedback(_ kind: FeedbackMark.Kind) {
-        if recorder.phase == .recording { recorder.mark(kind) } else if runner.isRunning { runner.mark(kind) }
+    /// Trim: leaves the seconds around now out of training in whatever is being recorded (you in
+    /// Record, or the AI in Run).
+    func trim() {
+        if recorder.phase == .recording { recorder.trim() } else if runner.isRunning { runner.trim() }
     }
 
     func applyStorageRoots() {
         let p = settings.paths
         try? p.ensureExists()
         library.setRoot(p.libraryRoot)
+        library.stripOldMarks()
         models.setRoot(p.modelsRoot)
         recorder.destination = p.libraryRoot
     }
@@ -137,11 +136,8 @@ enum TrainingMode: String, CaseIterable {
 
 /// The recordings the Auto Label sheet works on.
 struct AutoLabelTarget: Identifiable, Equatable {
-    /// What Auto Label writes: instructions, or good and bad moments from your rules.
-    enum Mode: Equatable { case instructions, feedback }
     let id = UUID()
     var recordings: [URL]
-    var mode = Mode.instructions
 }
 
 /// What the Library tab is showing: kept on the app model so leaving the tab and coming back restores it.

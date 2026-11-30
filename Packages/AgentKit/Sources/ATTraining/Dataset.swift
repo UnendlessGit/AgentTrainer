@@ -124,7 +124,7 @@ enum DatasetBuilder {
                 url: url, meta: meta, proxyURL: proxy,
                 frameIndex: steps.map { Int32($0.frameIndex) },
                 classes: steps.map { model.actions.encode($0.action) },
-                lossMask: steps.map { s in !s.modelControlled && !s.excluded && !(model.training.leaveOutBadMoments && ann.feedback(at: s.time) == .bad) },
+                lossMask: steps.map { !$0.modelControlled && !$0.excluded },
                 text: steps.map { model.usesInstructions ? texts.id(for: $0.instruction) : -1 },
                 cursor: cursor)
             prepared.screenSample = screenSample

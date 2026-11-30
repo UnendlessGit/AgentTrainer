@@ -74,15 +74,13 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
     /// Stop when the held-out loss hasn't improved for `earlyStoppingPatience` validation checks.
     public var earlyStopping = false
     public var earlyStoppingPatience = 5
-    /// Moments marked bad (punished) aren't learned from.
-    public var leaveOutBadMoments = true
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case learningRate, weightDecay, beta1, beta2, warmupSteps, schedule, minLRFactor, gradientClip, zLossWeight, batchSize
         case gradientAccumulation, totalSteps, validationFraction, validateEverySteps, checkpointEveryMinutes, augmentations
         case augmentationStrength, instructionDropout, historyDropout, bf16, seed
-        case saveBest, earlyStopping, earlyStoppingPatience, leaveOutBadMoments
+        case saveBest, earlyStopping, earlyStoppingPatience
     }
 
     public init(from d: Decoder) throws {
@@ -100,7 +98,6 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         historyDropout = v(.historyDropout, def.historyDropout); bf16 = v(.bf16, def.bf16); seed = v(.seed, def.seed)
         saveBest = v(.saveBest, def.saveBest); earlyStopping = v(.earlyStopping, def.earlyStopping)
         earlyStoppingPatience = v(.earlyStoppingPatience, def.earlyStoppingPatience)
-        leaveOutBadMoments = v(.leaveOutBadMoments, def.leaveOutBadMoments)
     }
 
     public static var fineTune: TrainingHyperparameters {
@@ -133,8 +130,6 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
     /// Reinforcement learning (nil until the model is first trained in a game). Models with it have
     /// an input encoder and a value head.
     public var reinforcement: ReinforcementSettings?
-    /// The Judge's settings (nil = defaults).
-    public var judge: JudgeSettings?
 
     public init(name: String, initialization: ModelInitialization, architecture: PolicyArchitecture,
                 actions: ActionSpaceConfig, training: TrainingHyperparameters) {

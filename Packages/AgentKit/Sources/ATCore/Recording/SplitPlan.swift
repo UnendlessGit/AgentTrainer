@@ -100,15 +100,6 @@ public enum SplitPlan {
             x.end = seg.source == .task ? max(e - start, seg.end - start) : e - start
             return x
         }
-        out.feedback = a.feedback.compactMap { f in
-            let s = max(f.start, start), e = min(f.end, end)
-            guard e - s > 0.01 else { return nil }
-            var x = f
-            x.id = UUID()
-            x.start = s - start; x.end = e - start
-            x.at = f.at.map { $0 - start }
-            return x
-        }
         return out
     }
 }

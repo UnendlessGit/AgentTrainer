@@ -319,9 +319,13 @@ public final class PolicyModel: Module {
         return e.asType(computeDType)
     }
 
+    /// Earlier steps layer `i` may attend to in a `steps`-long forward. Never more than the model's
+    /// memory (`contextSteps`): live inference can't see further back, so training mustn't either
+    /// (clips longer than the memory, e.g. RL's clip length setting).
     func history(forLayer i: Int, steps: Int) -> Int {
-        if let h = architecture.historySteps, i < h.count { return max(0, min(h[i], steps) - 1) }
-        return steps - 1
+        let limit = min(steps, architecture.contextSteps)
+        if let h = architecture.historySteps, i < h.count { return max(0, min(h[i], limit) - 1) }
+        return limit - 1
     }
 
     func mask(steps: Int, history: Int) -> MLXArray {
@@ -411,8 +415,10 @@ public final class PolicyModel: Module {
 
     /// The forward pass plus the value head's estimate for every step (`[B, T]`), for reinforcement learning.
     public func forwardWithValues(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
-                                  historyKeep: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> (logits: PolicyLogits, values: MLXArray) {
-        let r = forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, historyKeep: historyKeep, observations: observations, views: views)
+                                  historyKeep: MLXArray? = nil, language: LanguageInputs? = nil, observations: ObservationInputs? = nil,
+                                  views: ViewInputs? = nil) -> (logits: PolicyLogits, values: MLXArray) {
+        let r = forward(frames: frames, actionsIn: actionsIn, text: text, textPresent: textPresent, historyKeep: historyKeep, language: language,
+                        observations: observations, views: views)
         guard let head = rlValue else { return (r.logits, MLXArray.zeros([frames.dim(0), frames.dim(1)])) }
         return (r.logits, head(r.aOut))
     }

@@ -116,9 +116,8 @@ final class RunController {
     private(set) var recordingSince: Date?
     var isRecording: Bool { recordingSince != nil }
     private(set) var savedRecordings = 0
-    /// Good / bad presses during this run.
-    private(set) var goodMarks = 0
-    private(set) var badMarks = 0
+    /// Trim presses during this run.
+    private(set) var trimCount = 0
     /// The newest recording of the AI saved (shown in the Run tab).
     private(set) var lastRecording: URL?
     /// A recording being saved (and split) after it stopped.
@@ -207,7 +206,7 @@ final class RunController {
             runtime = rt
             loadedCheckpoint = ckpt
             isRunning = true
-            savedCorrections = 0; savedRecordings = 0; goodMarks = 0; badMarks = 0
+            savedCorrections = 0; savedRecordings = 0; trimCount = 0
             if prefs.saveCorrections || pendingRecord { await startCorrections(target: target, model: def) }
             if pendingRecord { pendingRecord = false; _ = beginRecording() }
             hud.model.mindMap = prefs.hud.inside.mindMap ? MindMap.load(model: entry.url) : nil
@@ -266,7 +265,7 @@ final class RunController {
     private var pendingRecord = false
 
     /// Starts or stops recording the AI as it plays: saved as an ordinary recording (in the Record
-    /// tab's "Save to" folder) whose actions are the AI's, ready for training and for the Judge.
+    /// tab's "Save to" folder) whose actions are the AI's, ready for training.
     func toggleRecording() {
         guard isRunning else { return }
         if isRecording { endRecording() } else { Task { await startRecording() } }
@@ -295,18 +294,18 @@ final class RunController {
         hud.flash("Saving the recording…")
     }
 
-    /// Reward / punish while the AI runs: marks the seconds around now in the recording of the AI.
-    /// Corrections are never marked.
-    func mark(_ kind: FeedbackMark.Kind) {
+    /// Trim while the AI runs: leaves the seconds around now out of training in the recording of the
+    /// AI. Corrections are never trimmed.
+    func trim() {
         guard isRunning else { return }
-        let w = settings.stored.feedbackWindow
+        let w = settings.stored.trimWindow
         guard let c = corrections, isRecording else {
-            hud.flash("Not recording: press \(settings.stored.recordAIHotkey.display) to record the AI, then reward or punish")
+            hud.flash("Not recording: press \(settings.stored.recordAIHotkey.display) to record the AI, then trim")
             return
         }
-        c.mark(kind, window: w)
-        if kind == .good { goodMarks += 1 } else { badMarks += 1 }
-        hud.flashFeedback(kind, text: "\(kind == .good ? "Rewarded" : "Punished") \(w.description)")
+        c.trim(window: w)
+        trimCount += 1
+        hud.flashTrim("Trimmed \(w.description)", count: trimCount)
     }
 
     /// Runtime options from the Run tab's settings (what the AI may do, safety, capture).

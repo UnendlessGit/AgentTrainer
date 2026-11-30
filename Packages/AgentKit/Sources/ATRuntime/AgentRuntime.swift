@@ -186,8 +186,10 @@ public final class AgentRuntime: @unchecked Sendable {
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled, .idleDisplaySleepDisabled],
                                                          reason: "Running an AI model in real time")
         controlStart = HostClock.now()
-        if definition.architecture.usesDecoderMemory { feed = LanguageFeed(architecture: definition.architecture, encoder: encoder) }
-        if definition.architecture.screenText {
+        // In a game environment (RL) the model plays without an instruction or screen text, which is
+        // also what RLTrainer feeds it (`playLanguage`): PPO must score the policy that played.
+        if definition.architecture.usesDecoderMemory { feed = LanguageFeed(architecture: definition.architecture, encoder: rl == nil ? encoder : nil) }
+        if definition.architecture.screenText && rl == nil {
             let t = DispatchSource.makeTimerSource(queue: ocrQueue)
             t.schedule(deadline: .now() + 0.2, repeating: ScreenTextReader.interval)
             t.setEventHandler { [weak self] in
@@ -351,6 +353,10 @@ public final class AgentRuntime: @unchecked Sendable {
         let area = target.frame
         let masks = options.masks
         let rl = self.rl
+        // Training in a game scores every sampled class as done, so the policy may only sample what
+        // the permissions let through; plain Run samples freely and filters at execution.
+        stepper.constraints = rl != nil ? ActionConstraints(space: space, permissions: permissions) : ActionConstraints(space: space)
+        rl?.constraints = stepper.constraints
         var next = HostClock.now()
         var tickTimes: [UInt64] = []
         var actionCount = 0
@@ -434,7 +440,7 @@ public final class AgentRuntime: @unchecked Sendable {
             let t1 = HostClock.now()
             let prevAction = tick?.newEpisode == true ? nil : prev
             if let feed {
-                feed.setInstruction(insText)
+                feed.setInstruction(rl == nil ? insText : nil)
                 if let items { feed.setScreenText(items) }
                 if case .some(let l) = feed.update() { stepper.setLanguage(l) }
             }
@@ -446,7 +452,9 @@ public final class AgentRuntime: @unchecked Sendable {
                 if stats.steps % every == 0 { request = ins.request(update: insightUpdates); insightUpdates += 1 }
             }
             let tm = HostClock.now()
-            let result = stepper.step(frame: input, text: text, previousAction: prevAction, thinkingExtra: extra, observation: tick?.observation, views: viewInputs,
+            // (in a game environment: no instruction, as RLTrainer scores it)
+            let result = stepper.step(frame: input, text: rl == nil ? text : nil, previousAction: prevAction, thinkingExtra: rl == nil ? extra : nil,
+                                      observation: tick?.observation, views: viewInputs,
                                       insight: request)
             if let r = result.insight, let ins = insight {
                 var f = InsightFrame(insight: r)
@@ -536,6 +544,7 @@ public final class AgentRuntime: @unchecked Sendable {
             let fresh = PolicyStepper(model: model)
             fresh.temperature = stepper.temperature
             fresh.useActionHistory = stepper.useActionHistory
+            fresh.constraints = stepper.constraints
             stepper = fresh
             lock.lock(); previous = nil; lock.unlock()
             onWeightsLoaded?(url, nil)

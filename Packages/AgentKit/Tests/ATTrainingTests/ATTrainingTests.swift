@@ -11,7 +11,7 @@ import Testing
     @Test func fusedAdamWMatchesMLXAdamW() {
         let a = Linear(16, 8), b = Linear(16, 8), copy = Linear(16, 8)
         b.update(parameters: a.parameters())
-        let ref = AdamW(learningRate: 1e-3, betas: (0.9, 0.999), eps: 1e-8, weightDecay: 1e-4)
+        let ref = AdamW(learningRate: 1e-3, betas: (0.9, 0.999), eps: 1e-8, weightDecay: 1e-4, biasCorrection: true)
         let mine = FusedAdamW(learningRate: 1e-3, betas: (0.9, 0.999), eps: 1e-8, weightDecay: 1e-4, computeType: .float32)
         for i in 0 ..< 4 {
             let g = ModuleParameters.unflattened(a.trainableParameters().flattened().map { ($0.0, MLXRandom.normal($0.1.shape) * Float(i + 1)) })
