@@ -27,7 +27,8 @@ public enum LabelPrompts {
     more than detail.
 
     How to label:
-    - Watch the whole clip. Movement matters: notice where the view goes and what the person heads for.
+    - The clip comes as frames in order, with their times. Look at all of them: movement matters, so \
+    notice where the view goes and what the person heads for.
     - Use the input log to know what they pressed: W/S usually move forward/back, A/D sideways or steer, \
     Space jumps, mouse movement turns the camera. The log is exact; the picture tells you why.
     - Write one goal-level instruction in the imperative, 3 to 12 words, about what they were trying to \
@@ -35,7 +36,7 @@ public enum LabelPrompts {
     - Mention only things clearly visible. If you can't tell what something is, describe how it looks \
     ("the red building"). Never invent places, objects, enemies or goals.
     - Say left or right only when the input log or the picture clearly shows that direction.
-    - Follow what the person told you about the footage; it overrides your own guesses.
+    - Follow the person's notes about the footage; they override your own guesses.
     - Continuity: you get the instructions written for the clips just before. If this clip carries on \
     the same goal, say so and repeat that instruction exactly. If something new happens, write a new \
     instruction about what is new; don't fall back on a generic one like "Keep driving" or "Move forward" \
@@ -47,9 +48,10 @@ public enum LabelPrompts {
                                    inputLog: String, previous: [TextSegment], guidance: String, variations: Int) -> String {
         var p = "Clip: \(f(clip.start))–\(f(clip.end)) s of the recording “\(recordingName)”"
         if let app, !app.isEmpty { p += ", captured from \(app)" }
-        p += ". The video above is this clip.\n"
+        p += ". The frames above are this clip.\n"
         if !task.trimmingCharacters(in: .whitespaces).isEmpty { p += "The person described the session as: “\(task)”.\n" }
-        if !guidance.isEmpty { p += "\nWhat the person told you about this footage (follow it):\n\(guidance)\n" }
+        let notes = guidance.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !notes.isEmpty { p += "\nThe person's notes about this footage (follow them):\n\(notes)\n" }
         p += "\nInput log (seconds from the start of this clip):\n\(inputLog)\n"
         if previous.isEmpty {
             p += "\nThis is the first clip of the recording.\n"
@@ -98,33 +100,50 @@ public enum LabelPrompts {
         """
     }
 
-    // MARK: Chat
+    // MARK: Frames and schemas
 
-    public static let chatSystem = """
-    You are the labelling assistant in AgentTrainer, a Mac app that trains AI agents to play games from \
-    screen recordings. Soon you will write instructions (labels) for the person's recordings. Right \
-    now you're talking with them about the footage: you have seen an overview of it (frames spread \
-    across the recordings). Describe what you see when asked, ask about anything unclear (which game, \
-    what the goals are, names of places or characters), and agree on how the instructions should be \
-    written. Keep replies short: 2 to 5 sentences. Don't write the labels yet.
+    /// The line before a clip's frames: how many, and when each was taken.
+    public static func framesIntro(times: [Double]) -> String {
+        let gap = times.count > 1 ? (times[times.count - 1] - times[0]) / Double(times.count - 1) : 0
+        return "The next \(times.count) images are frames of the clip in order, about \(f(gap)) s apart, taken at "
+            + times.map { f($0) + " s" }.joined(separator: ", ") + " from the start of the clip."
+    }
+
+    /// JSON Schema for a clip's answer (servers hold the reply to it).
+    public static func answerSchema(variations: Int) -> String {
+        """
+        {"type":"object","properties":{"observation":{"type":"string"},"same_goal_as_previous":{"type":"boolean"},\
+        "instruction":{"type":"string"},"variations":{"type":"array","items":{"type":"string"},"maxItems":\(max(variations, 0))}},\
+        "required":["observation","same_goal_as_previous","instruction","variations"],"additionalProperties":false}
+        """
+    }
+
+    public static func reviewSchema(variations: Int) -> String {
+        """
+        {"type":"object","properties":{"accurate":{"type":"boolean"},"problem":{"type":"string"},"instruction":{"type":"string"},\
+        "variations":{"type":"array","items":{"type":"string"},"maxItems":\(max(variations, 0))}},\
+        "required":["accurate","problem","instruction","variations"],"additionalProperties":false}
+        """
+    }
+
+    // MARK: Notes
+
+    public static let describeSystem = """
+    You help label gameplay screen recordings for AgentTrainer, a Mac app that trains AI agents to play \
+    games from recordings. Each recording will get short instructions ("Drive to the gas station") \
+    that describe what the person was trying to do. Before labelling, you draft notes about the \
+    footage that every label will follow.
     """
 
-    /// The conversation, condensed for the labelling prompt.
-    public static func guidance(from conversation: [LabelChatMessage], limit: Int = 3000) -> String {
-        let lines = conversation.compactMap { m -> String? in
-            let t = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { return nil }
-            return (m.role == .user ? "Person: " : "You: ") + t
-        }
-        var out: [String] = [], total = 0
-        // Keep the latest turns when it's long; the person's own words matter most.
-        for l in lines.reversed() {
-            if total + l.count > limit, !out.isEmpty { break }
-            out.insert(String(l.prefix(limit)), at: 0)
-            total += l.count
-        }
-        return out.joined(separator: "\n")
-    }
+    public static let describePrompt = """
+    Write the notes as a few short lines of plain text, no headings or lists:
+    - which game or app this looks like and the kind of play (driving, platforming, menus…),
+    - what the person seems to be trying to do,
+    - names for the places, objects and on-screen elements that labels should use (as they look, \
+    if you can't tell their names),
+    - anything you're unsure of, phrased as a question for the person.
+    Only what you can actually see. At most 8 lines.
+    """
 
     // MARK: Parsing
 

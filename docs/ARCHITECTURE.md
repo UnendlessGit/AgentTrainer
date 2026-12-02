@@ -5,12 +5,12 @@
 | Piece | Where | What it does |
 |---|---|---|
 | `AgentTrainer.app` | app process | SwiftUI UI, recording (ScreenCaptureKit + event tap), real-time inference, HUD |
-| `AgentTrainerEngine.xpc` | XPC service | training and auto-labelling jobs (crash-isolated, frees GPU memory when done) |
+| `AgentTrainerEngine.xpc` | XPC service | training jobs (crash-isolated, frees GPU memory when done) |
 | `ATCore` | package | formats (recordings, models), action space, timeline alignment, key catalog |
 | `ATCapture` | package | capture, input tap, Metal resizer, recording session, OCR, Test Arena |
 | `ATModel` | package | the Pixel2Play policy in MLX, streaming stepper, checkpoint import |
 | `ATTraining` | package | dataset, loader, augmentation, trainer, validation |
-| `ATLanguage` | package | EmbeddingGemma instruction encoder, VLM auto-labeller |
+| `ATLanguage` | package | EmbeddingGemma instruction encoder, Auto Label (talks to a model server over its OpenAI-style API) |
 | `ATRuntime` | package | live agent loop, action executor, arena evaluator |
 | `atctl` | CLI | parity checks, benchmarks, arena data, headless training |
 
@@ -74,7 +74,7 @@ What changed, each checked against the original path:
 
 ## Language
 
-- **Instructions**: EmbeddingGemma text token (P2P), instruction dropout, timed segments edited in the Library or written by the local VLM (P2P used Gemini with a goal-level prompt; AgentTrainer adapts that prompt for Qwen3-VL-4B running on the Mac).
+- **Instructions**: EmbeddingGemma text token (P2P), instruction dropout, timed segments edited in the Library or written by Auto Label (P2P used Gemini with a goal-level prompt; AgentTrainer adapts that prompt for any vision model in Splash, LM Studio, Ollama or another OpenAI-compatible server, sending each clip as timed frames plus an exact input log, and following per-folder notes kept in `.autolabel-notes.md`).
 - **Screen text** (optional): Apple Vision OCR at 2 Hz, top items embedded with EmbeddingGemma + boxes. A zero-initialized summary is added to the thinking token (so it enters the 10 s memory) and items feed a **gated cross-attention memory** in the action decoder (gate starts closed, Flamingo-style), so pretrained behavior is unchanged until training opens it.
 - **Literal typing** (optional): instruction bytes join the decoder memory; typing bursts in recordings become `type "…"` instructions automatically.
 

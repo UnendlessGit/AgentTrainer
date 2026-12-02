@@ -65,7 +65,7 @@ struct LibraryView: View {
         } message: {
             Text("They will be named “\(nameField.isEmpty ? "Name" : nameField) 1”, “… 2” and so on, in list order.")
         }
-        .alert("Instruction for \(instructionFor.count) recording\(instructionFor.count == 1 ? "" : "s")", isPresented: Binding(get: { !instructionFor.isEmpty }, set: { if !$0 { instructionFor = [] } })) {
+        .alert("Manual Label for \(instructionFor.count) recording\(instructionFor.count == 1 ? "" : "s")", isPresented: Binding(get: { !instructionFor.isEmpty }, set: { if !$0 { instructionFor = [] } })) {
             TextField("e.g. Drive along the road", text: $nameField)
             Button("Set") { lib.setInstruction(nameField, for: instructionFor); nameField = "" }
             Button("Cancel", role: .cancel) { nameField = "" }
@@ -285,6 +285,11 @@ struct LibraryView: View {
         }
         .contextMenu {
             Button("New Folder Inside…") { nameField = ""; newFolderParent = url }
+            let inside = recordingsInside(url)
+            Button(inside.isEmpty ? "Auto Label Folder…" : "Auto Label Folder (\(inside.count))…") {
+                app.autoLabelTarget = AutoLabelTarget(recordings: inside, folder: url)
+            }
+            .disabled(inside.isEmpty)
             if isFolder {
                 Button("Rename…") { nameField = name; renaming = url }
                 Menu("Move To") { moveTargets(for: [url]) }
@@ -338,7 +343,7 @@ struct LibraryView: View {
                     }
                 }
             }
-            Button(targets.count == 1 ? "Set Instruction…" : "Set Instruction for \(targets.count)…") { nameField = ""; instructionFor = targets }
+            Button(targets.count == 1 ? "Manual Label…" : "Manual Label \(targets.count)…") { nameField = ""; instructionFor = targets }
             if targets.count == 1 {
                 Button("Arm for Replay (\(app.settings.stored.replayHotkey.display))") { withAnimation(Theme.spring) { app.replay.arm(r) } }
                     .disabled(app.replay.isActive || app.replay.isArmed(r.url))
@@ -348,6 +353,12 @@ struct LibraryView: View {
             Divider()
             Button(targets.count == 1 ? "Move to Trash…" : "Move \(targets.count) to Trash…", role: .destructive) { confirmTrash = targets }
         }
+    }
+
+    /// Every recording in a folder and the folders inside it, in library order.
+    private func recordingsInside(_ folder: URL) -> [URL] {
+        let p = folder.standardizedFileURL.path + "/"
+        return lib.all.filter { $0.url.standardizedFileURL.path.hasPrefix(p) }.map(\.url)
     }
 
     @ViewBuilder
@@ -386,6 +397,9 @@ struct LibraryView: View {
                     HStack(spacing: 8) {
                         Menu { moveTargets(for: sel.map(\.url)) } label: { Text("Move to…") }.menuStyle(.button).buttonStyle(.atSecondary).fixedSize()
                         Button("Rename…") { nameField = ""; renamingMany = sel.map(\.url) }.buttonStyle(.atSecondary)
+                        Button { nameField = ""; instructionFor = sel.map(\.url) } label: { Label("Manual Label…", systemImage: "character.cursor.ibeam") }
+                            .buttonStyle(.atSecondary)
+                            .help("Write one instruction for the whole of each recording")
                         Button { app.autoLabelTarget = AutoLabelTarget(recordings: sel.map(\.url)) } label: { Label("Auto Label…", systemImage: "sparkles") }
                             .buttonStyle(.atSecondary)
                         Button("Move to Trash…") { confirmTrash = sel.map(\.url) }.buttonStyle(.atDestructive)

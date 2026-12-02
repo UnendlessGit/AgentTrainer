@@ -1,4 +1,5 @@
 import ATCore
+import ATLanguage
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
@@ -135,6 +136,20 @@ struct InsideOptions: Codable, Hashable {
     }
 }
 
+/// Auto Label's quality presets: each sets the advanced options below.
+enum LabelQuality: String, Codable, CaseIterable, Identifiable {
+    case fast, balanced, thorough
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var note: String {
+        switch self {
+        case .fast: "3 wordings per instruction, one look at each clip."
+        case .balanced: "5 wordings per instruction, one look at each clip."
+        case .thorough: "Sharper frames and a second look that checks each instruction. About twice as slow."
+        }
+    }
+}
+
 /// How Auto Label works, remembered between runs.
 struct LabelOptions: Codable, Hashable {
     var detail = LabelDetail.normal
@@ -142,6 +157,37 @@ struct LabelOptions: Codable, Hashable {
     var doubleCheck = false
     var video = LabelVideoDetail.standard
     var replaceAutomatic = true
+    /// Skip recordings that already have instructions.
+    var onlyUnlabelled = false
+    /// Recordings labelled at the same time (the server answers them side by side).
+    var parallel = 2
+
+    init() {}
+
+    /// The preset these options match, if any.
+    var quality: LabelQuality? {
+        LabelQuality.allCases.first { var o = self; o.apply($0); return o == self }
+    }
+
+    mutating func apply(_ q: LabelQuality) {
+        switch q {
+        case .fast: variations = 3; doubleCheck = false; video = .standard
+        case .balanced: variations = 5; doubleCheck = false; video = .standard
+        case .thorough: variations = 5; doubleCheck = true; video = .high
+        }
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let x = LabelOptions()
+        detail = (try? c.decode(LabelDetail.self, forKey: .detail)) ?? x.detail
+        variations = (try? c.decode(Int.self, forKey: .variations)) ?? x.variations
+        doubleCheck = (try? c.decode(Bool.self, forKey: .doubleCheck)) ?? x.doubleCheck
+        video = (try? c.decode(LabelVideoDetail.self, forKey: .video)) ?? x.video
+        replaceAutomatic = (try? c.decode(Bool.self, forKey: .replaceAutomatic)) ?? x.replaceAutomatic
+        onlyUnlabelled = (try? c.decode(Bool.self, forKey: .onlyUnlabelled)) ?? x.onlyUnlabelled
+        parallel = (try? c.decode(Int.self, forKey: .parallel)) ?? x.parallel
+    }
 }
 
 struct StoredSettings: Codable {
@@ -186,9 +232,11 @@ struct StoredSettings: Codable {
     /// Injected mouse units per Roblox mouse pixel, measured by Elkborn's CALIBRATE MOUSE (1 = not calibrated).
     var elkbornUnitsPerPixel = 1.0
     var elkbornCalibrated = false
-    /// The labelling model Auto Label uses (`LanguageModels.labelers` id); nil = the best downloaded one.
-    var labelerModelID: String?
+    /// The model server Auto Label uses (Splash, LM Studio, Ollama or another one).
+    var labelServer = LabelServerConfig()
     var labelOptions = LabelOptions()
+    /// Seconds a clip took in the last Auto Label run (for time estimates); nil until measured.
+    var labelSecondsPerClip: Double?
 
     /// Every AgentTrainer shortcut: never recorded as input, never replayed, never a takeover.
     var appHotkeys: [Hotkey] { [recordHotkey, cancelRecordingHotkey, runHotkey, pauseHotkey, emergencyHotkey, replayHotkey, correctionHotkey, rlHotkey, trimHotkey, recordAIHotkey] }

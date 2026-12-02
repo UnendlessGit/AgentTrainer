@@ -190,9 +190,10 @@ enum EngineTrainSelfTest {
     }
 }
 
-/// `--selftest-label <recording.atrec> <dir>`: Auto Label end to end through the engine on a copy of
-/// a recording (the original is never touched): one chat message about the footage, then labelling of
-/// its first 25 seconds with 3 variations. Writes report.txt and the labelled copy into <dir>.
+/// `--selftest-label <recording.atrec> <dir>`: Auto Label end to end through the model server in
+/// Settings on a copy of a recording (the original is never touched): a drafted description of the
+/// footage, then labelling of its first 25 seconds with 3 variations. Writes report.txt and the
+/// labelled copy into <dir>.
 @MainActor
 enum LabelSelfTest {
     static func runIfRequested(app: AppModel) async {
@@ -216,21 +217,24 @@ enum LabelSelfTest {
         try? RecordingIO.writeAnnotations(ann, to: copy)
 
         let labels = app.labels
-        guard labels.modelReady else { report.append("FAIL: labelling model \(labels.model.title) not downloaded"); return }
-        report.append("model: \(labels.model.title)")
+        await labels.servers.refresh()
+        if !labels.servers.ready, labels.servers.canStart(labels.servers.config.kind) {
+            let t = Date()
+            await labels.servers.start()
+            report.append(String(format: "started %@ in %.1f s%@", labels.servers.config.kind.title, Date().timeIntervalSince(t),
+                                 labels.servers.startError.map { " (error: \($0))" } ?? ""))
+        }
+        guard labels.servers.ready else { report.append("FAIL: server \(labels.servers.config.url): \(labels.servers.status)"); return }
+        report.append("server: \(labels.servers.config.kind.title) \(labels.servers.config.url) · model \(labels.servers.model)")
 
-        // Chat
+        // Drafting notes
         let t0 = Date()
-        labels.send("What do you see in this footage? Answer in two sentences.", about: [copy])
-        while labels.chatBusy, Date().timeIntervalSince(t0) < 300 { try? await Task.sleep(for: .milliseconds(200)) }
-        if let e = labels.chatError { report.append("FAIL: chat: \(e)"); return }
-        guard let reply = labels.chat.last, reply.role == .assistant, !reply.text.isEmpty else { report.append("FAIL: no chat reply"); return }
-        report.append(String(format: "chat reply in %.1f s: %@", Date().timeIntervalSince(t0), reply.text))
-        // A follow-up in the same conversation (the model should still have the overview).
-        let t1 = Date()
-        labels.send("Write instructions about where the car is heading.", about: [copy])
-        while labels.chatBusy, Date().timeIntervalSince(t1) < 300 { try? await Task.sleep(for: .milliseconds(200)) }
-        report.append(String(format: "follow-up reply in %.1f s: %@", Date().timeIntervalSince(t1), labels.chat.last?.text ?? "none"))
+        var drafted: String?
+        labels.describe([copy], notes: "") { drafted = $0 }
+        while labels.describing, Date().timeIntervalSince(t0) < 300 { try? await Task.sleep(for: .milliseconds(200)) }
+        if let e = labels.describeError { report.append("FAIL: describe: \(e)"); return }
+        guard let notes = drafted, !notes.isEmpty else { report.append("FAIL: no description"); return }
+        report.append(String(format: "described in %.1f s:\n%@", Date().timeIntervalSince(t0), notes))
 
         // Labelling
         var o = LabelOptions()

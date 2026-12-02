@@ -44,13 +44,54 @@ final class AutoLabelTests: XCTestCase {
         XCTAssertEqual(LabelPrompts.parseReview("{\"accurate\": false}", variations: 3)?.accurate, true)
     }
 
-    func testGuidanceKeepsTheLatestTurns() {
-        let chat = (0 ..< 40).map { LabelChatMessage(role: $0 % 2 == 0 ? .user : .assistant, text: "message \($0) " + String(repeating: "x", count: 100)) }
-        let g = LabelPrompts.guidance(from: chat, limit: 1000)
-        XCTAssertTrue(g.contains("message 39"))
-        XCTAssertFalse(g.contains("message 0 "))
-        XCTAssertTrue(g.hasPrefix("Person: ") || g.hasPrefix("You: "))
-        XCTAssertLessThanOrEqual(g.count, 1100)
+    func testSchemasAreValidJSONAndCapVariations() throws {
+        for json in [LabelPrompts.answerSchema(variations: 4), LabelPrompts.reviewSchema(variations: 4)] {
+            let o = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            let props = try XCTUnwrap(o["properties"] as? [String: Any])
+            XCTAssertEqual((props["variations"] as? [String: Any])?["maxItems"] as? Int, 4)
+            XCTAssertEqual(Set(o["required"] as? [String] ?? []), Set(props.keys))
+        }
+    }
+
+    func testFramesIntroGivesEachFrameTime() {
+        let s = LabelPrompts.framesIntro(times: [0.25, 0.75, 1.25])
+        XCTAssertTrue(s.hasPrefix("The next 3 images"))
+        XCTAssertTrue(s.contains("0.5 s apart"))
+        XCTAssertTrue(s.contains("0.2 s, 0.8 s, 1.2 s") || s.contains("0.3 s, 0.8 s, 1.3 s"))
+    }
+
+    func testNotesGoIntoThePrompt() {
+        let p = LabelPrompts.labelPrompt(clip: LabelWindow(start: 0, end: 9), recordingName: "Run", app: "Roblox", task: "",
+                                         inputLog: "no input", previous: [], guidance: "  A taxi game: follow the minimap.  ", variations: 2)
+        XCTAssertTrue(p.contains("notes about this footage (follow them):\nA taxi game: follow the minimap."))
+        XCTAssertFalse(LabelPrompts.labelPrompt(clip: LabelWindow(start: 0, end: 9), recordingName: "Run", app: nil, task: "",
+                                                inputLog: "", previous: [], guidance: " ", variations: 0).contains("notes"))
+    }
+
+    // MARK: Server
+
+    func testServerAddressesAreNormalised() {
+        func base(_ s: String) -> String? {
+            var c = LabelServerConfig(); c.url = s
+            return LabelServerClient(c).base?.absoluteString
+        }
+        XCTAssertEqual(base("http://127.0.0.1:8000/v1/"), "http://127.0.0.1:8000")
+        XCTAssertEqual(base("localhost:1234"), "http://localhost:1234")
+        XCTAssertEqual(base(" http://studio.local:11434 "), "http://studio.local:11434")
+        XCTAssertNil(base("::"))
+    }
+
+    func testThinkingIsDroppedFromAnswers() {
+        XCTAssertEqual(LabelServerClient.withoutThinking("<think>hmm</think>\n{\"a\":1}"), "{\"a\":1}")
+        XCTAssertEqual(LabelServerClient.withoutThinking("<think>still thinking"), "")
+        XCTAssertEqual(LabelServerClient.withoutThinking(" plain "), "plain")
+    }
+
+    func testOldSettingsDecodeWithDefaults() throws {
+        let c = try JSONDecoder().decode(LabelServerConfig.self, from: Data(#"{"kind":"ollama"}"#.utf8))
+        XCTAssertEqual(c.kind, .ollama)
+        XCTAssertEqual(c.url, "http://127.0.0.1:11434")
+        XCTAssertEqual(c.model, "")
     }
 
     // MARK: Clips

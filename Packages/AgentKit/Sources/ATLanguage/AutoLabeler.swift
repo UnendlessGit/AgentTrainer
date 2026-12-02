@@ -1,85 +1,98 @@
 import ATCore
 import AVFoundation
-import CoreImage
 import Foundation
-import MLX
-import MLXLMCommon
-import MLXVLM
+import ImageIO
+import UniformTypeIdentifiers
 
-/// Writes goal-level instructions for recordings with a local vision-language model, the way
-/// Pixel2Play annotated its data with Gemini, but entirely on this Mac.
+/// What an Auto Label run asks for.
+public struct AutoLabelOptions: Codable, Hashable, Sendable {
+    public var detail = LabelDetail.normal
+    /// Extra wordings written for every instruction (0 = just the instruction).
+    public var variations = 5
+    /// A second look checks each instruction against its clip.
+    public var doubleCheck = false
+    /// Pixels per frame the model sees.
+    public var maxPixels = LabelVideoDetail.standard.maxPixels
+    /// Frames per second of footage sent to the model.
+    public var framesPerSecond = 2.0
+    /// What the person wrote about this footage (the game, the goals, names); it guides every label.
+    public var notes = ""
+    public init() {}
+}
+
+/// Writes goal-level instructions for recordings with a vision-language model on a model server
+/// (Splash, LM Studio, Ollama…), the way Pixel2Play annotated its data with Gemini.
 ///
-/// For each clip the model watches the footage as video (with the motion between frames), reads an
-/// exact log of what was pressed, sees the instructions it already wrote before that clip, and
-/// follows what you told it about the footage. It writes what it sees first, then the instruction
-/// and its variations; a second look can check the instruction against the clip.
-public final class AutoLabeler: @unchecked Sendable {
-    let context: ModelContext
-    public let directory: URL
-    static let debug = ProcessInfo.processInfo.environment["AT_LABEL_DEBUG"] != nil
-
-    public init(directory: URL) throws {
-        self.directory = directory
-        context = try blocking { try await VLMModelFactory.shared.load(from: directory, using: TransformersTokenizerLoader()) }
-    }
+/// For each clip the model sees its frames in order with their times, reads an exact log of what
+/// was pressed, sees the instructions written just before, and follows the person's notes. It
+/// writes what it sees first, then the instruction and its variations; a second look can check
+/// the instruction against the clip.
+public final class AutoLabeler: Sendable {
+    public let client: LabelServerClient
+    public init(client: LabelServerClient) { self.client = client }
 
     /// How a label run is going, for progress and the estimate of time left.
     public struct Progress: Sendable {
         public var fraction: Double
         public var status: String
+        /// Seconds the last clip took (for speed estimates).
+        public var clipSeconds: Double?
     }
 
     /// Labels one recording. `onSegment` receives each instruction as soon as it's settled (a clip
     /// that continues the previous goal extends that instruction instead, and is reported again with
-    /// the same id). Returns all instructions written.
+    /// the same id). Returns all instructions written. Cancel the task to stop.
     @discardableResult
-    public func label(recording url: URL, request: AutoLabelRequest,
-                      shouldStop: @escaping () -> Bool = { false },
-                      progress: (Progress) -> Void = { _ in },
-                      onSegment: (TextSegment) -> Void = { _ in }) throws -> [TextSegment] {
+    public func label(recording url: URL, options: AutoLabelOptions,
+                      progress: @Sendable (Progress) async -> Void = { _ in },
+                      onSegment: @Sendable (TextSegment) async -> Void = { _ in }) async throws -> [TextSegment] {
         let meta = try RecordingIO.readMeta(url)
         let frames = try RecordingIO.readFrames(url), events = try RecordingIO.readEvents(url)
         let ann = RecordingIO.readAnnotations(url)
         let steps = TimelineBuilder.build(frames: frames, events: events, meta: meta, annotations: RecordingAnnotations(), rateHz: Int(LabelPlanner.rate))
-        let windows = LabelPlanner.windows(steps: steps, duration: meta.duration, target: request.detail.seconds, skip: ann.excluded)
-        let guidance = LabelPrompts.guidance(from: request.conversation)
+        let windows = LabelPlanner.windows(steps: steps, duration: meta.duration, target: options.detail.seconds, skip: ann.excluded)
         let asset = AVURLAsset(url: url.appendingPathComponent(RecordingPackage.video))
         let app = meta.target.appName
+        let answerTokens = 260 + options.variations * 30
 
         // The person's own instructions stay; the labeller still sees them as context.
         var written: [TextSegment] = []
         let total = windows.reduce(0) { $0 + $1.duration }
         var done = 0.0
+        var lastClip: Double?
         for (n, w) in windows.enumerated() {
-            if shouldStop() { break }
-            progress(Progress(fraction: done / max(total, 0.01), status: "\(meta.name) · clip \(n + 1) of \(windows.count)"))
+            try Task.checkCancellation()
+            await progress(Progress(fraction: done / max(total, 0.01), status: "\(meta.name) · clip \(n + 1) of \(windows.count)", clipSeconds: lastClip))
+            let started = Date()
             let clipSteps = steps.filter { $0.time >= w.start && $0.time < w.end }
             let log = LabelPlanner.inputLog(clipSteps, from: w.start, aiControlled: ann.modelControlled)
-            let video = try clip(asset, w, fps: request.framesPerSecond)
+            let video = await Self.clip(asset, w, fps: options.framesPerSecond, maxPixels: options.maxPixels)
             guard !video.isEmpty else { done += w.duration; continue }
             let previous = Array((written + ann.segments.filter { $0.source == .user && $0.end <= w.start + 0.5 })
                 .sorted { $0.start < $1.start }.suffix(4))
             let prompt = LabelPrompts.labelPrompt(clip: w, recordingName: meta.name, app: app, task: meta.task, inputLog: log,
-                                                  previous: previous, guidance: guidance, variations: request.variations)
-            // One conversation per clip: the double-check is a follow-up in the same conversation, so
-            // the model keeps the clip in memory instead of reading the video again.
-            let session = makeSession(system: LabelPrompts.system, maxPixels: request.maxPixels, fps: request.framesPerSecond)
-            var answer: LabelAnswer?
-            let text = try ask(session, prompt, videos: [.frames(video)], maxTokens: 220 + request.variations * 28, temperature: 0.15, shouldStop: shouldStop)
-            answer = LabelPrompts.parseAnswer(text, variations: request.variations)
-            if answer == nil, !shouldStop() {
+                                                  previous: previous, guidance: options.notes, variations: options.variations)
+            var parts: [ChatPart] = [.text(LabelPrompts.framesIntro(times: video.map(\.time)))]
+            parts += video.map { .jpeg($0.jpeg) }
+            parts.append(.text(prompt))
+            var turns: [ChatTurn] = [.user(parts)]
+            let schema = LabelPrompts.answerSchema(variations: options.variations)
+            var text = try await client.complete(turns, system: LabelPrompts.system, maxTokens: answerTokens, temperature: 0.15, schema: schema)
+            var answer = LabelPrompts.parseAnswer(text, variations: options.variations)
+            if answer == nil {
                 // An answer that doesn't parse gets one reminder.
-                let retry = try ask(session, "That wasn't valid JSON in the requested shape. Reply again with only the JSON object.",
-                                    maxTokens: 220 + request.variations * 28, temperature: 0.3, shouldStop: shouldStop)
-                answer = LabelPrompts.parseAnswer(retry, variations: request.variations)
+                turns += [.assistant(text), .user("That wasn't valid JSON in the requested shape. Reply again with only the JSON object.")]
+                text = try await client.complete(turns, system: LabelPrompts.system, maxTokens: answerTokens, temperature: 0.3, schema: schema)
+                answer = LabelPrompts.parseAnswer(text, variations: options.variations)
             }
-            if shouldStop() { break }
             guard var a = answer else { done += w.duration; continue }
 
-            if request.doubleCheck, !shouldStop() {
-                let check = try ask(session, LabelPrompts.reviewPrompt(answer: a, variations: request.variations),
-                                    maxTokens: 160 + request.variations * 28, temperature: 0.1, shouldStop: shouldStop)
-                if let r = LabelPrompts.parseReview(check, variations: request.variations), !r.accurate, let fixed = r.instruction {
+            if options.doubleCheck {
+                // The same conversation: the server's prompt cache keeps the clip, so the check is quick.
+                let check = try await client.complete(turns + [.assistant(text), .user(LabelPrompts.reviewPrompt(answer: a, variations: options.variations))],
+                                                      system: LabelPrompts.system, maxTokens: 180 + options.variations * 30, temperature: 0.1,
+                                                      schema: LabelPrompts.reviewSchema(variations: options.variations))
+                if let r = LabelPrompts.parseReview(check, variations: options.variations), !r.accurate, let fixed = r.instruction {
                     a.instruction = fixed
                     a.variations = r.variations
                     a.sameAsPrevious = false
@@ -92,157 +105,102 @@ public final class AutoLabeler: @unchecked Sendable {
                 var merged = last
                 merged.end = w.end
                 var extra = merged.variants ?? []
-                for v in [a.instruction] + a.variations where extra.count < request.variations
+                for v in [a.instruction] + a.variations where extra.count < options.variations
                     && !merged.wordings.map(LabelPrompts.key).contains(LabelPrompts.key(v)) && !extra.map(LabelPrompts.key).contains(LabelPrompts.key(v)) {
                     extra.append(v)
                 }
                 merged.variants = extra.isEmpty ? nil : extra
                 written[written.count - 1] = merged
-                onSegment(merged)
+                await onSegment(merged)
             } else {
                 let seg = TextSegment(start: w.start, end: w.end, text: a.instruction, source: .auto,
                                       variants: a.variations.isEmpty ? nil : a.variations, observation: a.observation.isEmpty ? nil : a.observation)
                 written.append(seg)
-                onSegment(seg)
+                await onSegment(seg)
             }
             done += w.duration
-            MLX.GPU.clearCache()
-            if Self.debug {
-                print(String(format: "      [memory] active %.1f GB, cache %.1f GB, peak %.1f GB", Double(MLX.GPU.activeMemory) / 1e9,
-                             Double(MLX.GPU.cacheMemory) / 1e9, Double(MLX.GPU.peakMemory) / 1e9))
-            }
+            lastClip = Date().timeIntervalSince(started)
         }
-        progress(Progress(fraction: 1, status: meta.name))
+        await progress(Progress(fraction: 1, status: meta.name, clipSeconds: lastClip))
         return written
     }
 
-    // MARK: Chat
+    // MARK: Notes
 
-    /// Answers the person about their footage. The model watches an overview of the recordings
-    /// (frames spread across each, up to three recordings). `onText` receives the reply as it grows.
-    public func chat(_ request: LabelChatRequest, shouldStop: @escaping () -> Bool = { false }, onText: @escaping (String) -> Void) throws -> String {
-        var overview: [UserInput.VideoFrame] = []
-        let recs = Array(request.recordings.prefix(3))
-        let perRecording = max(8, 24 / max(recs.count, 1))
-        var offset = 0.0
+    /// A first draft of notes about the footage: the model looks at frames spread across up to
+    /// three recordings and describes the game, the goals and what to call things. `onText`
+    /// receives the draft as it grows.
+    public func describe(recordings: [URL], notes: String = "", onText: (@Sendable (String) -> Void)? = nil) async throws -> String {
+        var parts: [ChatPart] = []
         var names: [String] = []
+        let recs = Array(recordings.prefix(3))
+        let per = max(4, 12 / max(recs.count, 1))
         for url in recs {
             guard let meta = try? RecordingIO.readMeta(url) else { continue }
             names.append("“\(meta.name)” (\(Int(meta.duration)) s\(meta.task.isEmpty ? "" : ", described as “\(meta.task)”"))")
             let asset = AVURLAsset(url: url.appendingPathComponent(RecordingPackage.video))
-            let times = (0 ..< perRecording).map { meta.duration * (Double($0) + 0.5) / Double(perRecording) }
-            for (i, img) in images(asset, at: times, maxPixels: 640 * 360).enumerated() {
-                overview.append(.init(image: .ciImage(CIImage(cgImage: img)), timeStamp: CMTime(seconds: offset + Double(i) * 0.5, preferredTimescale: 600)))
-            }
-            offset += Double(perRecording) * 0.5
+            let times = (0 ..< per).map { meta.duration * (Double($0) + 0.5) / Double(per) }
+            parts += await Self.frames(asset, at: times, maxPixels: 640 * 360).map { .jpeg($0) }
         }
-        let intro = "The video is an overview of \(names.count == 1 ? "the recording" : "\(names.count) recordings") to label: "
-            + names.joined(separator: ", ")
-            + (request.recordings.count > recs.count ? ", and \(request.recordings.count - recs.count) more like them" : "")
-            + ". Frames are spread across the whole of each, so time jumps between them."
-
-        // The same conversation as last time plus one new message carries on (the model still has
-        // the overview in memory). Anything else starts over.
-        let history = Array(request.messages.dropLast())
-        guard let last = request.messages.last, last.role == .user else { return "" }
-        if let s = chatSession, chatRecordings == request.recordings,
-           chatHistory.map(\.text) == history.map(\.text), chatHistory.map(\.role) == history.map(\.role) {
-            let reply = try ask(s, last.text, maxTokens: 400, temperature: 0.6, shouldStop: shouldStop, onText: onText)
-            chatHistory = request.messages + [LabelChatMessage(role: .assistant, text: reply)]
-            return reply
-        }
-        let s = makeSession(system: LabelPrompts.chatSystem, maxPixels: 640 * 360, fps: 2)
-        var messages: [Chat.Message] = []
-        for (i, m) in request.messages.enumerated() {
-            let text = i == 0 ? intro + "\n\n" + m.text : m.text
-            if i == 0, m.role == .user, !overview.isEmpty {
-                messages.append(.user(text, videos: [.frames(overview)]))
-            } else {
-                messages.append(m.role == .user ? .user(text) : .assistant(text))
-            }
-        }
-        let reply = try ask(s, messages: messages, maxTokens: 400, temperature: 0.6, shouldStop: shouldStop, onText: onText)
-        chatSession = s
-        chatRecordings = request.recordings
-        chatHistory = request.messages + [LabelChatMessage(role: .assistant, text: reply)]
-        return reply
+        guard !parts.isEmpty else { throw LabelServerError.emptyReply }
+        var intro = "These pictures are frames spread across \(names.count == 1 ? "a recording" : "\(names.count) recordings"): "
+            + names.joined(separator: ", ") + ". Time jumps between them."
+        if !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { intro += "\n\nThe person's notes so far:\n\(notes)" }
+        return try await client.complete([.user([.text(intro)] + parts + [.text(LabelPrompts.describePrompt)])],
+                                         system: LabelPrompts.describeSystem, maxTokens: 450, temperature: 0.4, onText: onText)
     }
 
-    /// Forgets the chat (the next message starts a new conversation).
-    public func resetChat() { chatSession = nil; chatHistory = []; chatRecordings = [] }
-
-    private var chatSession: ChatSession?
-    private var chatHistory: [LabelChatMessage] = []
-    private var chatRecordings: [URL] = []
-
-    // MARK: Model
-
-    func makeSession(system: String, maxPixels: Int, fps: Double) -> ChatSession {
-        var p = UserInput.Processing(maxPixels: maxPixels)
-        p.video = .init(targetFramesPerSecond: fps)
-        return ChatSession(context, instructions: system,
-                           generateParameters: GenerateParameters(maxTokens: 400, temperature: 0.2, topP: 0.9, repetitionPenalty: 1.05),
-                           processing: p, additionalContext: ["enable_thinking": false])
-    }
-
-    func ask(_ s: ChatSession, _ prompt: String, videos: [UserInput.Video] = [], maxTokens: Int, temperature: Float,
-             shouldStop: @escaping () -> Bool, onText: @escaping (String) -> Void = { _ in }) throws -> String {
-        try ask(s, messages: [.user(prompt, videos: videos)], maxTokens: maxTokens, temperature: temperature, shouldStop: shouldStop, onText: onText)
-    }
-
-    func ask(_ s: ChatSession, messages: [Chat.Message], maxTokens: Int, temperature: Float,
-             shouldStop: @escaping () -> Bool, onText: @escaping (String) -> Void = { _ in }) throws -> String {
-        s.generateParameters.maxTokens = maxTokens
-        s.generateParameters.temperature = temperature
-        let box = TextBox()
-        let session = UnsafeSendable(s), msgs = UnsafeSendable(messages)
-        let stop = UnsafeSendable(shouldStop), emit = UnsafeSendable(onText)
-        try blocking {
-            for try await g in session.value.streamDetails(to: msgs.value) {
-                if case .chunk(let c) = g {
-                    box.append(c)
-                    emit.value(box.text)
-                }
-                if case .info(let i) = g, Self.debug {
-                    print(String(format: "      [model] prompt %d tokens in %.1f s, wrote %d tokens at %.1f/s",
-                                 i.promptTokenCount, i.promptTime, i.generationTokenCount, i.tokensPerSecond))
-                }
-                if stop.value() { break }
-            }
-        }
-        return box.text
+    /// A quick check that the server and model answer and can see: one picture, a short answer.
+    public func test(image: Data) async throws -> String {
+        try await client.complete([.user([.jpeg(image), .text("Describe this picture in at most 12 words.")])],
+                                  system: nil, maxTokens: 60, temperature: 0.2)
     }
 
     // MARK: Video
 
-    /// The clip as video frames at `fps`, with their real timestamps.
-    func clip(_ asset: AVURLAsset, _ w: LabelWindow, fps: Double) throws -> [UserInput.VideoFrame] {
-        let count = max(4, min(48, Int((w.duration * fps).rounded())))
-        let times = (0 ..< count).map { w.start + w.duration * (Double($0) + 0.5) / Double(count) }
-        return zip(times, images(asset, at: times, maxPixels: 960 * 540)).map { t, img in
-            UserInput.VideoFrame(image: .ciImage(CIImage(cgImage: img)), timeStamp: CMTime(seconds: t - w.start, preferredTimescale: 600))
-        }
+    public struct Frame: Sendable {
+        /// Seconds from the start of the clip.
+        public let time: Double
+        public let jpeg: Data
     }
 
-    func images(_ asset: AVURLAsset, at times: [Double], maxPixels: Int) -> [CGImage] {
+    /// The clip as frames at `fps` (4 to 48 of them), with their times from the clip start.
+    static func clip(_ asset: AVURLAsset, _ w: LabelWindow, fps: Double, maxPixels: Int) async -> [Frame] {
+        let count = max(4, min(48, Int((w.duration * fps).rounded())))
+        let times = (0 ..< count).map { w.start + w.duration * (Double($0) + 0.5) / Double(count) }
+        var out: [Frame] = []
+        let gen = generator(asset, maxPixels: maxPixels)
+        for t in times {
+            if let img = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image, let d = jpeg(img) {
+                out.append(Frame(time: t - w.start, jpeg: d))
+            }
+        }
+        return out
+    }
+
+    static func frames(_ asset: AVURLAsset, at times: [Double], maxPixels: Int) async -> [Data] {
+        let gen = generator(asset, maxPixels: maxPixels)
+        var out: [Data] = []
+        for t in times {
+            if let img = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image, let d = jpeg(img) { out.append(d) }
+        }
+        return out
+    }
+
+    static func generator(_ asset: AVURLAsset, maxPixels: Int) -> AVAssetImageGenerator {
         let gen = AVAssetImageGenerator(asset: asset)
         let side = (Double(maxPixels) * 16 / 9).squareRoot()
         gen.maximumSize = CGSize(width: side, height: side)
         gen.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
         gen.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 20)
         gen.appliesPreferredTrackTransform = true
-        return times.compactMap { t in try? blocking { try await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image } }
+        return gen
     }
-}
 
-private final class TextBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = ""
-    func append(_ s: String) { lock.lock(); value += s; lock.unlock() }
-    var text: String { lock.lock(); defer { lock.unlock() }; return value }
-}
-
-private struct UnsafeSendable<T>: @unchecked Sendable {
-    let value: T
-    init(_ v: T) { value = v }
+    public static func jpeg(_ img: CGImage, quality: Double = 0.82) -> Data? {
+        let d = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(d, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? d as Data : nil
+    }
 }

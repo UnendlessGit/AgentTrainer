@@ -206,7 +206,7 @@ enum UISnapshotter {
             try? await Task.sleep(for: .seconds(1.5))
             let urls = Array(app.library.all.prefix(state == "many" ? 3 : 1).map(\.url))
             guard !urls.isEmpty else { NSApp.terminate(nil); return }
-            if state == "chat" || state == "live" { app.labels.previewForSnapshot(recordings: urls, live: state == "live") }
+            if state == "live" { app.labels.previewForSnapshot(recordings: urls, live: true) }
             app.autoLabelTarget = AutoLabelTarget(recordings: urls)
             try? await Task.sleep(for: .seconds(2))
             if let sheet = NSApp.windows.compactMap(\.attachedSheet).first, let view = sheet.contentView,

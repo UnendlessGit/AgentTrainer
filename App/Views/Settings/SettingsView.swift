@@ -3,7 +3,7 @@ import ATCore
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable {
-    case shortcuts = "Shortcuts", recording = "Recording", performance = "Performance", storage = "Storage", downloads = "Downloads", permissions = "Permissions", skill = "AI Skill", about = "About"
+    case shortcuts = "Shortcuts", recording = "Recording", performance = "Performance", storage = "Storage", downloads = "Downloads", autoLabel = "Auto Label", permissions = "Permissions", skill = "AI Skill", about = "About"
     var symbol: String {
         switch self {
         case .shortcuts: "command"
@@ -11,6 +11,7 @@ enum SettingsSection: String, CaseIterable {
         case .performance: "gauge.with.dots.needle.67percent"
         case .storage: "externaldrive"
         case .downloads: "arrow.down.circle"
+        case .autoLabel: "text.viewfinder"
         case .permissions: "lock.shield"
         case .skill: "sparkles"
         case .about: "info.circle"
@@ -130,6 +131,10 @@ struct SettingsView: View {
                 }
             }
             Rows(title: "Language models") { LanguageDownloadsRows(app: app) }
+        case .autoLabel:
+            Text("Auto Label sends frames of your recordings to a vision-language model running in a model server: Splash, LM Studio, Ollama or any server with an OpenAI-style API. Training keeps the GPU; the server does the labelling.")
+                .font(Theme.font(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            LabelServerPanel(app: app)
         case .permissions:
             HStack(spacing: 14) {
                 ForEach(PrivacyPermission.allCases) { p in

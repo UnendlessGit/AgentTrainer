@@ -137,11 +137,21 @@ struct RecordingDetailView: View {
             timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { t in
                 MainActor.assumeIsolated { head.time = t.seconds }
             }
+            takeSeek()
         }
+        .onChange(of: app.libraryUI.seek) { _, _ in takeSeek() }
         .onDisappear {
             player.pause()
             if let o = timeObserver { player.removeTimeObserver(o) }
         }
+    }
+
+    /// Jumps to a moment asked for elsewhere (Auto Label's review list).
+    private func takeSeek() {
+        guard let r = app.libraryUI.seek, r.url == recording.url else { return }
+        app.libraryUI.seek = nil
+        seek(r.time)
+        playhead.time = r.time
     }
 
     private func seek(_ t: Double) {
@@ -413,7 +423,7 @@ struct AnnotationEditor: View {
                     AutoLabelButton(app: app, recording: recording)
                 }
                 if annotations.segments.isEmpty {
-                    Text("No instructions yet. Add what you were doing at each point, or let the local AI write them.")
+                    Text("No instructions yet. Add what you were doing at each point, or let Auto Label write them.")
                         .font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach($annotations.segments) { $seg in

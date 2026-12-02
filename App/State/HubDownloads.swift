@@ -21,7 +21,7 @@ final class HubDownloads {
 
     init(pretrainedRoot: URL) {
         self.pretrainedRoot = pretrainedRoot
-        for m in [LanguageModels.embeddingGemma] + LanguageModels.labelers {
+        for m in [LanguageModels.embeddingGemma] {
             states[m.id] = State(done: LanguageModels.isDownloaded(m, pretrainedRoot: pretrainedRoot))
         }
     }

@@ -87,6 +87,7 @@ final class AppModel {
         library.stripOldMarks()
         runner.correctionDestination = { [weak recorder, weak library] in recorder?.destination ?? library?.fs.root ?? s.paths.libraryRoot }
         labels.onFinished = { [weak library] in library?.refresh() }
+        labels.libraryRoot = { [weak library] in library?.fs.root ?? s.paths.libraryRoot }
         registerHotkeys()
     }
 
@@ -135,9 +136,24 @@ enum TrainingMode: String, CaseIterable {
 }
 
 /// The recordings the Auto Label sheet works on.
+extension AppModel {
+    /// Shows a recording in the Library tab at a moment (closing the Auto Label sheet).
+    func show(recording url: URL, at time: Double) {
+        autoLabelTarget = nil
+        tab = .library
+        libraryUI.search = ""
+        libraryUI.selection = [url]
+        libraryUI.anchor = url
+        libraryUI.expanded.formUnion(library.ancestors(of: url))
+        libraryUI.seek = SeekRequest(url: url, time: time)
+    }
+}
+
 struct AutoLabelTarget: Identifiable, Equatable {
     let id = UUID()
     var recordings: [URL]
+    /// Set when a whole folder is being labelled: its notes are the ones shown.
+    var folder: URL? = nil
 }
 
 /// What the Library tab is showing: kept on the app model so leaving the tab and coming back restores it.
@@ -146,4 +162,12 @@ struct LibraryUIState {
     var anchor: URL?
     var expanded = Set<URL>()
     var search = ""
+    /// A moment to jump to in the selected recording (from Auto Label's review list).
+    var seek: SeekRequest?
+}
+
+struct SeekRequest: Equatable {
+    let url: URL
+    let time: Double
+    let id = UUID()
 }

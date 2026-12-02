@@ -4,7 +4,7 @@ A native macOS app for **recording** yourself playing a game or using an app, **
 Pixel2Play-style agent on those recordings locally on Apple Silicon, and **running** it in real time.
 
 Everything runs on the Mac: capture (ScreenCaptureKit), training and inference (MLX on the GPU),
-instruction understanding (EmbeddingGemma) and automatic labelling (a local vision-language model).
+instruction understanding (EmbeddingGemma) and automatic labelling (a vision-language model in a model server such as Splash, LM Studio or Ollama).
 
 ## What's inside
 

@@ -22,7 +22,7 @@ struct AutoLabelButton: View {
         } else {
             Button { app.autoLabelTarget = AutoLabelTarget(recordings: [recording.url]) } label: { Label("Auto Label", systemImage: "sparkles") }
                 .buttonStyle(.atSmall)
-                .help("Let the local vision-language model watch this recording and write its instructions")
+                .help("Let a vision-language model on your model server watch this recording and write its instructions")
         }
     }
 }
@@ -30,28 +30,24 @@ struct AutoLabelButton: View {
 struct LanguageDownloadsRows: View {
     let app: AppModel
     var body: some View {
-        ForEach([LanguageModels.embeddingGemma] + LanguageModels.labelers, id: \.id) { m in
-            let st = app.hub.state(m)
-            let isLabeler = m.id != LanguageModels.embeddingGemma.id
-            Row(title: isLabeler ? "Labelling model (\(m.title))" : m.title,
-                detail: "\(isLabeler ? m.summary + " " : "")\(m.repo) · \(m.license)\(st.error.map { " · \($0)" } ?? "")") {
-                if st.done {
-                    HStack(spacing: 10) {
-                        Text("Ready").font(Theme.font(13)).foregroundStyle(Theme.live)
-                        Button("Delete") { app.hub.delete(m) }.buttonStyle(.atSmallDestructive)
-                            .disabled(isLabeler && app.labels.running)
-                    }
-                } else if st.running {
-                    HStack(spacing: 10) {
-                        ProgressView(value: st.fraction).tint(Theme.text).frame(width: 120)
-                        Button("Cancel") { app.hub.cancel(m) }.buttonStyle(.atSmall)
-                    }
-                } else if app.hub.lmStudioCopy(m) != nil {
-                    Button("Use LM Studio's copy") { app.hub.importFromLMStudio(m) }.buttonStyle(.atSmallPrimary)
-                        .help("LM Studio already has this model. Using its files is instant and takes no extra space.")
-                } else {
-                    Button("Download ~\(m.approximateBytes.bytesText)") { app.hub.start(m) }.buttonStyle(.atSmallPrimary)
+        let m = LanguageModels.embeddingGemma
+        let st = app.hub.state(m)
+        Row(title: m.title, detail: "Reads instructions for the models. \(m.repo) · \(m.license)\(st.error.map { " · \($0)" } ?? "")") {
+            if st.done {
+                HStack(spacing: 10) {
+                    Text("Ready").font(Theme.font(13)).foregroundStyle(Theme.live)
+                    Button("Delete") { app.hub.delete(m) }.buttonStyle(.atSmallDestructive)
                 }
+            } else if st.running {
+                HStack(spacing: 10) {
+                    ProgressView(value: st.fraction).tint(Theme.text).frame(width: 120)
+                    Button("Cancel") { app.hub.cancel(m) }.buttonStyle(.atSmall)
+                }
+            } else if app.hub.lmStudioCopy(m) != nil {
+                Button("Use LM Studio's copy") { app.hub.importFromLMStudio(m) }.buttonStyle(.atSmallPrimary)
+                    .help("LM Studio already has this model. Using its files is instant and takes no extra space.")
+            } else {
+                Button("Download ~\(m.approximateBytes.bytesText)") { app.hub.start(m) }.buttonStyle(.atSmallPrimary)
             }
         }
     }
