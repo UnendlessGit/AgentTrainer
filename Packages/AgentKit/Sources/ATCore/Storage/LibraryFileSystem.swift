@@ -8,6 +8,9 @@ public struct LibraryFolder: Identifiable, Hashable, Sendable {
     public var children: [LibraryFolder]
     public var recordingCount: Int
     public var totalRecordingCount: Int { recordingCount + children.reduce(0) { $0 + $1.totalRecordingCount } }
+    public init(url: URL, children: [LibraryFolder], recordingCount: Int) {
+        self.url = url; self.children = children; self.recordingCount = recordingCount
+    }
 }
 
 /// A recording package in the library.
@@ -65,6 +68,38 @@ public struct LibraryFileSystem: Sendable {
         return out.sorted { $0.meta.createdAt > $1.meta.createdAt }
     }
 
+    /// The folder tree and every recording, from one walk of the library. Recordings whose
+    /// `meta.json` is unchanged since the last scan come from `cache` instead of being decoded
+    /// again, so a rescan of a big library is mostly `stat` calls.
+    public func scan(cache: LibraryMetaCache? = nil) -> (tree: LibraryFolder, recordings: [LibraryRecording]) {
+        var all: [LibraryRecording] = []
+        var seen: [LibraryMetaCache.Key: RecordingMeta] = [:]
+        func walk(_ url: URL) -> LibraryFolder {
+            let items = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            var children: [LibraryFolder] = [], count = 0
+            for i in items.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                if i.pathExtension == RecordingPackage.fileExtension {
+                    count += 1
+                    let metaURL = i.appendingPathComponent(RecordingPackage.meta)
+                    let key = LibraryMetaCache.Key(metaURL)
+                    if let key, let m = cache?.meta(for: key) {
+                        seen[key] = m
+                        all.append(LibraryRecording(url: i, meta: m))
+                    } else if let m = try? RecordingIO.readMeta(i) {
+                        if let key { seen[key] = m }
+                        all.append(LibraryRecording(url: i, meta: m))
+                    }
+                } else if (try? i.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    children.append(walk(i))
+                }
+            }
+            return LibraryFolder(url: url, children: children, recordingCount: count)
+        }
+        let tree = walk(root)
+        cache?.replace(with: seen)
+        return (tree, all.sorted { $0.meta.createdAt > $1.meta.createdAt })
+    }
+
     func validated(_ name: String) throws -> String {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty, !n.contains("/"), !n.contains(":"), n != ".", n != "..", !n.hasPrefix(".") else { throw LibraryError.invalidName }
@@ -114,4 +149,28 @@ public struct LibraryFileSystem: Sendable {
         guard inside(url), url.standardizedFileURL != root else { throw LibraryError.outsideLibrary }
         try fm.trashItem(at: url, resultingItemURL: nil)
     }
+}
+
+/// Decoded recording metadata, keyed by the `meta.json` file's identity (device, inode) and
+/// modification time. The inode survives moves and renames, so moving a folder of recordings
+/// doesn't make the next scan decode them all again.
+public final class LibraryMetaCache: @unchecked Sendable {
+    public struct Key: Hashable, Sendable {
+        let dev: Int32, ino: UInt64, sec: Int, nsec: Int
+        init?(_ file: URL) {
+            var s = stat()
+            guard stat(file.path, &s) == 0 else { return nil }
+            dev = s.st_dev; ino = s.st_ino; sec = s.st_mtimespec.tv_sec; nsec = s.st_mtimespec.tv_nsec
+        }
+    }
+
+    private let lock = NSLock()
+    private var metas: [Key: RecordingMeta] = [:]
+
+    public init() {}
+
+    func meta(for key: Key) -> RecordingMeta? { lock.withLock { metas[key] } }
+    /// Keeps only what the latest scan saw, so the cache never outgrows the library.
+    func replace(with seen: [Key: RecordingMeta]) { lock.withLock { metas = seen } }
+    public var count: Int { lock.withLock { metas.count } }
 }

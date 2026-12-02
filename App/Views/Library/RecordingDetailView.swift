@@ -8,10 +8,12 @@ struct RecordingDetailView: View {
     let recording: LibraryRecording
     var onRename: () -> Void = {}
     var onTrash: () -> Void = {}
-    @State private var player: AVPlayer
-    @State private var annotations: RecordingAnnotations
+    /// The player and playhead. Made cheaply in `init` (which SwiftUI runs on every redraw of the
+    /// Library tab); the player itself is only created once the view is really on screen.
+    @State private var session: DetailSession
+    /// Read from disk when the view appears (nil until then), not in `init`.
+    @State private var annotations: RecordingAnnotations?
     @State private var activity: [ActivityRow] = []
-    @State private var currentTime = 0.0
     @State private var timeObserver: Any?
     @State private var comparison: ReplayInspector.Result?
     @State private var comparing = false
@@ -26,13 +28,18 @@ struct RecordingDetailView: View {
         self.recording = recording
         self.onRename = onRename
         self.onTrash = onTrash
-        _player = State(initialValue: AVPlayer(url: recording.url.appendingPathComponent(RecordingPackage.video)))
-        _annotations = State(initialValue: RecordingIO.readAnnotations(recording.url))
+        _session = State(initialValue: DetailSession(video: recording.url.appendingPathComponent(RecordingPackage.video)))
     }
+
+    private var player: AVPlayer { session.player }
+    /// Where playback is. Only the views that show it read it, so playing doesn't redraw the page.
+    private var playhead: Playhead { session.playhead }
+    private var ann: RecordingAnnotations { annotations ?? RecordingAnnotations() }
+    private var annBinding: Binding<RecordingAnnotations> { Binding(get: { annotations ?? RecordingAnnotations() }, set: { annotations = $0 }) }
 
     @ViewBuilder private var video: some View {
         if let m = multi {
-            MultiViewPlayer(playback: m, currentTime: currentTime, duration: recording.meta.duration)
+            PlayheadReader(playhead: playhead) { t in MultiViewPlayer(playback: m, currentTime: t, duration: recording.meta.duration) }
         } else {
             PlayerView(player: player)
                 .aspectRatio(CGFloat(recording.meta.captureWidth) / CGFloat(max(recording.meta.captureHeight, 1)), contentMode: .fit)
@@ -78,7 +85,7 @@ struct RecordingDetailView: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
                                     Text("Input activity").font(Theme.font(13, .semibold))
-                                    if !annotations.modelControlled.isEmpty {
+                                    if !ann.modelControlled.isEmpty {
                                         HStack(spacing: 12) {
                                             LegendDot(color: Theme.ai, text: "AI")
                                             LegendDot(color: Theme.accent, text: "You")
@@ -87,10 +94,14 @@ struct RecordingDetailView: View {
                                         .help("The AI's part is kept as context when training; the model learns from your part.")
                                     }
                                     Spacer()
-                                    Text("\(currentTime.durationText) / \(recording.meta.duration.durationText)").font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted)
+                                    PlayheadReader(playhead: playhead) { t in
+                                        Text("\(t.durationText) / \(recording.meta.duration.durationText)").font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted)
+                                    }
                                 }
-                                ActivityTimeline(rows: activity, duration: recording.meta.duration, current: currentTime, annotations: annotations, seek: seek)
-                                    .frame(height: CGFloat(max(activity.count, 1)) * 16 + 30)
+                                PlayheadReader(playhead: playhead) { t in
+                                    ActivityTimeline(rows: activity, duration: recording.meta.duration, current: t, annotations: ann, seek: seek)
+                                }
+                                .frame(height: CGFloat(max(activity.count, 1)) * 16 + 30)
                             }
                         }
                         replayInspector
@@ -98,7 +109,9 @@ struct RecordingDetailView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         ReplayPanel(app: app, recording: recording)
                         infoRows
-                        AnnotationEditor(annotations: $annotations, currentTime: currentTime, duration: recording.meta.duration, app: app, recording: recording)
+                        PlayheadReader(playhead: playhead) { t in
+                            AnnotationEditor(annotations: annBinding, currentTime: t, duration: recording.meta.duration, app: app, recording: recording)
+                        }
                     }
                     .frame(width: 340)
                 }
@@ -106,7 +119,8 @@ struct RecordingDetailView: View {
             .padding(.horizontal, 36).padding(.vertical, 28)
         }
         .scrollIndicators(.never)
-        .onChange(of: annotations) { _, new in try? RecordingIO.writeAnnotations(new, to: recording.url) }
+        // Saves edits; the first load (nil → read from disk) isn't an edit.
+        .onChange(of: annotations) { old, new in if old != nil, let new { try? RecordingIO.writeAnnotations(new, to: recording.url) } }
         // Auto Label writes instructions into the recording as it goes; show them as they arrive.
         .onChange(of: app.labels.revision(recording.url)) { _, _ in
             withAnimation(Theme.spring) { annotations = RecordingIO.readAnnotations(recording.url) }
@@ -117,9 +131,11 @@ struct RecordingDetailView: View {
             withAnimation(Theme.spring) { activity = rows }
         }
         .onAppear {
+            if annotations == nil { annotations = RecordingIO.readAnnotations(recording.url) }
             if !(recording.meta.views ?? []).isEmpty, multi == nil { multi = MultiViewPlayback(main: player, recording: recording) }
+            let head = playhead
             timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { t in
-                MainActor.assumeIsolated { currentTime = t.seconds }
+                MainActor.assumeIsolated { head.time = t.seconds }
             }
         }
         .onDisappear {
@@ -205,7 +221,7 @@ struct RecordingDetailView: View {
                     KeyComparisonStrip(result: c).frame(height: 120).transition(.opacity)
                     if !c.insights.isEmpty, let m = comparedModel {
                         Divider().overlay(Theme.hairline)
-                        InsideInspector(result: c, currentTime: currentTime, modelURL: m, recording: recording.url)
+                        PlayheadReader(playhead: playhead) { t in InsideInspector(result: c, currentTime: t, modelURL: m, recording: recording.url) }
                     }
                 }
             }
@@ -216,7 +232,7 @@ struct RecordingDetailView: View {
     private func compare(_ m: ModelEntry) async {
         comparing = true; compareError = nil
         defer { comparing = false }
-        let url = m.url, rec = recording.url, start = currentTime
+        let url = m.url, rec = recording.url, start = playhead.time
         compareProgress = 0
         do {
             comparison = try await Task.detached(priority: .userInitiated) {
@@ -244,6 +260,29 @@ struct RecordingDetailView: View {
     }
 
     private func value(_ s: String) -> some View { Text(s).font(Theme.font(13)).foregroundStyle(Theme.text2).lineLimit(1).truncationMode(.middle) }
+}
+
+/// Where a recording's playback is, updated 20 times a second while it plays.
+@MainActor @Observable
+final class Playhead {
+    var time = 0.0
+}
+
+/// A recording's player and playhead, kept across redraws in `@State`.
+@MainActor
+final class DetailSession {
+    private let video: URL
+    let playhead = Playhead()
+    /// Made on first use, so the throwaway copies SwiftUI makes while redrawing never open the video.
+    private(set) lazy var player = AVPlayer(url: video)
+    init(video: URL) { self.video = video }
+}
+
+/// Builds `content` from the playhead, so only this part redraws as the video plays.
+struct PlayheadReader<Content: View>: View {
+    let playhead: Playhead
+    @ViewBuilder let content: (Double) -> Content
+    var body: some View { content(playhead.time) }
 }
 
 /// Per-key / per-button activity over time, sampled at 10 Hz.

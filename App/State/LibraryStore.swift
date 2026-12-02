@@ -3,70 +3,105 @@ import ATCore
 import Foundation
 import Observation
 
-/// The recordings library: a folder tree on disk plus the recordings in the selected folder.
+/// The recordings library: the folder tree on disk and every recording in it.
+///
+/// Scans are one walk of the library with decoded metadata cached by file identity, so a rescan
+/// of a thousand recordings is mostly `stat` calls. Everything the Library tab looks up per row
+/// (recordings in a folder, folder totals, the flat folder list) is built once per scan.
 @MainActor @Observable
 final class LibraryStore {
     private(set) var fs: LibraryFileSystem
     private(set) var tree: LibraryFolder
-    var selectedFolder: URL { didSet { reloadRecordings() } }
-    var includeSubfolders = true { didSet { reloadRecordings() } }
-    private(set) var recordings: [LibraryRecording] = []
-    /// Every recording in the library (for the folder tree).
+    /// Every recording in the library, newest first.
     private(set) var all: [LibraryRecording] = []
+    /// Recordings directly in each folder (newest first), by standardized folder path.
+    private(set) var byFolder: [String: [LibraryRecording]] = [:]
+    /// Recordings in each folder and its subfolders, by standardized folder path.
+    private(set) var totals: [String: Int] = [:]
+    /// Every folder as (url, display name, depth), for pickers. The root comes first as "Unsorted".
+    private(set) var flatFolders: [(url: URL, name: String, depth: Int)] = []
     var lastError: String?
+
+    @ObservationIgnored private let cache = LibraryMetaCache()
+    /// Bumped by every scan; a background scan only lands if nothing newer started after it.
+    @ObservationIgnored private var generation = 0
 
     init(root: URL) {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let f = LibraryFileSystem(root: root)
         fs = f
-        tree = f.folderTree()
-        selectedFolder = f.root
-        normalizeSelection()
-        reloadRecordings()
-        all = f.recordings(in: f.root, recursive: true)
+        tree = LibraryFolder(url: f.root, children: [], recordingCount: 0)
+        apply(f.scan(cache: cache), force: true)
     }
-
-    /// The library root itself isn't shown; its loose recordings appear as "Unsorted". Start on the
-    /// first folder when there is nothing unsorted.
-    private func normalizeSelection() {
-        if selectedFolder.standardizedFileURL == fs.root.standardizedFileURL, tree.recordingCount == 0, let first = tree.children.first {
-            selectedFolder = first.url
-        }
-    }
-
-    var isRootSelected: Bool { selectedFolder.standardizedFileURL == fs.root.standardizedFileURL }
 
     func setRoot(_ url: URL) {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         fs = LibraryFileSystem(root: url)
-        selectedFolder = fs.root
         refresh()
     }
 
+    /// Rescans now (cheap: unchanged recordings come from the cache).
     func refresh() {
-        tree = fs.folderTree()
-        if !FileManager.default.fileExists(atPath: selectedFolder.path) { selectedFolder = fs.root }
-        normalizeSelection()
-        reloadRecordings()
-        all = fs.recordings(in: fs.root, recursive: true)
+        generation += 1
+        apply(fs.scan(cache: cache))
     }
 
-    private func reloadRecordings() { recordings = fs.recordings(in: selectedFolder, recursive: includeSubfolders && !isRootSelected) }
-
-    /// Every folder as (url, indented display name), for pickers.
-    var flatFolders: [(url: URL, name: String, depth: Int)] {
-        var out: [(URL, String, Int)] = []
-        func walk(_ f: LibraryFolder, _ depth: Int) {
-            out.append((f.url, f.name, depth))
-            f.children.forEach { walk($0, depth + 1) }
+    /// Rescans off the main thread, e.g. when the Library tab opens, so the tab never waits on disk.
+    func refreshInBackground() {
+        generation += 1
+        let g = generation, fs = fs, cache = cache
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { fs.scan(cache: cache) }.value
+            guard g == generation, fs.root == self.fs.root else { return }
+            apply(r)
         }
-        // The root holds loose ("Unsorted") recordings; folders are listed at the top level.
-        out.append((tree.url, "Unsorted", 0))
-        tree.children.forEach { walk($0, 0) }
+    }
+
+    /// Only publishes what changed, so an unchanged rescan doesn't redraw anything.
+    private func apply(_ r: (tree: LibraryFolder, recordings: [LibraryRecording]), force: Bool = false) {
+        if force || r.tree != tree {
+            tree = r.tree
+            var flat: [(URL, String, Int)] = [(r.tree.url, "Unsorted", 0)]
+            var sums: [String: Int] = [:]
+            func walk(_ f: LibraryFolder, _ depth: Int) -> Int {
+                if f.url.standardizedFileURL != r.tree.url.standardizedFileURL { flat.append((f.url, f.name, depth)) }
+                let n = f.recordingCount + f.children.reduce(0) { $0 + walk($1, f.url.standardizedFileURL == r.tree.url.standardizedFileURL ? 0 : depth + 1) }
+                sums[f.url.standardizedFileURL.path] = n
+                return n
+            }
+            _ = walk(r.tree, 0)
+            flatFolders = flat
+            totals = sums
+        }
+        if force || r.recordings != all {
+            all = r.recordings
+            byFolder = Dictionary(grouping: r.recordings) { $0.folder.standardizedFileURL.path }
+        }
+    }
+
+    // MARK: Lookups
+
+    /// Recordings directly in `folder`, newest first.
+    func recordings(in folder: URL) -> [LibraryRecording] { byFolder[folder.standardizedFileURL.path] ?? [] }
+
+    /// Recordings in `folder` and everything inside it.
+    func totalCount(_ folder: URL) -> Int { totals[folder.standardizedFileURL.path] ?? 0 }
+
+    /// The folders (as the tree spells their URLs) that must be open for `url` to show.
+    func ancestors(of url: URL) -> [URL] {
+        let p = url.standardizedFileURL.path
+        var out: [URL] = []
+        var level = tree.children
+        while let f = level.first(where: { p.hasPrefix($0.url.standardizedFileURL.path + "/") }) {
+            out.append(f.url)
+            level = f.children
+        }
+        // Loose recordings live in the root, shown as "Unsorted".
+        if url.deletingLastPathComponent().standardizedFileURL.path == tree.url.standardizedFileURL.path { out.append(tree.url) }
         return out
     }
 
-    func allRecordings() -> [LibraryRecording] { fs.recordings(in: fs.root, recursive: true) }
+    func allRecordings() -> [LibraryRecording] { all }
 
     /// A folder as stored in a model's training data: its path inside the library ("" is the root).
     func folderKey(_ url: URL) -> String? {
@@ -87,13 +122,14 @@ final class LibraryStore {
         refresh()
     }
 
-    func createFolder(_ name: String, in parent: URL) { perform { selectedFolder = try fs.createFolder(named: name, in: parent) } }
-    func rename(_ url: URL, to name: String) {
-        perform {
-            let new = try fs.rename(url, to: name)
-            if selectedFolder == url { selectedFolder = new }
-        }
+    /// Returns the new folder, or nil (with `lastError` set) if it couldn't be made.
+    @discardableResult
+    func createFolder(_ name: String, in parent: URL) -> URL? {
+        var made: URL?
+        perform { made = try fs.createFolder(named: name, in: parent) }
+        return made
     }
+    func rename(_ url: URL, to name: String) { perform { _ = try fs.rename(url, to: name) } }
     func move(_ url: URL, into folder: URL) { perform { _ = try fs.move(url, into: folder) } }
     func trash(_ url: URL) { perform { try fs.trash(url) } }
 

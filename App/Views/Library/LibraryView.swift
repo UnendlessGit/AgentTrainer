@@ -1,4 +1,5 @@
 import ATCore
+import ImageIO
 import SwiftUI
 
 struct LibraryView: View {
@@ -14,6 +15,8 @@ struct LibraryView: View {
     @State private var instructionFor: [URL] = []
     @State private var nameField = ""
     @State private var confirmTrash: [URL] = []
+    /// The search text once typing pauses (what the sidebar is filtered by).
+    @State private var query = ""
 
     private var lib: LibraryStore { app.library }
 
@@ -25,7 +28,7 @@ struct LibraryView: View {
             detail.frame(maxWidth: .infinity, maxHeight: .infinity).riseIn(0.06)
         }
         .onAppear {
-            lib.refresh()
+            lib.refreshInBackground()
             if expanded.isEmpty, let first = lib.tree.children.first { expanded.insert(first.url) }
             if CommandLine.arguments.contains("--open-first-recording"), selection.isEmpty, let r = visibleOrder.first ?? lib.all.first?.url { selection = [r] }
             if CommandLine.arguments.contains("--arm-first-recording"), let r = lib.all.first(where: { selection.contains($0.url) }) { app.replay.arm(r) }
@@ -37,7 +40,10 @@ struct LibraryView: View {
         }
         .alert("New folder", isPresented: Binding(get: { newFolderParent != nil }, set: { if !$0 { newFolderParent = nil } })) {
             TextField("Name", text: $nameField)
-            Button("Create") { if let p = newFolderParent { lib.createFolder(nameField, in: p); expanded.insert(p) }; nameField = "" }
+            Button("Create") {
+                if let p = newFolderParent, let made = lib.createFolder(nameField, in: p) { expanded.formUnion([p, made]) }
+                nameField = ""
+            }
             Button("Cancel", role: .cancel) { nameField = "" }
         }
         .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -69,7 +75,7 @@ struct LibraryView: View {
         .sheet(item: $app.autoLabelTarget) { t in AutoLabelSheet(app: app, target: t) }
         .confirmationDialog(confirmTrash.count == 1 ? "Move to Trash?" : "Move \(confirmTrash.count) items to Trash?",
                             isPresented: Binding(get: { !confirmTrash.isEmpty }, set: { if !$0 { confirmTrash = [] } })) {
-            Button("Move to Trash", role: .destructive) { withAnimation(Theme.spring) { lib.trash(confirmTrash); selection.subtract(confirmTrash) }; confirmTrash = [] }
+            Button("Move to Trash", role: .destructive) { lib.trash(confirmTrash); selection.subtract(confirmTrash); confirmTrash = [] }
         } message: {
             Text(confirmTrash.count == 1 ? "“\(confirmTrash.first?.deletingPathExtension().lastPathComponent ?? "")” will be moved to the Trash. You can restore it from there."
                  : "\(confirmTrash.count) items will be moved to the Trash. You can restore them from there.")
@@ -78,46 +84,91 @@ struct LibraryView: View {
 
     // MARK: Data
 
-    private var searching: Bool { !search.trimmingCharacters(in: .whitespaces).isEmpty }
+    /// One line of the sidebar. The tree is flattened into these so the list stays lazy: only the
+    /// rows on screen are built, however many recordings an open folder holds.
+    private enum Row: Identifiable {
+        case folder(url: URL, name: String, icon: String, count: Int, depth: Int, isFolder: Bool, open: Bool)
+        case recording(LibraryRecording, depth: Int)
+        case empty(URL, depth: Int)
 
-    private func recordings(in folder: URL) -> [LibraryRecording] {
-        lib.all.filter { $0.folder.standardizedFileURL == folder.standardizedFileURL && matches($0) }
+        var id: String {
+            switch self {
+            case .folder(let u, _, _, _, _, _, _): "f:" + u.path
+            case .recording(let r, _): "r:" + r.url.path
+            case .empty(let u, _): "e:" + u.path
+            }
+        }
     }
 
+    private var searching: Bool { !query.isEmpty }
+
     private func matches(_ r: LibraryRecording) -> Bool {
-        !searching || r.meta.name.localizedCaseInsensitiveContains(search) || r.meta.target.displayName.localizedCaseInsensitiveContains(search)
+        r.meta.name.localizedCaseInsensitiveContains(query) || r.meta.target.displayName.localizedCaseInsensitiveContains(query)
     }
 
     private func isOpen(_ url: URL) -> Bool { searching || expanded.contains(url) }
 
-    /// Recordings in the order they appear in the tree (for ⇧-click ranges).
-    private var visibleOrder: [URL] {
-        var out: [URL] = []
-        if isOpen(lib.fs.root) { out += recordings(in: lib.fs.root).map(\.url) }
-        func walk(_ f: LibraryFolder) {
-            guard isOpen(f.url) else { return }
-            out += recordings(in: f.url).map(\.url)
-            f.children.forEach(walk)
+    /// The sidebar's rows. While searching, every folder with a match is open, folders without
+    /// one are hidden, and the counts are the number of matches.
+    private var rows: [Row] {
+        let searching = searching
+        func recs(_ url: URL, all: Bool = false) -> [LibraryRecording] {
+            let a = lib.recordings(in: url)
+            return searching && !all ? a.filter(matches) : a
         }
-        lib.tree.children.forEach(walk)
+        var out: [Row] = []
+        let root = lib.fs.root
+        let rootRecs = recs(root)
+        if !rootRecs.isEmpty || (!searching && lib.tree.recordingCount > 0) {
+            let open = isOpen(root)
+            out.append(.folder(url: root, name: "Unsorted", icon: "tray", count: searching ? rootRecs.count : lib.tree.recordingCount, depth: 0, isFolder: false, open: open))
+            if open { out += rootRecs.map { .recording($0, depth: 0) } }
+        }
+        // A folder whose name matches shows everything in it.
+        func walk(_ f: LibraryFolder, _ depth: Int, all: Bool = false) -> (rows: [Row], count: Int) {
+            let open = isOpen(f.url)
+            // Closed folders (when not searching) don't need their insides worked out.
+            guard open else {
+                return ([.folder(url: f.url, name: f.name, icon: "folder", count: lib.totalCount(f.url), depth: depth, isFolder: true, open: false)], 0)
+            }
+            let all = all || (searching && f.name.localizedCaseInsensitiveContains(query))
+            let own = recs(f.url, all: all)
+            let kids = f.children.map { walk($0, depth + 1, all: all) }
+            let count = searching ? own.count + kids.reduce(0) { $0 + $1.count } : lib.totalCount(f.url)
+            if searching && count == 0 { return ([], 0) }
+            var r: [Row] = [.folder(url: f.url, name: f.name, icon: "folder", count: count, depth: depth, isFolder: true, open: true)]
+            r += own.map { .recording($0, depth: depth) }
+            r += kids.flatMap(\.rows)
+            if !searching && own.isEmpty && f.children.isEmpty { r.append(.empty(f.url, depth: depth)) }
+            return (r, count)
+        }
+        for f in lib.tree.children { out += walk(f, 0).rows }
         return out
+    }
+
+    /// Recordings in the order they appear in the sidebar (for ⇧-click ranges and ⌘A).
+    private var visibleOrder: [URL] {
+        rows.compactMap { if case .recording(let r, _) = $0 { r.url } else { nil } }
     }
 
     private var selected: [LibraryRecording] { lib.all.filter { selection.contains($0.url) } }
 
     private func click(_ url: URL) {
         let flags = NSEvent.modifierFlags
-        withAnimation(Theme.snappy) {
-            if flags.contains(.command) {
-                if selection.contains(url) { selection.remove(url) } else { selection.insert(url) }
-                anchor = url
-            } else if flags.contains(.shift), let a = anchor, let i = visibleOrder.firstIndex(of: a), let j = visibleOrder.firstIndex(of: url) {
-                selection = Set(visibleOrder[min(i, j) ... max(i, j)])
-            } else {
-                selection = [url]
-                anchor = url
-            }
+        if flags.contains(.command) {
+            if selection.contains(url) { selection.remove(url) } else { selection.insert(url) }
+            anchor = url
+        } else if flags.contains(.shift), let a = anchor {
+            let order = visibleOrder
+            if let i = order.firstIndex(of: a), let j = order.firstIndex(of: url) { selection = Set(order[min(i, j) ... max(i, j)]) }
+        } else {
+            selection = [url]
+            anchor = url
         }
+    }
+
+    private func toggle(_ url: URL) {
+        withAnimation(.easeOut(duration: 0.18)) { if expanded.contains(url) { expanded.remove(url) } else { expanded.insert(url) } }
     }
 
     // MARK: Sidebar
@@ -127,39 +178,70 @@ struct LibraryView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
-                    TextField("Search", text: $app.libraryUI.search.animation(Theme.spring)).textFieldStyle(.plain).font(Theme.font(13.5))
-                    if searching {
-                        Button { withAnimation(Theme.spring) { search = "" } } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted) }.buttonStyle(.plain)
+                    TextField("Search", text: $app.libraryUI.search).textFieldStyle(.plain).font(Theme.font(13.5))
+                    if !search.isEmpty {
+                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted) }.buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 12).frame(height: 34)
                 .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                Button { newFolderParent = lib.fs.root } label: { Image(systemName: "folder.badge.plus").font(.system(size: 14)) }
+                Button { nameField = ""; newFolderParent = lib.fs.root } label: { Image(systemName: "folder.badge.plus").font(.system(size: 14)) }
                     .buttonStyle(ATButtonStyle(kind: .secondary, height: 34)).help("New folder")
             }
             .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 10)
+            // Filter once typing pauses, not on every keystroke.
+            .task(id: search) {
+                let q = search.trimmingCharacters(in: .whitespaces)
+                if !q.isEmpty { try? await Task.sleep(for: .milliseconds(120)) }
+                guard !Task.isCancelled else { return }
+                query = q
+            }
+
+            if let e = lib.lastError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warning).font(.system(size: 12))
+                    Text(e).font(Theme.font(12)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button { lib.lastError = nil } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }.buttonStyle(.atQuiet)
+                }
+                .padding(10)
+                .background(Theme.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 16).padding(.bottom, 8)
+            }
 
             ScrollViewReader { proxy in
             ScrollView {
+                let list = rows
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if !recordings(in: lib.fs.root).isEmpty || lib.tree.recordingCount > 0 {
-                        folderRow(url: lib.fs.root, name: "Unsorted", icon: "tray", count: lib.tree.recordingCount, depth: 0, folder: nil)
-                    }
-                    ForEach(lib.tree.children) { f in node(f, depth: 0) }
-                    if lib.tree.children.isEmpty && lib.all.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "film.stack").font(.system(size: 28, weight: .light)).foregroundStyle(Theme.faint)
-                            Text("No recordings yet").font(Theme.font(14, .semibold))
-                            Text("Record something in the Record tab.").font(Theme.font(12.5)).foregroundStyle(Theme.muted)
+                    ForEach(list) { row in
+                        switch row {
+                        case let .folder(url, name, icon, count, depth, isFolder, open):
+                            folderRow(url: url, name: name, icon: icon, count: count, depth: depth, isFolder: isFolder, open: open)
+                        case let .recording(r, depth):
+                            recordingRow(r, depth: depth)
+                        case let .empty(_, depth):
+                            Text("Empty — drag recordings here").font(Theme.font(12)).foregroundStyle(Theme.faint)
+                                .padding(.leading, 34 + CGFloat(depth) * 16).frame(height: 26)
                         }
-                        .frame(maxWidth: .infinity).padding(.top, 60)
+                    }
+                    if list.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: searching ? "magnifyingglass" : "film.stack").font(.system(size: 28, weight: .light)).foregroundStyle(Theme.faint)
+                            Text(searching ? "No results for “\(query)”" : "No recordings yet").font(Theme.font(14, .semibold)).multilineTextAlignment(.center)
+                            Text(searching ? "Search looks at folder names, recording names and apps." : "Record something in the Record tab.").font(Theme.font(12.5)).foregroundStyle(Theme.muted)
+                        }
+                        .frame(maxWidth: .infinity).padding(.top, 60).padding(.horizontal, 20)
                     }
                 }
                 .padding(.horizontal, 10).padding(.bottom, 12)
             }
             .scrollIndicators(.never)
             // Coming back to the tab: bring the selected recording into view.
-            .onAppear { if let u = anchor.flatMap({ selection.contains($0) ? $0 : nil }) ?? visibleOrder.first(where: selection.contains) { proxy.scrollTo(u, anchor: .center) } }
+            .onAppear {
+                if let u = anchor.flatMap({ selection.contains($0) ? $0 : nil }) ?? visibleOrder.first(where: selection.contains) {
+                    proxy.scrollTo("r:" + u.path, anchor: .center)
+                }
+            }
             }
             .focusable()
             .focusEffectDisabled()
@@ -181,58 +263,36 @@ struct LibraryView: View {
         return selection.count > 1 ? "\(selection.count) selected · " + base : base + " · ⌘-click to select several"
     }
 
-    private func node(_ f: LibraryFolder, depth: Int) -> AnyView {
-        AnyView(VStack(alignment: .leading, spacing: 2) {
-            folderRow(url: f.url, name: f.name, icon: "folder", count: f.totalRecordingCount, depth: depth, folder: f)
-            if isOpen(f.url) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(f.children) { c in node(c, depth: depth + 1) }
-                }
-                .transition(.opacity.combined(with: .offset(y: -4)))
+    private func folderRow(url: URL, name: String, icon: String, count: Int, depth: Int, isFolder: Bool, open: Bool) -> some View {
+        Button { toggle(url) } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.muted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                Image(systemName: open && isFolder ? "folder.fill" : icon).font(.system(size: 14)).foregroundStyle(Theme.text2).frame(width: 18)
+                Text(name).font(Theme.font(14, .semibold)).lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(count)").font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted)
             }
-        })
-    }
-
-    private func folderRow(url: URL, name: String, icon: String, count: Int, depth: Int, folder: LibraryFolder?) -> some View {
-        let open = isOpen(url)
-        let recs = recordings(in: url)
-        return VStack(alignment: .leading, spacing: 2) {
-            Button {
-                withAnimation(Theme.spring) { if expanded.contains(url) { expanded.remove(url) } else { expanded.insert(url) } }
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.muted)
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                    Image(systemName: open && icon == "folder" ? "folder.fill" : icon).font(.system(size: 14)).foregroundStyle(Theme.text2).frame(width: 18)
-                    Text(name).font(Theme.font(14, .semibold)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("\(count)").font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted)
-                }
-                .padding(.leading, 10 + CGFloat(depth) * 16).padding(.trailing, 10)
-                .frame(height: 38)
+            .padding(.leading, 10 + CGFloat(depth) * 16).padding(.trailing, 10)
+            .frame(height: 38)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowButtonStyle())
+        .dropDestination(for: URL.self) { urls, _ in
+            lib.move(urls.filter { $0 != url }, into: url)
+            withAnimation(.easeOut(duration: 0.18)) { _ = expanded.insert(url) }
+            return true
+        }
+        .contextMenu {
+            Button("New Folder Inside…") { nameField = ""; newFolderParent = url }
+            if isFolder {
+                Button("Rename…") { nameField = name; renaming = url }
+                Menu("Move To") { moveTargets(for: [url]) }
             }
-            .buttonStyle(RowButtonStyle())
-            .dropDestination(for: URL.self) { urls, _ in
-                withAnimation(Theme.spring) { lib.move(urls.filter { $0 != url }, into: url); expanded.insert(url) }
-                return true
-            }
-            .contextMenu {
-                Button("New Folder Inside…") { newFolderParent = url }
-                if folder != nil {
-                    Button("Rename…") { nameField = name; renaming = url }
-                    Menu("Move To") { moveTargets(for: [url]) }
-                }
-                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                if folder != nil {
-                    Divider()
-                    Button("Move to Trash…", role: .destructive) { confirmTrash = [url] }
-                }
-            }
-            if open {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(recs) { r in recordingRow(r, depth: depth) }
-                }
-                .transition(.opacity.combined(with: .offset(y: -4)))
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            if isFolder {
+                Divider()
+                Button("Move to Trash…", role: .destructive) { confirmTrash = [url] }
             }
         }
     }
@@ -254,13 +314,12 @@ struct LibraryView: View {
                     Image(systemName: app.replay.isActive ? "dot.radiowaves.left.and.right" : "play.circle.fill")
                         .font(.system(size: 13)).foregroundStyle(Theme.live)
                         .help("Armed for replay · \(app.settings.stored.replayHotkey.display)")
-                        .transition(.opacity.combined(with: .scale(scale: 0.6)))
                 }
             }
             .padding(.leading, 34 + CGFloat(depth) * 16).padding(.trailing, 10).padding(.vertical, 6)
+            .contentShape(Rectangle())
         }
         .buttonStyle(RowButtonStyle(selected: on))
-        .id(r.url)
         .draggable(r.url)
         .contextMenu {
             let targets = on ? selected.map(\.url) : [r.url]
@@ -294,7 +353,7 @@ struct LibraryView: View {
     @ViewBuilder
     func moveTargets(for urls: [URL]) -> some View {
         ForEach(lib.flatFolders, id: \.url) { t in
-            Button(String(repeating: "    ", count: t.depth) + t.name) { withAnimation(Theme.spring) { lib.move(urls, into: t.url); expanded.insert(t.url) } }
+            Button(String(repeating: "    ", count: t.depth) + t.name) { lib.move(urls, into: t.url); expanded.formUnion(lib.ancestors(of: t.url) + [t.url]) }
                 .disabled(urls.allSatisfy { u in t.url == u.deletingLastPathComponent().standardizedFileURL || t.url.path.hasPrefix(u.path + "/") || t.url == u })
         }
     }
@@ -315,7 +374,7 @@ struct LibraryView: View {
                 VStack(spacing: 18) {
                     ZStack {
                         ForEach(0 ..< min(3, sel.count), id: \.self) { i in
-                            AsyncThumb(url: sel[i].thumbnail).frame(width: 150, height: 86)
+                            AsyncThumb(url: sel[i].thumbnail, maxPixel: 400).frame(width: 150, height: 86)
                                 .rotationEffect(.degrees(Double(i - 1) * 6))
                                 .offset(x: CGFloat(i - 1) * 26)
                                 .shadow(color: .black.opacity(0.6), radius: 12, y: 6)
@@ -347,34 +406,43 @@ struct LibraryView: View {
     }
 }
 
-extension LibraryFolder {
-    var optionalChildren: [LibraryFolder]? { children.isEmpty ? nil : children }
-}
+/// Recording thumbnails, shrunk to the size they're shown at and kept in memory, so reopening a
+/// folder or scrolling back doesn't decode the 480-px JPEGs again.
+enum ThumbCache {
+    private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.countLimit = 2000; return c }()
 
-struct RecordingRow: View {
-    let recording: LibraryRecording
-    let library: LibraryStore
-    var body: some View {
-        HStack(spacing: 10) {
-            AsyncThumb(url: recording.thumbnail).frame(width: 72, height: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(recording.meta.name).font(Theme.font(13, .medium)).lineLimit(1)
-                Text("\(recording.meta.duration.durationText) · \(recording.meta.target.displayName)").font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
-            }
-            Spacer()
-        }
-        .padding(.vertical, 2)
+    static func cached(_ url: URL, maxPixel: Int) -> NSImage? { cache.object(forKey: key(url, maxPixel)) }
+
+    static func load(_ url: URL, maxPixel: Int) async -> NSImage? {
+        if let hit = cached(url, maxPixel: maxPixel) { return hit }
+        let img = await Task.detached(priority: .utility) { () -> NSImage? in
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceShouldCacheImmediately: true,
+                  ] as CFDictionary) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }.value
+        if let img { cache.setObject(img, forKey: key(url, maxPixel)) }
+        return img
     }
+
+    private static func key(_ url: URL, _ maxPixel: Int) -> NSString { "\(maxPixel)|\(url.path)" as NSString }
 }
 
 struct AsyncThumb: View {
     let url: URL
+    /// Longest side to decode at, in pixels (about twice the shown size).
+    var maxPixel = 160
     @State private var image: NSImage?
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised)
-            if let image {
-                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill).transition(.opacity)
+            // A cached thumbnail shows in the very first frame, with no placeholder flash.
+            if let image = ThumbCache.cached(url, maxPixel: maxPixel) ?? image {
+                Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
             } else {
                 Image(systemName: "film").font(.system(size: 11)).foregroundStyle(Theme.faint)
             }
@@ -382,8 +450,9 @@ struct AsyncThumb: View {
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.white.opacity(0.06)))
         .task(id: url) {
-            let img = await Task.detached { NSImage(contentsOf: url) }.value
-            withAnimation(.easeOut(duration: 0.25)) { image = img }
+            if let hit = ThumbCache.cached(url, maxPixel: maxPixel) { image = hit; return }
+            let img = await ThumbCache.load(url, maxPixel: maxPixel)
+            withAnimation(.easeOut(duration: 0.2)) { image = img }
         }
     }
 }

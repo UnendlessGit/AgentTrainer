@@ -168,7 +168,13 @@ enum UISnapshotter {
         if let j = CommandLine.arguments.firstIndex(of: "--select-recording"), j + 1 < CommandLine.arguments.count {
             let want = URL(fileURLWithPath: CommandLine.arguments[j + 1]).resolvingSymlinksInPath().standardizedFileURL.path
             let hit = app.library.all.first { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == want }?.url
-            app.libraryUI.selection = [hit ?? URL(fileURLWithPath: CommandLine.arguments[j + 1])]
+            let sel = hit ?? URL(fileURLWithPath: CommandLine.arguments[j + 1])
+            app.libraryUI.selection = [sel]
+            app.libraryUI.anchor = sel
+            app.libraryUI.expanded.formUnion(app.library.ancestors(of: sel))
+        }
+        if let j = CommandLine.arguments.firstIndex(of: "--library-search"), j + 1 < CommandLine.arguments.count {
+            app.libraryUI.search = CommandLine.arguments[j + 1]
         }
         if CommandLine.arguments.contains("--training-game") { app.trainingMode = .rl }
         if let j = CommandLine.arguments.firstIndex(of: "--model-section"), j + 1 < CommandLine.arguments.count {

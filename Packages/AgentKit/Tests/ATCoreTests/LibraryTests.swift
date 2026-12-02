@@ -34,6 +34,38 @@ import Testing
         #expect(FileManager.default.fileExists(atPath: renamedFolder.appendingPathComponent("Forest run.atrec").path))
     }
 
+    @Test func cachedScanFollowsMovesAndEdits() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("lib-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lib = LibraryFileSystem(root: root)
+        let cache = LibraryMetaCache()
+        let games = try lib.createFolder(named: "Games", in: root)
+        let a = try makeRecording(root, "A")
+        _ = try makeRecording(games, "B")
+
+        var s = lib.scan(cache: cache)
+        #expect(s.recordings.count == 2 && cache.count == 2)
+        #expect(s.tree.recordingCount == 1 && s.tree.children.first?.recordingCount == 1)
+
+        // A move keeps the file's identity, so the cached meta is reused under the new path.
+        let moved = try lib.move(a, into: games)
+        s = lib.scan(cache: cache)
+        #expect(s.recordings.contains { $0.url.standardizedFileURL == moved.standardizedFileURL })
+        #expect(s.tree.recordingCount == 0 && s.tree.children.first?.recordingCount == 2)
+
+        // A rename rewrites meta.json, so the new name is read rather than served from the cache.
+        let renamed = try lib.rename(moved, to: "Renamed")
+        s = lib.scan(cache: cache)
+        #expect(s.recordings.contains { $0.meta.name == "Renamed" })
+        #expect(!s.recordings.contains { $0.meta.name == "A" })
+
+        // Trashed recordings drop out of the cache.
+        try FileManager.default.removeItem(at: renamed)
+        s = lib.scan(cache: cache)
+        #expect(s.recordings.count == 1 && cache.count == 1)
+    }
+
     @Test func modelDefinitionRoundTrips() throws {
         let m = ModelDefinition.make(.appControl, name: "Desk")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("m-\(UUID()).atmodel")

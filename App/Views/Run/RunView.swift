@@ -308,7 +308,7 @@ struct RecordAICard: View {
                 Text("\(run.savedRecordings) saved · \(last.deletingPathExtension().lastPathComponent)").font(Theme.font(12)).foregroundStyle(Theme.text2).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
                 Button("Show in Library") {
-                    app.library.selectedFolder = last.deletingLastPathComponent()
+                    app.libraryUI.expanded.formUnion(app.library.ancestors(of: last))
                     app.libraryUI.selection = [last]
                     app.libraryUI.anchor = last
                     app.tab = .library
