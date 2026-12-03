@@ -31,8 +31,11 @@ public final class Trainer: @unchecked Sendable {
     private func log(_ s: String) { emit(.log(s)) }
 
     public func run() {
-        // Training can take hours: don't let App Nap or idle sleep slow it down or stop it.
-        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Training an AI model")
+        // Training can take hours: don't let App Nap or idle sleep slow it down or stop it. The
+        // display stays awake too: the idle screen saver locks the screen, and while it is locked
+        // macOS runs this background process ~30% slower (measured: 4.1–4.6 s → 5.9 s per step,
+        // back within one step of unlocking).
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled, .idleDisplaySleepDisabled], reason: "Training an AI model")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         do {
             // MLX errors (e.g. a shape that doesn't fit) become a failed job instead of a crash.

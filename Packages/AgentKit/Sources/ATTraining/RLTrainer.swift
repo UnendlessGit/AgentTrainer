@@ -75,7 +75,8 @@ public final class RLTrainer: @unchecked Sendable {
 
     /// Loads the model, then waits for updates until stopped.
     public func run() {
-        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Reinforcement learning")
+        // Display stays awake as well: a locked screen slows training (see `Trainer.run`).
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled, .idleDisplaySleepDisabled], reason: "Reinforcement learning")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         do {
             try withError { errors in

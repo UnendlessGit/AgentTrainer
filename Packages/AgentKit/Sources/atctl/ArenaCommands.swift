@@ -43,6 +43,12 @@ enum ArenaCommands {
             def.training.totalSteps = steps
             try ModelPackage.write(def, to: modelURL)
         }
+        // --batch N: clips per batch (0 = automatic), for speed measurements.
+        if let batch = o.value("--batch").flatMap(Int.init) {
+            var def = try ModelPackage.read(modelURL)
+            def.training.batchSize = batch
+            try ModelPackage.write(def, to: modelURL)
+        }
         let data = URL(fileURLWithPath: o.value("--data") ?? "arena-data")
         let recs = LibraryFileSystem(root: data).recordings(in: data, recursive: true).map(\.url)
         let split = (recs.count > 1 ? recs.dropFirst() : recs[...], recs.count > 1 ? [recs[0]] : [])

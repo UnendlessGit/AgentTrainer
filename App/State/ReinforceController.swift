@@ -18,7 +18,19 @@ final class ReinforceController {
     private let models: ModelStore
     private let runner: RunController
 
-    private(set) var phase = Phase.idle
+    private(set) var phase = Phase.idle {
+        didSet {
+            // Keeps macOS from App Napping this app while RL runs: a napped app's XPC engine loses
+            // priority and PPO updates run ~2× slower (see `TrainingController.activity`).
+            if phase != .idle, activity == nil {
+                activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Reinforcement learning")
+            } else if phase == .idle, let a = activity {
+                ProcessInfo.processInfo.endActivity(a)
+                activity = nil
+            }
+        }
+    }
+    @ObservationIgnored private var activity: NSObjectProtocol?
     private(set) var modelID: UUID?
     /// What the game's data bar says right now.
     private(set) var env = RLCollector.Status()

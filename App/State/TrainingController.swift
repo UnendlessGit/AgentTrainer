@@ -29,6 +29,10 @@ final class TrainingController {
     var thermal = ProcessInfo.processInfo.thermalState
     private var monitor: Timer?
     private var startedAt: Date?
+    /// Held while a job runs. Without it macOS App Naps this app when its window is hidden or
+    /// covered (playing a game, screen locked), and the XPC engine loses priority with it:
+    /// measured 2.3 s/step with the window visible vs 4.8–5.6 s/step with the app hidden.
+    @ObservationIgnored private var activity: NSObjectProtocol?
 
     init(settings: AppSettings, models: ModelStore, library: LibraryStore) {
         self.settings = settings; self.models = models; self.library = library
@@ -115,6 +119,17 @@ final class TrainingController {
             phase = .failed
             errorMessage = "The training engine stopped unexpectedly. The last checkpoint is kept; you can resume from it."
         }
+        syncActivity()
+    }
+
+    private func syncActivity() {
+        let running = isActive && phase != .paused
+        if running, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Training an AI model")
+        } else if !running, let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
     }
 
     /// `recordings` overrides the model's folders (self-test).
@@ -137,10 +152,12 @@ final class TrainingController {
         phase = .preparing; message = "Starting"
         jobModelID = model.id
         startedAt = Date()
+        syncActivity()
         engine()?.submit(data) { [weak self] id, err in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     if let err { self?.errorMessage = err; self?.phase = nil } else { self?.jobID = id.flatMap { String(data: $0, encoding: .utf8) } }
+                    self?.syncActivity()
                 }
             }
         }
@@ -166,6 +183,7 @@ final class TrainingController {
         case .failed(let m): phase = .failed; errorMessage = m; jobID = nil; models.refresh()
         case .rlReady, .rlUpdate: break
         }
+        syncActivity()
     }
 
     /// Same deterministic split as the engine's command-line path: by recording, never by frame.
