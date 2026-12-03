@@ -11,6 +11,8 @@ final class EngineService: NSObject, EngineServiceProtocol {
     private var trainer: Trainer?
     private var jobID: String?
     private let lock = NSLock()
+    /// Unanswered `holdPriority` requests; answered when the job ends (see the protocol).
+    private var priorityHolds: [() -> Void] = []
 
     init(connection: NSXPCConnection) {
         self.connection = connection
@@ -18,6 +20,18 @@ final class EngineService: NSObject, EngineServiceProtocol {
 
     private var client: EngineClientProtocol? {
         connection?.remoteObjectProxyWithErrorHandler { _ in } as? EngineClientProtocol
+    }
+
+    func holdPriority(reply: @escaping () -> Void) {
+        lock.lock()
+        guard trainer != nil || rlTrainer != nil else { lock.unlock(); reply(); return }
+        priorityHolds.append(reply)
+        lock.unlock()
+    }
+
+    /// Call with `lock` held, after the job is cleared.
+    private func releasePriorityHoldsLocked() -> [() -> Void] {
+        let r = priorityHolds; priorityHolds = []; return r
     }
 
     func ping(reply: @escaping (String) -> Void) {
@@ -49,7 +63,9 @@ final class EngineService: NSObject, EngineServiceProtocol {
             self?.lock.lock()
             self?.rlTrainer = nil
             self?.jobID = nil
+            let holds = self?.releasePriorityHoldsLocked() ?? []
             self?.lock.unlock()
+            holds.forEach { $0() }
         }
         thread.qualityOfService = .userInitiated
         thread.stackSize = 16 << 20
@@ -73,7 +89,9 @@ final class EngineService: NSObject, EngineServiceProtocol {
             self?.lock.lock()
             self?.trainer = nil
             self?.jobID = nil
+            let holds = self?.releasePriorityHoldsLocked() ?? []
             self?.lock.unlock()
+            holds.forEach { $0() }
         }
         thread.qualityOfService = .userInitiated
         thread.stackSize = 16 << 20

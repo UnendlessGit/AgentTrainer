@@ -6,6 +6,11 @@ import Foundation
     func ping(reply: @escaping (String) -> Void)
     func submit(_ request: Data, reply: @escaping (Data?, String?) -> Void)
     func control(_ jobID: String, command: String, reply: @escaping (Bool) -> Void)
+    /// Answered only when the running job ends (at once if none runs). macOS runs an XPC service
+    /// at full priority only while it holds an unanswered request from its app; between requests
+    /// it is throttled to background priority (all threads at priority 4, ~2× slower training).
+    /// The app sends this right after `submit` so the engine stays at the app's priority.
+    func holdPriority(reply: @escaping () -> Void)
 }
 
 /// Interface the app exports back to the engine so jobs can stream progress events.

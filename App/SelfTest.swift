@@ -153,6 +153,10 @@ enum EngineTrainSelfTest {
         if i + 3 < CommandLine.arguments.count, let d = try? ModelPackage.read(URL(fileURLWithPath: CommandLine.arguments[i + 3])) {
             def = d; def.id = UUID(); def.name = "selftest"; def.architectureLocked = false; def.trainedSteps = 0; def.activeCheckpoint = nil
             def.training.totalSteps = 25; def.training.validateEverySteps = 1000
+            // --selftest-steps N: a longer run (speed over time, engine priority).
+            if let j = CommandLine.arguments.firstIndex(of: "--selftest-steps"), j + 1 < CommandLine.arguments.count, let n = Int(CommandLine.arguments[j + 1]) {
+                def.training.totalSteps = n
+            }
             report.append("using the definition of \(d.name)")
         }
         let modelURL = out.appendingPathComponent("selftest.atmodel")
@@ -163,7 +167,7 @@ enum EngineTrainSelfTest {
         app.training.start(model: entry, recordings: Array(recs.prefix(3)))
         let t0 = Date()
         var pausedOnce = false
-        while Date().timeIntervalSince(t0) < 600 {
+        while Date().timeIntervalSince(t0) < 600 + 6 * Double(def.training.totalSteps) {
             try? await Task.sleep(for: .seconds(1))
             if let p = app.training.phase, [.finished, .failed, .stopped].contains(p) { break }
             // Exercise pause/resume over XPC once training is under way.

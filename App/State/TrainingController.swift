@@ -122,6 +122,13 @@ final class TrainingController {
         syncActivity()
     }
 
+    /// Keeps the engine at this app's priority until the job ends (see
+    /// `EngineServiceProtocol.holdPriority`): without an open request macOS throttled it to
+    /// background priority a few minutes into a run, ~2× slower.
+    private func holdEnginePriority() {
+        engine()?.holdPriority {}
+    }
+
     private func syncActivity() {
         let running = isActive && phase != .paused
         if running, activity == nil {
@@ -156,7 +163,10 @@ final class TrainingController {
         engine()?.submit(data) { [weak self] id, err in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    if let err { self?.errorMessage = err; self?.phase = nil } else { self?.jobID = id.flatMap { String(data: $0, encoding: .utf8) } }
+                    if let err { self?.errorMessage = err; self?.phase = nil } else {
+                        self?.jobID = id.flatMap { String(data: $0, encoding: .utf8) }
+                        self?.holdEnginePriority()
+                    }
                     self?.syncActivity()
                 }
             }

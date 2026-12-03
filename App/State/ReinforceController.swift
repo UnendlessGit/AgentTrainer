@@ -128,7 +128,12 @@ final class ReinforceController {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if let err { self.fail(err) } else { self.jobID = id.flatMap { String(data: $0, encoding: .utf8) } }
+                    if let err { self.fail(err) } else {
+                        self.jobID = id.flatMap { String(data: $0, encoding: .utf8) }
+                        // Keeps the engine at full priority until the job ends
+                        // (see `EngineServiceProtocol.holdPriority`).
+                        self.engine()?.holdPriority {}
+                    }
                 }
             }
         }
