@@ -2,10 +2,14 @@ import ATCore
 import ATModel
 import MLX
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ModelsView: View {
     @Bindable var app: AppModel
     @State private var showingNew = false
+    @State private var duplicating: ModelEntry?
+    /// The model being dragged to a new place in the list.
+    @State private var dragging: UUID?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -29,6 +33,10 @@ struct ModelsView: View {
         }
         .sheet(isPresented: $showingNew) { NewModelSheet(app: app) }
         .onAppear { if app.selectedModelID == nil { app.selectedModelID = app.models.models.first?.id } }
+        .duplicateModelDialog(app: app, request: $duplicating)
+        .alert(app.models.lastError ?? "", isPresented: Binding(get: { app.models.lastError != nil }, set: { if !$0 { app.models.lastError = nil } })) {
+            Button("OK", role: .cancel) {}
+        }
     }
 
     private var modelList: some View {
@@ -53,14 +61,21 @@ struct ModelsView: View {
                         }
                         .buttonStyle(RowButtonStyle(selected: on, radius: 12))
                         .contextMenu {
-                            Button("Duplicate") { app.selectedModelID = app.models.duplicate(m)?.id }
+                            Button("Duplicate") { DuplicateModel.start(m, app: app, ask: $duplicating) }
                             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([m.url]) }
                             Divider()
                             Button("Move to Trash", role: .destructive) { app.models.trash(m) }
                         }
+                        .onDrag {
+                            dragging = m.id
+                            return NSItemProvider(object: m.id.uuidString as NSString)
+                        }
+                        .onDrop(of: [.text], delegate: ModelRowDrop(target: m.id, dragging: $dragging, store: app.models))
                     }
                 }
                 .padding(10)
+                // Dropping outside a row (or cancelling) ends the drag too.
+                .onDrop(of: [.text], isTargeted: nil) { _ in dragging = nil; return true }
             }
             .scrollIndicators(.never)
             Rectangle().fill(Theme.hairline).frame(height: 1)
@@ -142,6 +157,7 @@ struct ModelEditor: View {
     @State private var bench: String?
     @State private var benchmarking = false
     @State private var confirmReset = false
+    @State private var duplicating: ModelEntry?
 
     init(app: AppModel, entry: ModelEntry) {
         self.app = app
@@ -183,6 +199,7 @@ struct ModelEditor: View {
         } message: {
             Text("Everything it learned (\(def.trainedSteps) steps, \(entry.checkpoints.count) checkpoint\(entry.checkpoints.count == 1 ? "" : "s")) goes to the Trash, and every setting becomes editable again. Its settings and training folders stay.")
         }
+        .duplicateModelDialog(app: app, request: $duplicating)
     }
 
     private var header: some View {
@@ -201,7 +218,7 @@ struct ModelEditor: View {
                 .buttonStyle(.atSmall)
                 .disabled(!canReset)
                 .help(resetHelp)
-            Button("Duplicate") { app.selectedModelID = app.models.duplicate(entry)?.id }.buttonStyle(.atSmall)
+            Button("Duplicate") { DuplicateModel.start(entry, app: app, ask: $duplicating) }.buttonStyle(.atSmall)
             Button { app.selectedModelID = entry.id; app.tab = .training } label: { Label("Train", systemImage: "play.fill") }.buttonStyle(.atSmallPrimary)
         }
     }
@@ -230,7 +247,7 @@ struct ModelEditor: View {
             if locked {
                 HStack(spacing: 10) {
                     Image(systemName: "lock.fill")
-                    Text("Network, vision, memory and actions are fixed once training starts. Reset Brain (or duplicate the model) to change them.")
+                    Text("Network, vision, memory and actions are fixed once training starts. Reset Brain to change them (a duplicate keeps the brain, so it stays fixed too).")
                 }
                 .font(Theme.font(13)).foregroundStyle(Theme.warning)
                 .padding(.horizontal, 16).padding(.vertical, 12)
@@ -650,4 +667,51 @@ struct TrainingPanels: View {
 struct TrainingSettingsSection: View {
     @Binding var training: TrainingHyperparameters
     var body: some View { TrainingPanels(training: $training) }
+}
+
+/// Duplicate: an exact copy of a model under a new name. When it has older autosaved checkpoints,
+/// asks whether to bring those too (the brain, history and settings always come along).
+@MainActor
+enum DuplicateModel {
+    static func start(_ e: ModelEntry, app: AppModel, ask: Binding<ModelEntry?>) {
+        if app.models.extraAutosaves(e).isEmpty { run(e, all: false, app: app) } else { ask.wrappedValue = e }
+    }
+
+    static func run(_ e: ModelEntry, all: Bool, app: AppModel) {
+        Task { if let copy = await app.models.duplicate(e, allCheckpoints: all) { app.selectedModelID = copy.id } }
+    }
+}
+
+extension View {
+    func duplicateModelDialog(app: AppModel, request: Binding<ModelEntry?>) -> some View {
+        let extra = request.wrappedValue.map { app.models.extraAutosaves($0).count } ?? 0
+        return confirmationDialog("Duplicate \(request.wrappedValue?.definition.name ?? "model")?",
+                                  isPresented: Binding(get: { request.wrappedValue != nil }, set: { if !$0 { request.wrappedValue = nil } }),
+                                  titleVisibility: .visible, presenting: request.wrappedValue) { e in
+            Button("Duplicate") { DuplicateModel.run(e, all: false, app: app) }
+            Button("Duplicate with All \(extra) Autosaves") { DuplicateModel.run(e, all: true, app: app) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The copy is the same model under a new name: same brain, training history, RL progress and settings, and training continues from the same point. Also copy the \(extra) older autosaved checkpoint\(extra == 1 ? "" : "s"), to go back to an earlier step later?")
+        }
+    }
+}
+
+/// Drag to reorder: the dragged model moves into a row's place as it passes over it.
+struct ModelRowDrop: DropDelegate {
+    let target: UUID
+    @Binding var dragging: UUID?
+    let store: ModelStore
+
+    func dropEntered(info: DropInfo) {
+        guard let d = dragging, d != target else { return }
+        withAnimation(Theme.snappy) { store.move(d, to: target) }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
+    }
 }

@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await MultiViewSelfTest.runIfRequested()
             await WindowWatchSelfTest.runIfRequested(app: app)
             await InsideSelfTest.runIfRequested(app: app)
+            await DuplicateSelfTest.runIfRequested()
         }
     }
 

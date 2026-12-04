@@ -26,9 +26,39 @@ final class ModelStore {
 
     func refresh() {
         let items = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        models = items.filter { $0.pathExtension == ModelPackage.fileExtension }.compactMap { u in
+        let found = items.filter { $0.pathExtension == ModelPackage.fileExtension }.compactMap { u in
             (try? ModelPackage.read(u)).map { ModelEntry(url: u, definition: $0, checkpoints: ModelPackage.checkpointNames(u)) }
-        }.sorted { $0.definition.createdAt > $1.definition.createdAt }
+        }
+        let saved = loadOrder()
+        models = Self.ordered(found, saved: saved)
+        if models.map(\.id) != saved { saveOrder() }
+    }
+
+    /// The list order: models the saved order doesn't have yet (new, duplicated or copied in)
+    /// on top, newest first, then the rest in the saved order (the user's drag order).
+    static func ordered(_ found: [ModelEntry], saved: [UUID]) -> [ModelEntry] {
+        let rank = Dictionary(saved.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        let fresh = found.filter { rank[$0.id] == nil }.sorted { $0.definition.createdAt > $1.definition.createdAt }
+        let known = found.filter { rank[$0.id] != nil }.sorted { rank[$0.id]! < rank[$1.id]! }
+        return fresh + known
+    }
+
+    /// Moves a model to where `target` is (dragging in the list) and saves the order.
+    func move(_ id: UUID, to target: UUID) {
+        guard id != target, let from = models.firstIndex(where: { $0.id == id }), let to = models.firstIndex(where: { $0.id == target }) else { return }
+        models.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+        saveOrder()
+    }
+
+    /// Kept in the Models folder, so the order goes with the folder.
+    private var orderURL: URL { root.appendingPathComponent(".model-order.json") }
+
+    private func loadOrder() -> [UUID] {
+        (try? Data(contentsOf: orderURL)).flatMap { try? JSONDecoder().decode([UUID].self, from: $0) } ?? []
+    }
+
+    private func saveOrder() {
+        try? JSONEncoder().encode(models.map(\.id)).write(to: orderURL, options: .atomic)
     }
 
     func entry(_ id: UUID?) -> ModelEntry? { models.first { $0.id == id } }
@@ -74,10 +104,53 @@ final class ModelStore {
         save(d)
     }
 
-    func duplicate(_ e: ModelEntry) -> ModelEntry? {
-        var d = e.definition
-        d.id = UUID(); d.name += " copy"; d.createdAt = Date(); d.architectureLocked = false; d.trainedSteps = 0; d.activeCheckpoint = nil; d.lastTrainedAt = nil
-        return create(d)
+    /// Autosaved `step-…` checkpoints a brain-only duplicate leaves out: all but the newest (where
+    /// training resumes) and the one Run uses.
+    func extraAutosaves(_ e: ModelEntry) -> [String] {
+        // From disk: training may have saved checkpoints since the list was read.
+        let active = (try? ModelPackage.read(e.url))?.activeCheckpoint ?? e.definition.activeCheckpoint
+        let steps = ModelPackage.checkpointNames(e.url).filter { $0.hasPrefix("step-") }
+        return steps.filter { $0 != steps.last && $0 != active }
+    }
+
+    /// An exact copy under a new name: the brain (every named checkpoint, the one Run uses and the
+    /// newest autosave, which holds the optimizer that training resumes from), the training log
+    /// and metrics, RL progress and every setting. `allCheckpoints` also copies the older
+    /// autosaves. Files are cloned on APFS, so the copy is quick and takes no extra space until
+    /// either model trains on.
+    func duplicate(_ e: ModelEntry, allCheckpoints: Bool) async -> ModelEntry? {
+        let name = ((try? ModelPackage.read(e.url))?.name ?? e.definition.name) + " copy"
+        let dst = uniqueURL(name)
+        let skip = allCheckpoints ? [] : extraAutosaves(e)
+        let src = e.url
+        var def = (try? ModelPackage.read(e.url)) ?? e.definition
+        def.id = UUID(); def.name = name
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let tmp = dst.deletingLastPathComponent().appendingPathComponent(".duplicating-\(UUID().uuidString)")
+            do {
+                try fm.copyItem(at: src, to: tmp)
+                let ck = tmp.appendingPathComponent(ModelPackage.checkpoints)
+                for n in (try? fm.contentsOfDirectory(atPath: ck.path)) ?? [] where n.hasPrefix(".") || skip.contains(n) {
+                    try fm.removeItem(at: ck.appendingPathComponent(n))   // half-written checkpoints and left-out autosaves
+                }
+                try ModelPackage.write(def, to: tmp)
+                try fm.moveItem(at: tmp, to: dst)
+                return .success(())
+            } catch {
+                try? fm.removeItem(at: tmp)
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            lastError = nil
+            refresh()
+            return entry(def.id)
+        case .failure(let error):
+            lastError = "Couldn't duplicate \(e.definition.name): \(error.localizedDescription)"
+            return nil
+        }
     }
 
     /// Forgets everything the model learned: its checkpoints, training log and metrics go to the

@@ -358,3 +358,60 @@ enum RLSelfTest {
         report.append(eps.isEmpty ? "FAIL: no episodes" : "DONE")
     }
 }
+
+/// `--selftest-duplicate <models dir> <dir>`: duplicates every model in a scratch models folder
+/// (brain only, then with all autosaves) and checks each copy matches its original byte for byte
+/// except the id and name in model.json and the left-out autosaves. Writes duplicate-report.txt.
+@MainActor
+enum DuplicateSelfTest {
+    static func runIfRequested() async {
+        guard let i = CommandLine.arguments.firstIndex(of: "--selftest-duplicate"), i + 2 < CommandLine.arguments.count else { return }
+        let root = URL(fileURLWithPath: CommandLine.arguments[i + 1]), out = URL(fileURLWithPath: CommandLine.arguments[i + 2])
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var report: [String] = []
+        defer {
+            try? report.joined(separator: "\n").write(to: out.appendingPathComponent("duplicate-report.txt"), atomically: true, encoding: .utf8)
+            NSApp.terminate(nil)
+        }
+        let store = ModelStore(root: root)
+        for original in store.models where !original.definition.name.hasSuffix(" copy") {
+            for all in [false, true] {
+                let skipped = all ? [] : store.extraAutosaves(original)
+                guard let copy = await store.duplicate(original, allCheckpoints: all) else { report.append("FAIL \(original.definition.name): \(store.lastError ?? "?")"); continue }
+                var a = original.definition, b = copy.definition
+                let sameDef = b.name == a.name + " copy" && b.id != a.id && { a.id = b.id; a.name = b.name; return a == b }()
+                let files = Self.files(original.url).filter { f in !skipped.contains { f.hasPrefix("checkpoints/\($0)/") } && f != ModelPackage.definition }
+                let copied = Self.files(copy.url).filter { $0 != ModelPackage.definition }
+                let mismatched = files.filter { f in
+                    FileManager.default.contentsEqual(atPath: original.url.appendingPathComponent(f).path, andPath: copy.url.appendingPathComponent(f).path) == false
+                }
+                let onTop = store.models.first?.id == copy.id
+                let ok = sameDef && Set(files) == Set(copied) && mismatched.isEmpty && onTop
+                report.append("\(ok ? "PASS" : "FAIL") on top: \(onTop), \(original.definition.name) \(all ? "with all autosaves" : "brain only"): checkpoints \(original.checkpoints) -> \(copy.checkpoints), \(copied.count) files identical, definition same except id/name: \(sameDef)\(mismatched.isEmpty ? "" : ", differ: \(mismatched)")\(Set(files) == Set(copied) ? "" : ", file sets differ")")
+                try? FileManager.default.removeItem(at: copy.url); store.refresh()
+            }
+        }
+        // Dragging: move the last model to the top, then the second to the bottom; a fresh store
+        // (the next launch) must read the same order back.
+        if store.models.count >= 2 {
+            let before = store.models.map(\.definition.name)
+            store.move(store.models.last!.id, to: store.models.first!.id)
+            store.move(store.models[1].id, to: store.models.last!.id)
+            let after = store.models.map(\.definition.name)
+            let reread = ModelStore(root: root).models.map(\.definition.name)
+            let expected = { var a = before; a.insert(a.removeLast(), at: 0); a.append(a.remove(at: 1)); return a }()
+            report.append("\(after == expected && reread == after ? "PASS" : "FAIL") move: \(before) -> \(after), next launch reads \(reread)")
+        }
+    }
+
+    private static func files(_ root: URL) -> [String] {
+        let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey])
+        var r: [String] = []
+        while let u = e?.nextObject() as? URL {
+            if (try? u.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                r.append(String(u.path.dropFirst(root.path.count + 1)))
+            }
+        }
+        return r.sorted()
+    }
+}
