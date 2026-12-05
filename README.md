@@ -1,5 +1,7 @@
 # AgentTrainer website
 
+**Live:** <https://unendlessgit.github.io/AgentTrainer/>
+
 One minimal landing page for the AgentTrainer macOS app: the hero — **Record. Train. Run.**, a
 **Download for macOS** button pointing at the latest DMG, and the app's Training-tab
 screenshot — in the app's own OLED design system (true black, hairline panels, white
@@ -25,10 +27,12 @@ python3 -m http.server 8123
 
 (Opening `index.html` straight from Finder also works.)
 
-## GitHub Pages later
+## GitHub Pages
 
-Everything is relative, so the folder can be served from any path: drop it in a repo's
-`docs/` or push it to a `gh-pages` branch and set Pages to that branch. No build step.
+Live at <https://unendlessgit.github.io/AgentTrainer/>, served from the `gh-pages` branch of
+`UnendlessGit/AgentTrainer` — this folder *is* that branch. Update it by editing, `git commit`,
+`git push`. Everything is relative, so the same folder also serves from any path (Finder
+preview included). No build step.
 
 ## Screenshot
 
