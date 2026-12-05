@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<meta name="color-scheme" content="dark" />
+	<title>AgentTrainer user guide</title>
+	<link rel="icon" type="image/png" href="../img/icon-128.png" />
+	<link rel="stylesheet" href="../styles.css" />
+</head>
+<body>
+
+	<header class="topbar">
+		<div class="topbar-inner">
+			<a class="brand" href="../">
+				<img src="../img/icon-128.png" alt="" width="22" height="22" />
+				<span>AgentTrainer</span>
+			</a>
+			<div class="topbar-status">
+				<a class="topbar-link" href="index.html" aria-current="page">Docs</a>
+				<a class="topbar-link" href="https://github.com/UnendlessGit/AgentTrainer/releases">Downloads</a>
+				<a class="topbar-link" href="../agenttrainer-rl.skill">Get Skill</a>
+			</div>
+		</div>
+	</header>
+
+	<div class="docs-layout">
+		<aside class="docs-side">
+			<nav aria-label="Docs">
+				<a href="index.html" aria-current="page">User guide</a>
+				<a href="install.html">Install</a>
+				<a href="record.html">Record &amp; Library</a>
+				<a href="training.html">Models &amp; Training</a>
+				<a href="run.html">Run</a>
+				<a href="skill.html">The RL skill</a>
+			</nav>
+		</aside>
+
+		<main class="docs-main">
+			<h1>AgentTrainer user guide</h1>
+			<p>
+				AgentTrainer records you playing a game or using an app, trains a small agent on
+				those recordings locally on your Mac's GPU, and lets the agent take the controls in
+				real time. Everything — capture, training, inference — happens on your machine.
+			</p>
+
+			<h2>How AgentTrainer works</h2>
+			<ul>
+				<li><strong>Recordings</strong> are frames plus the inputs that produced them: keys, buttons, mouse movement and scrolling, captured with ScreenCaptureKit.</li>
+				<li><strong>Library</strong> is plain folders on disk. Recordings live in them; the inspector shows video, an input timeline, timed instructions and ranges to leave out of training.</li>
+				<li><strong>Models</strong> are Pixel2Play-style networks re-implemented in MLX, from Tiny 5M up to pretrained Pixel2Play 150M/300M.</li>
+				<li><strong>Training</strong> runs on your GPU with live loss and validation charts, checkpoints and early stopping.</li>
+				<li><strong>Run</strong> hands the controls to the agent; touching the keyboard takes them back.</li>
+			</ul>
+
+			<h2>Quickstart</h2>
+			<ol>
+				<li><a href="install.html">Install</a> the app and grant the three macOS permissions.</li>
+				<li>In the <strong>Record</strong> tab, pick a window or display and record yourself playing.</li>
+				<li>In the <strong>Training</strong> tab, pick recordings, choose a model preset and train.</li>
+				<li>In the <strong>Run</strong> tab, pick the trained model and let it play — then take over whenever you like.</li>
+			</ol>
+
+			<h2>Documentation index</h2>
+			<ul>
+				<li><a href="install.html">Install</a> — the DMG, permissions, and why updates keep your grants.</li>
+				<li><a href="record.html">Record &amp; Library</a> — capture settings, the hidden HUD, folders, instructions and ranges.</li>
+				<li><a href="training.html">Models &amp; Training</a> — presets, the knobs that matter, checkpoints, behaviour vs RL.</li>
+				<li><a href="run.html">Run</a> — letting the agent play, taking the controls back, recording corrections.</li>
+				<li><a href="skill.html">The RL skill</a> — the package that turns any game into an RL Training environment.</li>
+			</ul>
+
+			<p class="docs-next"><a href="install.html">Next: Install →</a></p>
+		</main>
+	</div>
+
+</body>
+</html>

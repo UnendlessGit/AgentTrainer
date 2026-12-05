@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<meta name="color-scheme" content="dark" />
+	<title>The RL skill — AgentTrainer docs</title>
+	<link rel="icon" type="image/png" href="../img/icon-128.png" />
+	<link rel="stylesheet" href="../styles.css" />
+</head>
+<body>
+
+	<header class="topbar">
+		<div class="topbar-inner">
+			<a class="brand" href="../">
+				<img src="../img/icon-128.png" alt="" width="22" height="22" />
+				<span>AgentTrainer</span>
+			</a>
+			<div class="topbar-status">
+				<a class="topbar-link" href="index.html">Docs</a>
+				<a class="topbar-link" href="https://github.com/UnendlessGit/AgentTrainer/releases">Downloads</a>
+				<a class="topbar-link" href="../agenttrainer-rl.skill">Get Skill</a>
+			</div>
+		</div>
+	</header>
+
+	<div class="docs-layout">
+		<aside class="docs-side">
+			<nav aria-label="Docs">
+				<a href="index.html">User guide</a>
+				<a href="install.html">Install</a>
+				<a href="record.html">Record &amp; Library</a>
+				<a href="training.html">Models &amp; Training</a>
+				<a href="run.html">Run</a>
+				<a href="skill.html" aria-current="page">The RL skill</a>
+			</nav>
+		</aside>
+
+		<main class="docs-main">
+			<h1>The RL skill</h1>
+			<p>
+				<code>agenttrainer-rl.skill</code> is a package for your coding agent — Claude Code,
+				OpenCode, or anything else that reads skills. Hand it a plain description of what
+				the game AI should want, and the skill designs the rewards, writes them into your
+				game in that game's engine, proves AgentTrainer can read them, and tells you how to
+				train. <a href="../agenttrainer-rl.skill">Get Skill</a> downloads it; the app also
+				ships it under Settings › AI Skill.
+			</p>
+
+			<h2>How RL training works</h2>
+			<p>
+				In <strong>RL Training</strong> the agent learns from rewards (PPO) instead of
+				demonstrations. Everything it needs comes from the game itself, through a black and
+				white <strong>data bar</strong> drawn along the bottom of the game's screen: the
+				episode state, the running reward total, the time left, and a few extra inputs.
+				AgentTrainer presses <strong>F8</strong> when it is ready for the next episode and
+				blacks the bar out before the model sees the picture. The game decides all reward
+				logic; AgentTrainer never needs changes.
+			</p>
+
+			<h2>What the skill does</h2>
+			<ol>
+				<li>Turns your words into a spec: goal, rewards, penalties, episode ends, time limit, resets, and what the AI controls.</li>
+				<li>Writes the data bar and reward logic into your game — Roblox, web, Unity, Unreal, Godot, anything.</li>
+				<li>Checks the bar decodes from a screenshot, so the model really can read it.</li>
+				<li>Hands you the AgentTrainer settings to train with.</li>
+			</ol>
+
+			<p class="docs-next"><a href="index.html">Back to the user guide →</a></p>
+		</main>
+	</div>
+
+</body>
+</html>
