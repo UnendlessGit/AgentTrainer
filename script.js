@@ -29,8 +29,7 @@
 			if (hrefs[i] && dmg) hrefs[i].href = dmg.browser_download_url;
 		}
 
-		document.getElementById("downloadFine").textContent =
-			latest.tag_name + " · free DMG · signed · keeps its permissions across updates";
+		document.getElementById("downloadVer").textContent = latest.tag_name;
 	}
 
 	function loadRelease() {
