@@ -11,7 +11,7 @@ primary button, pulsing status dot, spring rise-in; see `Theme.swift` in the app
 
 | File | What it is |
 |---|---|
-| `index.html` | The whole page: title bar (brand + Docs / Get Skill), hero, one-line footer. |
+| `index.html` | The whole page: title bar (brand + Get Skill), hero, one-line footer. |
 | `styles.css` | The design system in CSS (colours, buttons, window frame, motion, responsive). |
 | `script.js` | Fetches the latest release from the GitHub API so the Download button and version line always point at the current DMG (offline fallback included), plus the rise-in reveal. |
 | `agenttrainer-rl.skill` | The RL skill package — zip of the app repo's `skills/agenttrainer-rl/` (same packaging as `scripts/package-skill.sh`). The top-bar **Get Skill** link downloads it. |
