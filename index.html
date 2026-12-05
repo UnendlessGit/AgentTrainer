@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<meta name="color-scheme" content="dark" />
+	<meta name="theme-color" content="#000000" />
+
+	<title>AgentTrainer — record, train and run your own game agents on your Mac</title>
+	<meta name="description" content="A native macOS app that records you playing a game or using an app, trains a Pixel2Play-style agent on those recordings locally on Apple Silicon, and runs it in real time. Everything on your Mac." />
+	<meta name="title" content="AgentTrainer" />
+	<meta property="og:type" content="website" />
+	<meta property="og:title" content="AgentTrainer" />
+	<meta property="og:description" content="Record yourself playing. Train your own agent on your Mac. Run it live." />
+	<meta property="og:image" content="img/training.png" />
+	<meta name="twitter:card" content="summary_large_image" />
+
+	<link rel="icon" type="image/png" href="img/icon-128.png" />
+	<link rel="apple-touch-icon" href="img/icon.png" />
+	<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+	<!-- The app's own title bar, recreated: brand on the left, download on the right -->
+	<header class="topbar">
+		<div class="topbar-inner">
+			<a class="brand" href="#top">
+				<img src="img/icon-128.png" alt="" width="22" height="22" />
+				<span>AgentTrainer</span>
+			</a>
+			<div class="topbar-status">
+				<a class="topbar-link" href="https://github.com/UnendlessGit/AgentTrainer">Docs</a>
+				<a class="topbar-link" href="https://github.com/UnendlessGit/AgentTrainer/releases">Downloads</a>
+				<a class="topbar-link" href="agenttrainer-rl.skill">Get Skill</a>
+			</div>
+		</div>
+	</header>
+
+	<main id="top">
+		<section class="hero" id="hero">
+
+			<div class="hero-copy rise">
+				<h1>Record. Train. <em>Run.</em></h1>
+				<div class="hero-cta">
+					<a class="btn btn-primary btn-large" id="downloadHero" href="#hero">
+						<svg width="15" height="18" viewBox="0 0 16 19" fill="currentColor" aria-hidden="true"><path d="M13.06 10.13c-.02-1.83 1.5-2.7 1.56-2.75-.85-1.24-2.18-1.41-2.65-1.43-1.13-.12-2.2.66-2.78.66-.57 0-1.45-.64-2.39-.62-1.23.02-2.36.71-3 1.8-1.27 2.21-.33 5.48.92 7.28.61.88 1.33 1.87 2.28 1.83.91-.04 1.26-.59 2.36-.59 1.1 0 1.41.59 2.38.57.98-.02 1.61-.9 2.21-1.78.7-1.02.98-2.01 1-2.06-.03-.01-1.9-.73-1.92-2.9zM11.24 4.6c.5-.61.85-1.46.75-2.3-.73.03-1.6.48-2.12 1.1-.47.55-.87 1.41-.76 2.24.8.06 1.63-.41 2.13-1.04z"/></svg>
+						<span>Download for macOS</span>
+					</a>
+				</div>
+				<p class="hero-links">
+					<a href="https://github.com/UnendlessGit/AgentTrainer">
+						Source code<svg class="ext" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3.5 8.5 8.5 3.5M4.6 3.5h3.9v3.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+					</a>
+				</p>
+				<p class="hero-fine" id="downloadFine">Free DMG · signed · keeps its permissions across updates</p>
+			</div>
+
+			<div class="window rise" data-delay="0.12" aria-label="A screenshot of the AgentTrainer Training tab">
+				<img src="img/training.png" alt="The Training tab: a Freerunner agent mid-training — steps completed, frames per second, training and held-out loss curves, saved checkpoints and validation scores, all on your Mac's GPU." />
+			</div>
+		</section>
+	</main>
+
+	<footer class="footer">
+		<p>AgentTrainer · made by <a href="https://github.com/UnendlessGit">Unendless</a> · <a href="https://github.com/UnendlessGit/AgentTrainer">source on GitHub</a></p>
+	</footer>
+
+	<script src="script.js"></script>
+</body>
+</html>
