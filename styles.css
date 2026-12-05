@@ -8,6 +8,7 @@
 	--text: #f5f5f7;
 	--text2: #c7c7cc;
 	--muted: #8e8e93;
+	--faint: #636366;
 	--live: #30d158;
 	--spring: cubic-bezier(0.3, 1.16, 0.44, 1); /* ~ response 0.42, damping 0.86 */
 	--snappy: cubic-bezier(0.3, 1.2, 0.5, 1);
@@ -94,15 +95,8 @@ h1 em { font-style: normal; color: var(--live); }
 
 .btn-large { height: 48px; padding: 0 24px; font-size: 15px; border-radius: 14px; }
 
-/* The version rides inside the button: quiet, tabular, never competing
-   with the label — a spec, not a shout. */
-.btn-ver {
-	margin-left: 7px;
-	font-size: 12px;
-	font-weight: 500;
-	opacity: 0.5;
-	font-variant-numeric: tabular-nums;
-}
+/* One quiet line under the CTA: the version, nothing else on it. */
+.hero-fine { margin-top: 16px; font-size: 12.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 
 .btn:focus-visible, a:focus-visible {
 	outline: 2px solid var(--text);
