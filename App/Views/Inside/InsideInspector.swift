@@ -37,7 +37,7 @@ struct InsideInspector: View {
             if let i = stepIndex, let (ins, at) = result.insight(near: i) {
                 HStack(alignment: .top, spacing: 18) {
                     VStack(alignment: .leading, spacing: 6) {
-                        AIViewWithHeat(image: frame, heat: heat(ins), actionHeats: ins.actionHeats, grid: ins.grid,
+                        AIViewWithHeat(image: frame, heat: heat(ins), actionHeats: ins.actionHeats, grid: ins.grid, columns: ins.columns,
                                        mode: displayMode, opacity: 0.75, size: 260, corner: 12)
                         legend(ins)
                     }
@@ -117,14 +117,14 @@ struct InsideInspector: View {
 
     private func load(step: Int, insight: Insight) async {
         guard let proxy = result.proxy, step < result.frameIndex.count else { return }
-        let size = result.frameSize
+        let size = result.frameSize, height = result.frameHeight > 0 ? result.frameHeight : result.frameSize
         let peak = insight.memory.indices.dropFirst().max { insight.memory[$0] < insight.memory[$1] }
         let frameIdx = result.frameIndex[step]
         let peakIdx = peak.map { result.frameIndex[max(0, step - $0)] }
         if reader == nil { reader = try? ProxyReader(url: proxy) }
         guard let r = reader else { return }
         let (img, pk) = await Task.detached { () -> (CGImage?, CGImage?) in
-            (try? r.frame(frameIdx)).flatMap { Self.image($0, size) }.map { ($0, peakIdx.flatMap { try? r.frame($0) }.flatMap { Self.image($0, size) }) } ?? (nil, nil)
+            (try? r.frame(frameIdx)).flatMap { Self.image($0, size, height) }.map { ($0, peakIdx.flatMap { try? r.frame($0) }.flatMap { Self.image($0, size, height) }) } ?? (nil, nil)
         }.value
         frame = img; peakImage = pk; frameStep = step
     }
@@ -142,9 +142,9 @@ struct InsideInspector: View {
         }
     }
 
-    nonisolated static func image(_ rgb: Data, _ size: Int) -> CGImage? {
-        guard rgb.count >= size * size * 3, let provider = CGDataProvider(data: rgb as CFData) else { return nil }
-        return CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: size * 3, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+    nonisolated static func image(_ rgb: Data, _ width: Int, _ height: Int) -> CGImage? {
+        guard rgb.count >= width * height * 3, let provider = CGDataProvider(data: rgb as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: width * 3, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                        bitmapInfo: CGBitmapInfo(rawValue: 0), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }

@@ -79,23 +79,27 @@ final class TokenResampler: Module {
 final class PatchTokenizer: Module {
     @ModuleInfo var proj: Linear
     @ParameterInfo(key: "token_pos") var tokenPos: MLXArray
-    let side: Int, regions: Int, region: Int, channels: Int
+    let rows: Int, columns: Int, regions: Int, regionRows: Int, regionColumns: Int, channels: Int
 
-    init(channels: Int, side: Int, tokens: Int, width: Int) {
+    init(channels: Int, rows: Int, columns: Int, tokens: Int, width: Int) {
         let g = max(1, Int(Double(tokens).squareRoot().rounded()))
-        self.side = side; self.channels = channels
+        self.rows = rows; self.columns = columns; self.channels = channels
         regions = g
-        region = (side + g - 1) / g
-        _proj.wrappedValue = Linear(region * region * channels, width)
+        regionRows = (rows + g - 1) / g; regionColumns = (columns + g - 1) / g
+        _proj.wrappedValue = Linear(regionRows * regionColumns * channels, width)
         _tokenPos.wrappedValue = MLXRandom.normal([g * g, width]) * 0.02
     }
 
-    /// `[N, side² × C]` (HWC) → `[N, g², width]` (before the tokenizer's final norm).
+    convenience init(channels: Int, side: Int, tokens: Int, width: Int) { self.init(channels: channels, rows: side, columns: side, tokens: tokens, width: width) }
+
+    /// `[N, rows × columns × C]` (HWC) → `[N, g², width]` (before the tokenizer's final norm).
     func callAsFunction(_ f: MLXArray) -> MLXArray {
-        let N = f.dim(0), g = regions, r = region, C = channels
-        var x = f.reshaped(N, side, side, C)
-        if g * r != side { x = padded(x, widths: [.init((0, 0)), .init((0, g * r - side)), .init((0, g * r - side)), .init((0, 0))]) }
-        x = x.reshaped(N, g, r, g, r, C).transposed(0, 1, 3, 2, 4, 5).reshaped(N, g * g, r * r * C)
+        let N = f.dim(0), g = regions, rr = regionRows, rc = regionColumns, C = channels
+        var x = f.reshaped(N, rows, columns, C)
+        if g * rr != rows || g * rc != columns {
+            x = padded(x, widths: [.init((0, 0)), .init((0, g * rr - rows)), .init((0, g * rc - columns)), .init((0, 0))])
+        }
+        x = x.reshaped(N, g, rr, g, rc, C).transposed(0, 1, 3, 2, 4, 5).reshaped(N, g * g, rr * rc * C)
         return proj(x) + tokenPos.asType(x.dtype)
     }
 }

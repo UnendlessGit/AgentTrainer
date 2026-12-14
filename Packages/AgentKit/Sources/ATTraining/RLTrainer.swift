@@ -140,6 +140,10 @@ public final class RLTrainer: @unchecked Sendable {
             }
             log("Starting from a blank model")
         }
+        // Pretrained eyes: the frozen encoder (not in checkpoints), never trained here either.
+        PolicyModel.pretrainedRoot = request.pretrainedRoot
+        try master.loadEyes(pretrainedRoot: request.pretrainedRoot)
+        master.eyes?.freezeEncoder()
         master.freezeBatchNormStatistics()
         // The compute copy learns without dropout: PPO compares probabilities before and after,
         // and dropout noise would look like the policy changing.
@@ -149,6 +153,7 @@ public final class RLTrainer: @unchecked Sendable {
         compute.update(parameters: ModuleParameters.unflattened(master.parameters().flattened().map { ($0.0, $0.1.asType(PolicyModel.keepsFP32($0.0) ? .float32 : .bfloat16)) }))
         compute.setTraining()
         compute.freezeBatchNormStatistics()
+        compute.eyes?.freezeEncoder()
         compute.visionGradientFrames = min(32, length)
         compute.recordsDebug = false
         compute.prepareMasks(steps: length)
@@ -156,6 +161,7 @@ public final class RLTrainer: @unchecked Sendable {
             let ref = PolicyModel(architecture: a, actions: def.actions, reinforcement: true)
             ref.update(parameters: ModuleParameters.unflattened(compute.parameters().flattened()))
             ref.train(false)
+            ref.eyes?.freezeEncoder()
             ref.recordsDebug = false
             reference = ref
         }
@@ -251,8 +257,8 @@ public final class RLTrainer: @unchecked Sendable {
     func constraints(_ ep: RLEpisode) -> ActionConstraints { ep.meta.constraints ?? ActionConstraints(space: def.actions) }
 
     func makeBatch(_ cs: [Clip], _ episodes: [RLEpisode]) -> Batch {
-        let T = length, S = def.architecture.frameSize, slots = def.actions.slotCount
-        let fb = S * S * 3
+        let T = length, S = def.architecture.frameWidth, SH = def.architecture.frameHeight, slots = def.actions.slotCount
+        let fb = S * SH * 3
         let K = max(1, cs.map { episodes[$0.episode].inputCount }.max() ?? 1)
         let space = def.actions
         var frames = Data(count: cs.count * T * fb)
@@ -290,7 +296,7 @@ public final class RLTrainer: @unchecked Sendable {
             let rows = cs.map { constraints(episodes[$0.episode]).allowed(kind, in: space) }
             return MLXArray(rows.flatMap { $0 }, [B, 1, 1, rows[0].count])
         }
-        return Batch(frames: MLXArray(frames, [B, T, S, S, 3], dtype: .uint8), actions: MLXArray(acts, [B, T, slots]),
+        return Batch(frames: MLXArray(frames, [B, T, SH, S, 3], dtype: .uint8), actions: MLXArray(acts, [B, T, slots]),
                      keep: MLXArray(keep, [B, T]), text: MLXArray.zeros([B, T, def.architecture.textEmbeddingDim]),
                      present: MLXArray.zeros([B, T], dtype: .bool), allowed: allowed,
                      obs: anyInputs ? ObservationInputs(values: MLXArray(vals, [B, T, K]), slots: MLXArray(ids, [B, T, K]), present: MLXArray(pres, [B, T, K])) : nil,
@@ -442,7 +448,7 @@ public final class RLTrainer: @unchecked Sendable {
         let t0 = Date()
         var settings = def.reinforcement!
         let hp = settings.hyperparameters
-        let episodes = r.episodes.compactMap { try? RLEpisode(directory: $0) }.filter { $0.meta.steps >= 2 && $0.meta.frameSize == def.architecture.frameSize }
+        let episodes = r.episodes.compactMap { try? RLEpisode(directory: $0) }.filter { $0.meta.steps >= 2 && $0.meta.frameSize == def.architecture.frameWidth && $0.meta.resolvedFrameHeight == def.architecture.frameHeight }
         guard !episodes.isEmpty else { log("No usable episodes in this batch"); return }
         let updateNumber = settings.updates + 1
         // The value head learns alone for the first updates, and a few more (up to 4× as many) while
@@ -451,7 +457,8 @@ public final class RLTrainer: @unchecked Sendable {
             || (hp.valueWarmupUpdates > 0 && updateNumber <= 4 * hp.valueWarmupUpdates && (settings.lastExplainedVariance ?? 0) < 0.3)
         emit(.phase(.training, "Learning from \(episodes.count) episode\(episodes.count == 1 ? "" : "s")"))
         let space = def.actions
-        let rate = def.architecture.stepRateHz
+        // decisions per second: plan models decide once per look (each episode step is a look)
+        let rate = def.architecture.lookRate
         let gamma = Float(hp.gamma(rate: rate)), lambda = Float(hp.lambda(rate: rate))
 
         // Reward scale: running spread of discounted returns (kept with the model; recent play
@@ -487,6 +494,13 @@ public final class RLTrainer: @unchecked Sendable {
             }
         }
 
+        if def.rlMethod == .goodMoves {
+            try goodMovesUpdate(newEpisodes: episodes, settings: &settings, scale: Float(scale), gamma: gamma, lambda: lambda,
+                                updateNumber: updateNumber, meanReward: meanReward, isBest: isBest, warmup: warmup, t0: t0)
+            return
+        }
+        // PPO needs each action's log-probability, which plans (held keys, continuous mouse) don't give yet
+        guard !def.architecture.usesPlans else { throw TrainerError.data("Plan models learn from rewards with Good moves (Models › RL Training › Method).") }
         let cs = clips(episodes)
         // 1. The playing policy's log-probabilities and value estimates, as stored while it played.
         //    Episodes without them (older ones) are scored with the current weights, and the starting
@@ -610,7 +624,270 @@ public final class RLTrainer: @unchecked Sendable {
         let explained = varR > 1e-8 ? Double(1 - resid / varR) : 0
         settings.lastExplainedVariance = explained
 
-        // 4. Bookkeeping, weights for the next episodes, checkpoints ("rl-best" was saved in step 0).
+        try finishUpdate(settings: &settings, episodes: episodes, updateNumber: updateNumber, meanReward: meanReward, isBest: isBest,
+                         sums: sums, n: n, explained: explained, epochsRun: epochsRun, warmup: warmup, t0: t0)
+    }
+
+    // MARK: Good moves (advantage-conditioned, RECAP / CFGRL style)
+
+    /// This model's episodes to learn from: the new ones and the newest earlier ones from every RL
+    /// session of this model, up to `episodeMemoryMinutes` of play.
+    func memoryEpisodes(new: [RLEpisode], minutes: Double) -> [RLEpisode] {
+        let fm = FileManager.default
+        let sessions = request.sessionDirectory.deletingLastPathComponent()
+        let prefix = String(request.sessionDirectory.lastPathComponent.split(separator: "-").first ?? "")
+        let newPaths = Set(new.map { $0.directory.standardizedFileURL.path })
+        var older: [(Date, URL)] = []
+        for s in (try? fm.contentsOfDirectory(at: sessions, includingPropertiesForKeys: nil)) ?? [] where s.lastPathComponent.hasPrefix(prefix + "-") {
+            for e in (try? fm.contentsOfDirectory(at: s.appendingPathComponent("episodes"), includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+                guard !newPaths.contains(e.standardizedFileURL.path), fm.fileExists(atPath: e.appendingPathComponent("meta.json").path) else { continue }
+                older.append(((try? e.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast, e))
+            }
+        }
+        let rate = Double(def.architecture.lookRate)   // episode steps are looks for plan models
+        var budget = minutes * 60 * rate - Double(new.map(\.meta.steps).reduce(0, +))
+        var out = new
+        for (_, url) in older.sorted(by: { $0.0 > $1.0 }) where budget > 0 {
+            guard let ep = try? RLEpisode(directory: url), ep.meta.steps >= 2, ep.meta.frameSize == def.architecture.frameWidth,
+                  ep.meta.resolvedFrameHeight == def.architecture.frameHeight else { continue }
+            out.append(ep); budget -= Double(ep.meta.steps)
+        }
+        return out
+    }
+
+    /// Labels from advantages: the best `goodShare` of decisions (by advantage) are good (1), the rest bad (2).
+    static func goodMovesLabels(_ adv: [[Float]], goodShare: Double) -> [[Int32]] {
+        let flat = adv.flatMap { $0 }.sorted()
+        guard !flat.isEmpty else { return adv.map { $0.map { _ in 0 } } }
+        let k = min(flat.count - 1, max(0, Int((Double(flat.count) * (1 - goodShare)).rounded(.down))))
+        let threshold = flat[k]
+        return adv.map { $0.map { $0 >= threshold ? 1 : 2 } }
+    }
+
+    /// One good-moves update: score every decision of every episode in memory with the current value
+    /// head, label the best ones good and the rest bad, then learn to imitate each decision given its
+    /// label (and, on clips whose label is left out, without one; the value head learns there).
+    private func goodMovesUpdate(newEpisodes: [RLEpisode], settings: inout ReinforcementSettings, scale: Float, gamma: Float, lambda: Float,
+                                 updateNumber: Int, meanReward: Double, isBest: Bool, warmup: Bool, t0: Date) throws {
+        let hp = settings.hyperparameters, space = def.actions
+        var episodes = memoryEpisodes(new: newEpisodes, minutes: hp.episodeMemoryMinutes)
+        if def.architecture.usesPlans { episodes = episodes.filter { $0.planRows != nil && $0.meta.actPerLook == def.architecture.actStepsPerLook } }
+        guard !episodes.isEmpty else { log("No episodes with plans to learn from"); return }
+        let minutes = Double(episodes.map(\.meta.steps).reduce(0, +)) / Double(def.architecture.lookRate) / 60
+        log(String(format: "Good moves: learning from %d episodes (%.1f min of play, %d new)", episodes.count, minutes, newEpisodes.count))
+        let cs = clips(episodes)
+        let plans = def.architecture.usesPlans
+
+        // 1. Values (without a label) for every decision, and the starting model's log-probabilities.
+        var values = episodes.map { [Float](repeating: 0, count: $0.meta.steps) }
+        var refLogp = values
+        compute.train(false)
+        for chunk in stride(from: 0, to: cs.count, by: batch).map({ Array(cs[$0 ..< min(cs.count, $0 + batch)]) }) {
+            let b = makeBatch(chunk, episodes)
+            let lang = playLanguage(batch: chunk.count, steps: length)
+            let vv: MLXArray
+            if plans {
+                let pb = planBatch(chunk, episodes)
+                vv = compute.values(aOut: compute.planForward(frames: b.frames, history: pb.history, text: b.text, textPresent: b.present, historyKeep: b.keep,
+                                                              observations: b.obs, views: b.views).aOut)
+            } else {
+                vv = compute.forwardWithValues(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep,
+                                               language: lang, observations: b.obs, views: b.views).values
+            }
+            var rp: MLXArray?
+            if let ref = reference, !plans {
+                let rl = ref(frames: b.frames, actionsIn: b.actions, text: b.text, textPresent: b.present, historyKeep: b.keep, language: lang,
+                             observations: b.obs, views: b.views)
+                rp = Self.logProbAndEntropy(rl, actions: b.actions, space: space, allowed: b.allowed).0
+            }
+            let v = vv.asType(.float32)
+            eval([v, rp].compactMap { $0 })
+            let va = v.asArray(Float.self), rpa = rp?.asArray(Float.self)
+            for (bi, c) in chunk.enumerated() {
+                for t in 0 ..< length where c.train[t] {
+                    values[c.episode][c.start + t] = va[bi * length + t]
+                    if let rpa { refLogp[c.episode][c.start + t] = rpa[bi * length + t] }
+                }
+            }
+        }
+        compute.setTraining()
+
+        // 2. Advantages (GAE with these values), returns, labels.
+        var adv: [[Float]] = [], ret: [[Float]] = []
+        for (e, ep) in episodes.enumerated() {
+            let g = Self.gae(rewards: ep.rewards.map { $0 / scale }, values: values[e], terminal: ep.meta.terminal, bootstrap: nil, gamma: gamma, lambda: lambda)
+            adv.append(g.adv); ret.append(g.ret)
+        }
+        let labels = Self.goodMovesLabels(adv, goodShare: hp.goodShare)
+
+        // 3. Passes: imitate every decision given its label; clips without a label train the value head.
+        let coefficients = MLXArray([Float(hp.clip), Float(hp.entropyCoefficient), Float(hp.stayCloseCoefficient), Float(hp.valueCoefficient)])
+        var rng = SplitMix(UInt64(updateNumber) &* 7919 &+ 17)
+        var sums = [Double](repeating: 0, count: 6), count = 0, epochsRun = 0
+        for _ in 0 ..< max(1, hp.epochs) {
+            epochsRun += 1
+            let order = cs.shuffled(using: &rng)
+            for chunk in stride(from: 0, to: order.count, by: batch).map({ Array(order[$0 ..< min(order.count, $0 + batch)]) }) {
+                var b = makeBatch(chunk, episodes)
+                let B = chunk.count, T = length
+                var mask = [Float](), vmask = [Float](), rt = [Float](), rlp = [Float](), q = [Int32]()
+                for c in chunk {
+                    // warm-up: every clip unlabelled (only the value head learns)
+                    let dropped = warmup || Double(rng.next() % 10_000) / 10_000 < hp.labelDropout
+                    for t in 0 ..< T {
+                        let i = c.start + t, ok = c.train[t]
+                        mask.append(ok ? 1 : 0); vmask.append(ok && dropped ? 1 : 0)
+                        rt.append(ok ? ret[c.episode][i] : 0); rlp.append(ok ? refLogp[c.episode][i] : 0)
+                        q.append(dropped ? 0 : labels[c.episode][min(i, labels[c.episode].count - 1)])
+                    }
+                }
+                let quality = MLXArray(q, [B, T])
+                b.obs = b.obs.map { ObservationInputs(values: $0.values, slots: $0.slots, present: $0.present, quality: quality) }
+                    ?? ObservationInputs(values: MLXArray.zeros([B, T, 1]), slots: MLXArray.zeros([B, T, 1], dtype: .int32),
+                                         present: MLXArray.zeros([B, T, 1], dtype: .bool), quality: quality)
+                var inputs = [b.frames, b.actions, b.keep, b.text, b.present, MLXArray(mask, [B, T]), MLXArray(vmask, [B, T]), MLXArray(rt, [B, T]),
+                              MLXArray(rlp, [B, T]), MLXArray(Float(warmup ? 1 : 0)), coefficients]
+                if plans {
+                    // plans: the rows played after each look (and the summary of them) instead of the allowed classes
+                    let pb = planBatch(chunk, episodes)
+                    inputs += [pb.targets, pb.mask, pb.history, b.frames]
+                } else {
+                    inputs += b.allowed
+                }
+                inputs += b.viewArrays
+                inputs += [b.obs!.values, b.obs!.slots, b.obs!.present, quality]
+                let vg = valueAndGrad(model: compute) { [unowned self] (m: PolicyModel, x: [MLXArray]) -> [MLXArray] in plans ? self.goodMovesPlanLoss(m, x) : self.goodMovesLoss(m, x) }
+                let (outs, grads) = vg(compute, inputs)
+                let flat = grads.flattened()
+                func isNew(_ k: String) -> Bool { k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") }
+                let heads = flat.filter { warmup ? $0.0.hasPrefix("rl_value") : isNew($0.0) }
+                let rest = warmup ? [] : flat.filter { !isNew($0.0) }
+                let norm = hp.gradientClip > 0 ? FusedAdamW.globalNorm((heads + rest).map(\.1)) : nil
+                var pending: [MLXArray] = []
+                if !heads.isEmpty {
+                    pending.append(headOpt.update(master: master, compute: compute, gradients: ModuleParameters.unflattened(heads), clip: Float(hp.gradientClip), norm: norm))
+                }
+                if !rest.isEmpty {
+                    opt.learningRate = Float(hp.learningRate)
+                    pending.append(opt.update(master: master, compute: compute, gradients: ModuleParameters.unflattened(rest), clip: Float(hp.gradientClip), norm: norm))
+                }
+                eval(pending + outs + opt.arrays + headOpt.arrays, master, compute)
+                let o = outs.map { Double($0.item(Float.self)) }
+                guard o.allSatisfy({ $0.isFinite }) else { throw TrainerError.diverged(step: gradientSteps + 1) }
+                gradientSteps += 1
+                for k in 0 ..< 6 { sums[k] += o[k + 1] }
+                count += 1
+            }
+        }
+        let n = Double(max(count, 1))
+        lastUpdateSteps = count
+        let rv = ret.flatMap { $0 }, vv = values.flatMap { $0 }
+        let rm = rv.reduce(0, +) / Float(max(rv.count, 1))
+        let varR = rv.map { ($0 - rm) * ($0 - rm) }.reduce(0, +) / Float(max(rv.count, 1))
+        let resid = zip(rv, vv).map { ($0 - $1) * ($0 - $1) }.reduce(0, +) / Float(max(rv.count, 1))
+        let explained = varR > 1e-8 ? Double(1 - resid / varR) : 0
+        settings.lastExplainedVariance = explained
+        try finishUpdate(settings: &settings, episodes: newEpisodes, updateNumber: updateNumber, meanReward: meanReward, isBest: isBest,
+                         sums: sums, n: n, explained: explained, epochsRun: epochsRun, warmup: warmup, t0: t0)
+    }
+
+    /// The loss of one good-moves minibatch: −log π(taken action | frames, label) plus the value
+    /// loss on unlabelled clips and the pull toward the starting model. Returns the same 7 values as
+    /// `ppoLoss` (approximate KL and clip fraction are 0).
+    /// x: frames, actions, keep, text, present, mask, value mask, returns, refLogp, warm, coefficients,
+    ///    allowed keys, pointer, x, y, [view frames, view presence]×views, obs values, slots, present, quality
+    func goodMovesLoss(_ m: PolicyModel, _ x: [MLXArray]) -> [MLXArray] {
+        let views = tokenViews, space = def.actions
+        let v0 = 15
+        var vi: ViewInputs?
+        if !views.isEmpty {
+            var inp = ViewInputs()
+            for (j, v) in views.enumerated() { inp.frames[v.id] = x[v0 + 2 * j]; inp.present[v.id] = x[v0 + 1 + 2 * j] }
+            vi = inp
+        }
+        let o0 = v0 + 2 * views.count
+        let obs = ObservationInputs(values: x[o0], slots: x[o0 + 1], present: x[o0 + 2], quality: x[o0 + 3])
+        let lang = playLanguage(batch: x[0].dim(0), steps: x[0].dim(1))
+        let (logits, v) = m.forwardWithValues(frames: x[0], actionsIn: x[1], text: x[3], textPresent: x[4], historyKeep: x[2], language: lang,
+                                              observations: obs, views: vi)
+        let (lp, ent) = Self.logProbAndEntropy(logits, actions: x[1], space: space, allowed: Array(x[11 ..< 15]))
+        let k = x[10]
+        let stayClose = k[2], valueCoefficient = k[3]
+        let mask = x[5], vmask = x[6]
+        let policyLoss = -Self.masked(lp, mask)
+        let valueLoss = Self.masked((v - x[7]).square(), vmask) * 0.5
+        let entropy = Self.masked(ent, mask)
+        let d = clip(x[8] - lp, min: -20, max: 20)
+        let klStart = Self.masked(exp(d) - d - 1, mask)
+        let warm = x[9]
+        let total = (1 - warm) * (policyLoss + stayClose * klStart) + valueCoefficient * valueLoss
+        let zero = MLXArray(Float(0))
+        return [total, policyLoss, valueLoss, entropy, zero, zero, klStart]
+    }
+
+    /// Plan models' good-moves inputs for a batch of clips over looks: targets `[B, T, H, A]` (the rows
+    /// played from each look on, masked past the episode and outside the trained part), their mask
+    /// `[B, T, H]`, and each look's summary of what it played `[B, T, A]` (the next look reads it as
+    /// its past actions, as in Run).
+    func planBatch(_ cs: [Clip], _ episodes: [RLEpisode]) -> (targets: MLXArray, mask: MLXArray, history: MLXArray) {
+        let space = def.actions, a = def.architecture
+        let T = length, H = a.planSteps, R = a.actStepsPerLook, A = space.planWidth
+        var targets = [Float](repeating: 0, count: cs.count * T * H * A), mask = [Float](repeating: 0, count: cs.count * T * H)
+        var history = [Float](repeating: 0, count: cs.count * T * A)
+        for (b, c) in cs.enumerated() {
+            let ep = episodes[c.episode]
+            guard let rows = ep.planRows else { continue }
+            let acts = rows.count / A
+            for t in 0 ..< T {
+                let i = min(c.start + t, ep.meta.steps - 1)
+                for h in 0 ..< H {
+                    let j = i * R + h
+                    guard j < acts else { break }
+                    for k in 0 ..< A { targets[((b * T + t) * H + h) * A + k] = rows[j * A + k] }
+                    mask[(b * T + t) * H + h] = c.train[t] && c.start + t < ep.meta.steps ? 1 : 0
+                }
+                let played = (0 ..< R).compactMap { r -> [Float]? in
+                    let j = i * R + r
+                    return j < acts ? Array(rows[j * A ..< (j + 1) * A]) : nil
+                }
+                if !played.isEmpty {
+                    let s = space.planSummary(played[...])
+                    for k in 0 ..< A { history[(b * T + t) * A + k] = s[k] }
+                }
+            }
+        }
+        return (MLXArray(targets, [cs.count, T, H, A]), MLXArray(mask, [cs.count, T, H]), MLXArray(history, [cs.count, T, A]))
+    }
+
+    /// Good moves for plan models: the plan loss on the rows played after each look, given the
+    /// look's label, plus the value loss on unlabelled clips.
+    /// x: frames, actions, keep, text, present, mask, value mask, returns, refLogp, warm, coefficients,
+    ///    plan targets, plan mask, history, (frames again), [view frames, view presence]×views, obs values, slots, present, quality
+    func goodMovesPlanLoss(_ m: PolicyModel, _ x: [MLXArray]) -> [MLXArray] {
+        let views = tokenViews, space = def.actions
+        let v0 = 15
+        var vi: ViewInputs?
+        if !views.isEmpty {
+            var inp = ViewInputs()
+            for (j, v) in views.enumerated() { inp.frames[v.id] = x[v0 + 2 * j]; inp.present[v.id] = x[v0 + 1 + 2 * j] }
+            vi = inp
+        }
+        let o0 = v0 + 2 * views.count
+        let obs = ObservationInputs(values: x[o0], slots: x[o0 + 1], present: x[o0 + 2], quality: x[o0 + 3])
+        let (out, aOut) = m.planForward(frames: x[0], history: x[13], text: x[3], textPresent: x[4], historyKeep: x[2], observations: obs, views: vi)
+        let p = PlanLoss.compute(out, targets: x[11], mask: x[12], space: space)
+        let v = m.values(aOut: aOut)
+        let valueLoss = Self.masked((v - x[7]).square(), x[6]) * 0.5
+        let k = x[10], warm = x[9]
+        let total = (1 - warm) * p.total + k[3] * valueLoss
+        let zero = MLXArray(Float(0))
+        return [total, p.total, valueLoss, zero, zero, zero, zero]
+    }
+
+    /// 4. Bookkeeping, weights for the next episodes, checkpoints ("rl-best" was saved in step 0).
+    private func finishUpdate(settings: inout ReinforcementSettings, episodes: [RLEpisode], updateNumber: Int, meanReward: Double, isBest: Bool,
+                              sums: [Double], n: Double, explained: Double, epochsRun: Int, warmup: Bool, t0: Date) throws {
+        let hp = settings.hyperparameters
         settings.updates = updateNumber
         settings.episodes += episodes.count
         // The app adds input names to the same file while playing: keep its list, change only ours.

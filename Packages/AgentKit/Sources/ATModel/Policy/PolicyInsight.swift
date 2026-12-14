@@ -72,8 +72,11 @@ public struct Insight: Sendable {
     }
 
     /// Side of the square feature grid (12 at 192 px, 16 at 256 px).
+    /// Heatmap rows (`grid`) and columns (`gridColumns`; 0 = square, as many as rows). Row-major.
     public var grid = 0
-    /// Main heatmap, `grid × grid`, 0…1 (nil without one).
+    public var gridColumns = 0
+    public var columns: Int { gridColumns > 0 ? gridColumns : grid }
+    /// Main heatmap, `grid × columns`, 0…1 (nil without one).
     public var heat: [Float]?
     public var heatKind = InsightRequest.Heatmap.none
     /// Per-action maps worked out this time (all of them, or the one in turn).
@@ -88,7 +91,7 @@ public struct Insight: Sendable {
     public var confidence: Float = 0
     /// How much the decision draws on each past step, by age in steps (0 = now). Sums to 1.
     public var memory: [Float] = []
-    /// Occlusion map, `grid × grid`, 0…1 (drop in the chosen action's probability).
+    /// Occlusion map, `grid × columns`, 0…1 (drop in the chosen action's probability).
     public var occlusion: [Float]?
     /// Encoding heatmap when asked for next to another one (`alsoEncoding`).
     public var encoding: [Float]?
@@ -109,19 +112,34 @@ struct InsightContext {
     let act: MLXArray, txt: MLXArray, think: MLXArray, aOut: MLXArray
     let offset: MLXArray, mask: MLXArray
     let first: Int
+    /// The vision grid the heatmaps are over: stem features `[1, rows, cols, C]`, or the pretrained
+    /// eyes' patch outputs `[1, rows, cols, D_enc]` (with their CLS output in `eyesCLS`).
     let features: MLXArray?
+    let eyesCLS: MLXArray?
     let queries: [MLXArray]
     let aOutState: MLXArray
     let memory: MLXArray?, memoryMask: MLXArray?
 }
 
 extension PolicyStepper {
-    /// Stem features `[1, s, s, C]` and the image token built from them (equal to the normal one).
-    func featuresAndToken(_ frame: MLXArray) -> (MLXArray, MLXArray) {
+    /// The vision grid (stem features `[1, rows, cols, C]`, or the eyes' patch outputs and CLS) and
+    /// the image token(s) built from it (equal to the normal ones).
+    func featuresAndToken(_ frame: MLXArray) -> (MLXArray, MLXArray?, MLXArray) {
         let m = model
-        let f = compiledStem([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]
-        let token = m.vision.tokens(flat: f.reshaped(1, -1)) + m.imgPos
-        return (f, token)
+        let f1 = frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))
+        if let eyes = m.eyes {
+            let (cls, grid) = eyes.patchGrid(f1)
+            return (grid, cls, imageTokens(grid: grid, cls: cls))
+        }
+        let f = compiledStem([f1])[0]
+        return (f, nil, m.vision.tokens(flat: f.reshaped(1, -1)) + m.imgPos)
+    }
+
+    /// Image tokens `[1, K, D]` from the vision grid (and the eyes' CLS output).
+    func imageTokens(grid A: MLXArray, cls: MLXArray?) -> MLXArray {
+        let m = model
+        if let eyes = m.eyes, let cls { return eyes.tokens(fromFeatures: ViTEyes.cachedForm(cls: cls, grid: A)) + m.imgPos }
+        return m.vision.tokens(flat: A.reshaped(1, -1)) + m.imgPos
     }
 
     func makeInsight(_ request: InsightRequest, _ ctx: InsightContext, chosen c: [Int32], frame: MLXArray) -> Insight {
@@ -130,8 +148,8 @@ extension PolicyStepper {
         var out = Insight()
         let S = m.actions.slotCount
         let chosen = MLXArray(c).reshaped(1, S)
-        // Plan models have no slot-by-slot decoder: the inside view shows where they look (encoding
-        // map), their memory and state, but not decision or per-action maps yet.
+        // Plan models: intents and the decision map come from the plan's first act step; no per-action
+        // maps or occlusion test yet.
         let plans = m.architecture.usesPlans
 
         // Probabilities, teacher-forced with what was chosen (the same prefixes the sampler saw).
@@ -140,18 +158,21 @@ extension PolicyStepper {
             fillIntents(&out, logits)
             out.chosenProbability = exp(chosenLogProb(logits, chosen: chosen)).item(Float.self)
         }
+        if request.intents && plans, let head = m.planHead {
+            fillPlanIntents(&out, head(ctx.aOutState.reshaped(1, m.width))[0])
+        }
         if request.memory { out.memory = memoryWeights(ctx) }
         if request.state { out.state = ctx.aOutState.asType(.float32).asArray(Float.self) }
 
         if let A = ctx.features {
-            let s = A.dim(1)
-            out.grid = s
-            switch plans && request.heatmap == .decision ? .encoding : request.heatmap {
+            out.grid = A.dim(1)
+            out.gridColumns = A.dim(2)
+            switch request.heatmap {
             case .encoding:
                 out.heat = Self.normalised(encodingHeat(A))
                 out.heatKind = .encoding
             case .decision:
-                let g = decisionGradient(A, ctx: ctx, chosen: chosen)
+                let g = plans ? planDecisionGradient(A, ctx: ctx) : decisionGradient(A, ctx: ctx, chosen: chosen)
                 out.heat = Self.normalised(Self.gradTimesActivation(A, g))
                 out.heatKind = .decision
             case .none: break
@@ -195,15 +216,32 @@ extension PolicyStepper {
         let fromCache = ctx.mask .&& logicalNot(inBlock).expandedDimensions(axis: 0)
         let ownBlock = ctx.mask[0..., ctx.first ..< ctx.first + tps]
         let mask2 = concatenated([fromCache, ownBlock], axis: 1)
-        return [A, ctx.act, ctx.txt, ctx.think, ctx.aOut, ctx.offset, mask2, chosen] + keys + values
+        // pretrained eyes: their CLS output follows the caches (held fixed, like the memory)
+        return [A, ctx.act, ctx.txt, ctx.think, ctx.aOut, ctx.offset, mask2, chosen] + keys + values + (ctx.eyesCLS.map { [$0] } ?? [])
     }
 
     /// The re-run on `inputs(...)` (pure: everything it uses is an input or a weight).
     func pass(_ a: [MLXArray], memory: MLXArray? = nil, memoryMask: MLXArray? = nil) -> PolicyLogits {
         let m = model
-        let D = m.width, L = m.backbone.count, S = m.actions.slotCount
-        let A = a[0], act = a[1], txt = a[2], think = a[3], aOut = a[4], offset = a[5], mask = a[6], chosen = a[7]
-        let img = (m.vision.tokens(flat: A.reshaped(1, -1)) + m.imgPos).reshaped(1, m.architecture.imageTokenCount, D)
+        let D = m.width, S = m.actions.slotCount
+        let chosen = a[7]
+        let aOutState = trunkState(a)
+        let hd = m.decoder.run(aOut: aOutState.reshaped(1, D), inputs: m.actionEmbeddings(chosen).reshaped(1, S, D), memory: memory, memoryMask: memoryMask)
+        return m.logits(fromDecoder: hd[0..., 0 ..< S, 0...])
+    }
+
+    /// Plan models' re-run: the plan `[steps, outputs]` (raw) from the same inputs.
+    func passPlan(_ a: [MLXArray]) -> MLXArray {
+        model.planHead!(trunkState(a).reshaped(1, model.width))[0]
+    }
+
+    /// The step's a_out state `[1, D]` from `inputs(...)`: the image tokens rebuilt from the grid,
+    /// this step's block through the backbone against the cached memory.
+    func trunkState(_ a: [MLXArray]) -> MLXArray {
+        let m = model
+        let D = m.width, L = m.backbone.count
+        let A = a[0], act = a[1], txt = a[2], think = a[3], aOut = a[4], offset = a[5], mask = a[6]
+        let img = imageTokens(grid: A, cls: m.eyes != nil ? a[8 + 2 * L] : nil).reshaped(1, m.architecture.imageTokenCount, D)
         let past = m.layout.slots > 0 ? [act.reshaped(1, m.layout.slots, D)] : []
         var x = concatenated(past + [txt.reshaped(1, 1, D), img.asType(txt.dtype), think, aOut], axis: 1)
         for (l, layer) in m.backbone.enumerated() {
@@ -212,9 +250,7 @@ extension PolicyStepper {
             let h = x + layer.attention.attend(q, K, V, mask: mask)
             x = h + layer.ffn(layer.ffnNorm(h))
         }
-        let aOutState = x[0..., x.dim(1) - 1, 0...]
-        let hd = m.decoder.run(aOut: aOutState.reshaped(1, D), inputs: m.actionEmbeddings(chosen).reshaped(1, S, D), memory: memory, memoryMask: memoryMask)
-        return m.logits(fromDecoder: hd[0..., 0 ..< S, 0...])
+        return x[0..., x.dim(1) - 1, 0...]
     }
 
     /// Off: the gradient passes run uncompiled (tests compare the two).
@@ -279,7 +315,8 @@ extension PolicyStepper {
     /// projections too).
     func encodingHeat(_ A: MLXArray) -> MLXArray {
         let m = model
-        let s = A.dim(1), C = A.dim(3), n = s * s
+        if let eyes = m.eyes { return eyes.patchShares(A) ?? MLXArray.zeros([A.dim(1) * A.dim(2)]) }
+        let C = A.dim(3), n = A.dim(1) * A.dim(2)
         // Several image tokens: where the resampler's queries look, or each cell's share of its patch token.
         if let r = m.vision.resampler { return r.attention(A.reshaped(1, n, C))[0] }
         if let p = m.vision.patches {
@@ -299,8 +336,7 @@ extension PolicyStepper {
 
     /// Gradient × activation, summed over channels, negative parts dropped (Grad-CAM style).
     static func gradTimesActivation(_ A: MLXArray, _ g: MLXArray) -> MLXArray {
-        let s = A.dim(1)
-        return maximum((A.asType(.float32) * g.asType(.float32)).sum(axis: -1), MLXArray(Float(0))).reshaped(s * s)
+        return maximum((A.asType(.float32) * g.asType(.float32)).sum(axis: -1), MLXArray(Float(0))).reshaped(A.dim(1) * A.dim(2))
     }
 
     static func normalised(_ h: MLXArray) -> [Float] {
@@ -361,6 +397,36 @@ extension PolicyStepper {
     }
 
     // MARK: Intents
+
+    /// Plans: d(log-probability of the held state the first act step leans to) / d(features).
+    func planDecisionGradient(_ A: MLXArray, ctx: InsightContext) -> MLXArray {
+        let x = inputs(A, ctx: ctx, chosen: lastChosen)
+        let nH = model.actions.planHeldCount
+        let y = stopGradient((passPlan(x)[0, 0 ..< nH] .> 0).asType(.float32))
+        func logSig(_ z: MLXArray) -> MLXArray { -(maximum(-z, MLXArray(Float(0))) + log1p(exp(-abs(z)))) }
+        return grad { (f: MLXArray) -> MLXArray in
+            let z = self.passPlan([f] + Array(x.dropFirst()))[0, 0 ..< nH].asType(.float32)
+            return (y * logSig(z) + (1 - y) * logSig(-z)).sum()
+        }(A)
+    }
+
+    /// Plans' intents from the plan's first act step `raw [steps, outputs]`: each key's and button's
+    /// held probability, the mouse's direction, and confidence (1 − the mean binary entropy).
+    func fillPlanIntents(_ out: inout Insight, _ raw: MLXArray) {
+        let a = model.actions, nK = a.keys.count, nH = a.planHeldCount
+        let p = sigmoid(raw[0, 0 ..< nH].asType(.float32)).asArray(Float.self)
+        out.keys = a.keys.enumerated().map { i, id in Insight.Likelihood(id: id, label: KeyCatalog.info(id)?.label ?? id, p: p[i]) }
+            .filter { $0.p > 0.01 }.sorted { $0.p > $1.p }
+        out.pointer = a.pointerEvents.enumerated().map { i, e in Insight.Likelihood(id: e.rawValue, label: e.label, p: p[nK + i]) }
+            .filter { $0.p > 0.01 }.sorted { $0.p > $1.p }
+        if a.movesMouse {
+            let m = tanh(raw[0, nH...].asType(.float32)).asArray(Float.self)
+            out.mouse = a.mouseMode == .absolute ? Insight.Mouse(x: (m[0] + 1) / 2, y: (m[1] + 1) / 2, spreadX: 0, spreadY: 0, absolute: true)
+                                                  : Insight.Mouse(x: m[0], y: m[1], spreadX: 0, spreadY: 0, absolute: false)
+        }
+        let h = p.map { q -> Float in let c = min(max(q, 1e-6), 1 - 1e-6); return -(c * log(c) + (1 - c) * log(1 - c)) / log(2) }
+        out.confidence = max(0, min(1, 1 - h.reduce(0, +) / Float(max(h.count, 1))))
+    }
 
     func fillIntents(_ out: inout Insight, _ l: PolicyLogits) {
         let a = model.actions
@@ -452,13 +518,13 @@ extension PolicyStepper {
     func occlusionMap(frame: MLXArray, ctx: InsightContext, chosen: MLXArray) -> [Float] {
         let m = model
         guard let A = ctx.features else { return [] }
-        let s = A.dim(1), n = s * s
+        let rows = A.dim(1), cols = A.dim(2), n = rows * cols
         let H = frame.dim(0), W = frame.dim(1)
         let x = inputs(A, ctx: ctx, chosen: chosen)
         let base = exp(chosenLogProb(pass(x, memory: ctx.memory, memoryMask: ctx.memoryMask), chosen: chosen)).item(Float.self)
-        let ys = (MLXArray(Int32(0) ..< Int32(H)) * Int32(s)) / Int32(H)
-        let xs = (MLXArray(Int32(0) ..< Int32(W)) * Int32(s)) / Int32(W)
-        let cell = ys.reshaped(H, 1) * Int32(s) + xs.reshaped(1, W) // [H, W]
+        let ys = (MLXArray(Int32(0) ..< Int32(H)) * Int32(rows)) / Int32(H)
+        let xs = (MLXArray(Int32(0) ..< Int32(W)) * Int32(cols)) / Int32(W)
+        let cell = ys.reshaped(H, 1) * Int32(cols) + xs.reshaped(1, W) // [H, W]
         var drops = [Float](repeating: 0, count: n)
         let chunk = 16
         for start in stride(from: 0, to: n, by: chunk) {
@@ -466,9 +532,14 @@ extension PolicyStepper {
             let ids = MLXArray(Int32(start) ..< Int32(start + k)).reshaped(k, 1, 1)
             let hide = (cell.expandedDimensions(axis: 0) .== ids).expandedDimensions(axis: -1) // [k, H, W, 1]
             let frames = which(hide, MLXArray(UInt8(127)), broadcast(frame.expandedDimensions(axis: 0), to: [k, H, W, 3]))
-            let feats = m.vision.stem(m.normalize(frames))
+            // pretrained eyes: each blanked frame has its own CLS output too (index after the caches)
+            let feats: MLXArray, cls: MLXArray?
+            if let eyes = m.eyes { (cls, feats) = eyes.patchGrid(frames) } else { feats = m.vision.stem(m.normalize(frames)); cls = nil }
+            let clsIndex = 8 + 2 * m.backbone.count
             for j in 0 ..< k {
-                let p = exp(chosenLogProb(pass([feats[j ..< j + 1]] + Array(x.dropFirst()), memory: ctx.memory, memoryMask: ctx.memoryMask), chosen: chosen)).item(Float.self)
+                var xs = [feats[j ..< j + 1]] + Array(x.dropFirst())
+                if let cls { xs[clsIndex] = cls[j ..< j + 1] }
+                let p = exp(chosenLogProb(pass(xs, memory: ctx.memory, memoryMask: ctx.memoryMask), chosen: chosen)).item(Float.self)
                 drops[start + j] = max(0, base - p)
             }
         }

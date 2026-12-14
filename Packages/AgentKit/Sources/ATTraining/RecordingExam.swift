@@ -51,10 +51,10 @@ public enum RecordingExam {
             table = concatenated([MLXArray(texts.embeddings.flatMap { $0 }, [texts.count, enc.dimension]), MLXArray.zeros([1, enc.dimension])], axis: 0)
         }
         let length = a.contextSteps
-        var set = TrainingDataset(recordings: recs, length: length, frameSize: a.frameSize, slots: def.actions.slotCount,
+        var set = TrainingDataset(recordings: recs, length: length, frameSize: a.frameWidth, frameHeight: a.frameHeight, slots: def.actions.slotCount,
                                   absoluteCursor: def.actions.mouseMode == .absolute)
         set.views = a.extraViews
-        if a.usesPlans { set.actPerLook = a.actStepsPerLook; set.planSteps = a.planSteps; set.space = def.actions }
+        if a.usesPlans { set.actPerLook = a.actStepsPerLook; set.planSteps = a.planSteps; set.space = def.actions; set.labelDelay = a.labelDelaySteps }
         let freq = Validator.labelFrequencies(frequencyTimelines(frequencyRecordings, def: def), space: def.actions)
         let validator = Validator(dataset: set, space: def.actions, frequencies: freq, maxClips: max(1, settings.maxClips))
         let planValidator = a.usesPlans ? PlanValidator(dataset: set, space: def.actions, maxClips: max(1, settings.maxClips)) : nil
@@ -98,7 +98,7 @@ public enum RecordingExam {
     static func frequencyTimelines(_ urls: [URL], def: ModelDefinition) -> [(classes: [[Int32]], mask: [Bool])] {
         urls.compactMap { url in
             guard let meta = try? RecordingIO.readMeta(url), let frames = try? RecordingIO.readFrames(url),
-                  let events = try? RecordingIO.readEvents(url) else { return nil }
+                  let events = try? RecordingIO.readTrainingEvents(url, meta: meta) else { return nil }
             let steps = TimelineBuilder.build(frames: frames, events: events, meta: meta, annotations: RecordingIO.readAnnotations(url),
                                               rateHz: def.architecture.stepRateHz)
             return (steps.map { def.actions.encode($0.action) }, steps.map { !$0.modelControlled && !$0.excluded })

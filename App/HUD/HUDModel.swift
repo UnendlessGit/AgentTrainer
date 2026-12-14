@@ -75,6 +75,7 @@ final class HUDModel {
 struct InsideState {
     var image: CGImage?
     var grid = 0
+    var columns = 0
     var heat: [Float]?
     var actionHeats: [Insight.ActionHeat] = []
     var keys: [Insight.Likelihood] = []
@@ -93,7 +94,7 @@ struct InsideState {
         let i = f.insight
         image = f.vision ?? image
         if let h = i.heat {
-            heat = (heat?.count == h.count && grid == i.grid) ? zip(heat!, h).map { $0 * 0.5 + $1 * 0.5 } : h
+            heat = (heat?.count == h.count && grid == i.grid && columns == i.columns) ? zip(heat!, h).map { $0 * 0.5 + $1 * 0.5 } : h
         }
         if !i.actionTargets.isEmpty || !i.actionHeats.isEmpty {
             // keep a map per current action; refresh the ones worked out this time (one per update, in turn)
@@ -109,7 +110,7 @@ struct InsideState {
                 return old.map { Insight.ActionHeat(id: t.id, label: t.label, values: $0.values) }
             }
         }
-        if i.grid > 0 { grid = i.grid }
+        if i.grid > 0 { grid = i.grid; columns = i.columns }
         if !i.keys.isEmpty || !i.pointer.isEmpty || i.mouse != nil { keys = i.keys; pointer = i.pointer; mouse = i.mouse; confidence = i.confidence }
         if !i.memory.isEmpty { memory = i.memory; peakImage = f.peakImage; peakSecondsAgo = f.peakSecondsAgo }
         if let m = f.mind {

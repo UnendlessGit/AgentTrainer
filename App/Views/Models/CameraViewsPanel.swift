@@ -6,8 +6,12 @@ import SwiftUI
 /// number (given with a right-click in the window picker). Stays editable after training.
 struct CameraViewsPanel: View {
     @Binding var views: ViewsConfig?
+    /// Main picture width and height.
     let frameSize: Int
+    var frameHeight: Int? = nil
     let trained: Bool
+
+    private var height: Int { frameHeight ?? frameSize }
 
     private var config: ViewsConfig { views ?? ViewsConfig() }
 
@@ -53,7 +57,7 @@ struct CameraViewsPanel: View {
         }
     }
 
-    private var sizes: [Int] { config.mode == .tiled ? ViewsConfig.sizes.filter { $0 <= frameSize / 2 } : ViewsConfig.sizes }
+    private var sizes: [Int] { config.mode == .tiled ? ViewsConfig.sizes.filter { $0 <= height / 2 } : ViewsConfig.sizes }
 
     private var footer: String {
         if config.extras.isEmpty {
@@ -81,7 +85,7 @@ struct CameraViewsPanel: View {
             update { c in
                 c[keyPath: key] = v
                 // tiles must fit: shrink oversized ones when switching to tiled
-                if c.mode == .tiled { for i in c.extras.indices where c.extras[i].size > frameSize / 2 { c.extras[i].size = frameSize / 2 / 16 * 16 } }
+                if c.mode == .tiled { for i in c.extras.indices where c.extras[i].size > height / 2 { c.extras[i].size = max(16, height / 2 / 16 * 16) } }
             }
         })
     }

@@ -80,6 +80,7 @@ public enum RecordingSplitter {
                 m.name = "\(meta.name) · \(k + 1) of \(n)"
                 m.createdAt = meta.createdAt.addingTimeInterval(a)
                 m.droppedFrames = Int(Double(meta.droppedFrames) * Double(i1 - i0) / Double(max(frames.count, 1)))
+                m.pseudoLabels = nil   // an imported video's guessed inputs aren't split with it: guess again per part
                 let dest = unique(folder, m.name)
                 let tmp = folder.appendingPathComponent(".\(m.id.uuidString).splitting", isDirectory: true)
                 try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)

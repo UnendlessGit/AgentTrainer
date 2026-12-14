@@ -118,6 +118,9 @@ public final class PolicyModel: Module {
     // Reinforcement learning (models trained in a game): environment inputs and the value head.
     @ModuleInfo(key: "rl_obs") var rlObs: ObservationEncoder?
     @ModuleInfo(key: "rl_value") var rlValue: ValueHead?
+    /// Good-moves labels (unknown / good / bad), added to the thinking token; starts at zero, so a
+    /// model plays exactly as before until good-moves training teaches it the labels.
+    @ModuleInfo(key: "rl_quality") var rlQuality: Embedding?
     // Extra camera views (token mode), keyed by ExtraView.id.
     @ModuleInfo(key: "view_tokens") var viewTokens: [String: ViewTokenizer]
     /// Training-only extra goal: predict the previous action from the a_out state (inverse dynamics).
@@ -159,12 +162,16 @@ public final class PolicyModel: Module {
         self.layout = PolicyLayout(thinkingTokens: a.imageTypeExtras, slots: a.historyTokens(slots: actions.slotCount))
         let d = a.width
         let dropout = Float(a.dropout)
-        _vision.wrappedValue = ConvTokenizer(frameSize: a.frameSize, width: d, stochasticDepth: Float(a.stochasticDepth), tokens: a.imageTokenCount,
+        // ViT eyes don't use the stem: it is kept (small, unused) so the module tree stays the same.
+        _vision.wrappedValue = ConvTokenizer(frameSize: a.usesViT ? 32 : a.frameSize, frameHeight: a.usesViT ? 32 : a.frameHeight, width: d,
+                                             stochasticDepth: Float(a.stochasticDepth), tokens: a.imageTokenCount,
                                              kind: a.resolvedImageTokenizer)
         if auxiliary { _auxPrevious.wrappedValue = AuxActionHead(width: d, actions: actions) }
-        if a.usesViT { _eyes.wrappedValue = ViTEyes(kind: a.resolvedEncoder, frameSize: a.frameSize, tokens: a.imageTokenCount, width: d) }
+        if a.usesViT { _eyes.wrappedValue = ViTEyes(kind: a.resolvedEncoder, frameSize: a.frameSize, frameHeight: a.frameHeight, tokens: a.imageTokenCount, width: d) }
         if a.usesPlans {
-            _planHead.wrappedValue = PlanHead(width: d, steps: a.planSteps, outputs: actions.planWidth, held: actions.planHeldCount)
+            _planHead.wrappedValue = PlanHead(width: d, steps: a.planSteps, outputs: actions.planWidth, held: actions.planHeldCount,
+                                              layers: a.decoderLayers, heads: a.decoderHeads, sinks: a.decoderSinks, dropout: dropout,
+                                              flow: a.usesFlowMouse && actions.movesMouse)
             if a.historyTokens(slots: actions.slotCount) > 0 {
                 _planHistory.wrappedValue = Linear(actions.planWidth, d)
                 _planUnknown.wrappedValue = MLXArray.zeros([1, d])
@@ -200,6 +207,9 @@ public final class PolicyModel: Module {
         if reinforcement {
             _rlObs.wrappedValue = ObservationEncoder(slots: ReinforcementSettings.inputSlots, hidden: min(256, max(64, d / 4)), width: d)
             _rlValue.wrappedValue = ValueHead(width: d)
+            let q = Embedding(embeddingCount: 3, dimensions: d)
+            q.update(parameters: ModuleParameters.unflattened(["weight": MLXArray.zeros([3, d])]))
+            _rlQuality.wrappedValue = q
         }
         var views: [String: ViewTokenizer] = [:]
         if a.views?.mode == .tokens { for v in a.extraViews { views[v.id] = ViewTokenizer(size: v.size, width: d) } }
@@ -224,13 +234,25 @@ public final class PolicyModel: Module {
     public var computeDType: DType { imgPos.dtype }
 
     /// Parameters a low-precision compute copy keeps in fp32: embedding tables, whose gradient is a
-    /// scatter-add of thousands of contributions into a few rows (in bf16 that lost up to ~18%).
-    public static func keepsFP32(_ key: String) -> Bool { key.hasPrefix("emb_") || key.hasPrefix("byte_emb") || key.hasPrefix("rl_") }
+    /// scatter-add of thousands of contributions into a few rows (in bf16 that lost up to ~18%), and
+    /// frozen pretrained eyes (the feature cache and Run encode in fp32 too).
+    public static func keepsFP32(_ key: String) -> Bool {
+        key.hasPrefix("emb_") || key.hasPrefix("byte_emb") || key.hasPrefix("rl_") || key.hasPrefix("eyes.encoder.")
+    }
 
     /// The environment inputs' contribution to the thinking token (`[..., D]`), nil without inputs.
     func observationExtra(_ o: ObservationInputs?) -> MLXArray? {
         guard let o, let enc = rlObs else { return nil }
-        return enc(o).asType(computeDType)
+        var e = enc(o)
+        // label 0 (unknown) adds nothing, so its row never moves from zero
+        if let q = o.quality, let emb = rlQuality { e = e + (emb(q) * (q .> 0).expandedDimensions(axis: -1)).asType(e.dtype) }
+        return e.asType(computeDType)
+    }
+
+    /// A good-moves label's contribution to the thinking token (`[1, D]`; nil without one).
+    func qualityExtra(_ q: Int32) -> MLXArray? {
+        guard let emb = rlQuality else { return nil }
+        return emb(MLXArray([q])).asType(computeDType)
     }
 
     // MARK: Pieces shared by training and streaming
@@ -239,7 +261,7 @@ public final class PolicyModel: Module {
     /// frames are that many clips of equal length; gradient frames are spread evenly over them.
     func imageTokens(_ frames: MLXArray, groups: Int = 1) -> MLXArray {
         let n = frames.dim(0)
-        if let eyes { return eyes.tokens(fromFeatures: eyes.features(frames)) + imgPos }
+        if let eyes { return eyeTokens(eyes, frames) }
         guard training, visionGradientFrames > 0, n > visionGradientFrames else {
             return vision.tokens(flat: stemChunked(normalize(frames)).reshaped(n, -1)) + imgPos
         }
@@ -268,6 +290,28 @@ public final class PolicyModel: Module {
         let scaled = sub + (sub - stopGradient(sub)) * (Float(n) / Float(k) - 1)
         let mixed = concatenated([scaled, rest], axis: 0)[argSort(perm)]
         return vision.tokens(flat: mixed) + imgPos
+    }
+
+    /// Pretrained eyes' image tokens. Fine-tuned eyes in training: every frame is encoded, but only
+    /// `visionGradientFrames` of them (random) carry gradients into the encoder, scaled by n/k so the
+    /// estimate is unbiased (as for the stem); their values are exactly the plain encoding.
+    func eyeTokens(_ eyes: ViTEyes, _ frames: MLXArray) -> MLXArray {
+        let n = frames.dim(0), k = visionGradientFrames
+        guard training, eyes.trainable, k > 0, n > k else { return eyes.tokens(fromFeatures: eyesChunked(eyes, frames)) + imgPos }
+        let order = argSort(MLXRandom.uniform(0 ..< 1, [n])).asType(.int32)
+        let gradIdx = order[0 ..< k], restIdx = order[k...]
+        let sub = eyesChunked(eyes, frames[gradIdx])
+        let rest = stopGradient(eyesChunked(eyes, frames[restIdx]))
+        let scaled = sub + (sub - stopGradient(sub)) * (Float(n) / Float(k) - 1)
+        let all = concatenated([scaled, rest], axis: 0)[argSort(concatenated([gradIdx, restIdx], axis: 0))]
+        return eyes.tokens(fromFeatures: all) + imgPos
+    }
+
+    /// The eyes over many frames in chunks of `stemChunk` (a game sharing the GPU can't time it out).
+    func eyesChunked(_ eyes: ViTEyes, _ frames: MLXArray) -> MLXArray {
+        let n = frames.dim(0), c = max(1, Self.stemChunk)
+        guard n > c else { return eyes.features(frames) }
+        return concatenated(stride(from: 0, to: n, by: c).map { eyes.features(frames[$0 ..< min(n, $0 + c)]) }, axis: 0)
     }
 
     /// Frames per EfficientNet dispatch. One convolution over thousands of frames can run long
@@ -474,6 +518,12 @@ public final class PolicyModel: Module {
     }
 
     /// The forward pass plus the value head's estimate for every step (`[B, T]`), for reinforcement learning.
+    /// The value head on decision states `[..., D]` (zeros without one).
+    public func values(aOut: MLXArray) -> MLXArray {
+        guard let head = rlValue else { return MLXArray.zeros(Array(aOut.shape.dropLast())) }
+        return head(aOut)
+    }
+
     public func forwardWithValues(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
                                   historyKeep: MLXArray? = nil, language: LanguageInputs? = nil, observations: ObservationInputs? = nil,
                                   views: ViewInputs? = nil) -> (logits: PolicyLogits, values: MLXArray) {
@@ -601,30 +651,130 @@ public final class AuxActionHead: Module {
     public func callAsFunction(_ x: MLXArray) -> MLXArray { out(silu(hidden(x))) }
 }
 
-/// Plans: the next `steps` act steps from an a_out state. Each step shares the same small MLP, told
-/// which step it is by a learned offset; out come held logits for every key and pointer event, then
-/// the mouse (x, y) before tanh.
+/// Plans: a small decoder like Pixel2Play's action decoder. The projected `a_out` and one token
+/// per plan step (a learned position each) go through `layers` transformer layers (each step sees
+/// a_out and the steps before it); each step's token becomes its plan row: a held logit per key and
+/// pointer event, and the mouse (x, y).
+///
+/// A plain MLP on a_out (the first version) learned only how often each key is held, never when:
+/// it drove ~30× more gradient into the shared trunk and stem than Classic's decoder does, mostly
+/// "raise every key" while the held biases climbed from their start, and that wore away the stem's
+/// pretrained features. Going through a decoder like Classic's, and starting each held bias at its
+/// share in the training data (`setHeldRates`), fixed it.
 public final class PlanHead: Module {
-    @ModuleInfo var hidden: Linear
-    @ParameterInfo(key: "step_pos") var stepPos: MLXArray
+    @ModuleInfo(key: "input_proj") var inputProj: Linear
+    @ParameterInfo(key: "pos_tokens") var posTokens: MLXArray
+    @ModuleInfo(key: "transformer_layers") var layers: [TransformerLayer]
     @ModuleInfo var out: Linear
+    /// Flow-matching mouse path (nil = the smooth regression above draws it).
+    @ModuleInfo public var flow: FlowMouseHead?
     public let steps: Int, outputs: Int
 
-    init(width: Int, steps: Int, outputs: Int, held: Int) {
+    init(width: Int, steps: Int, outputs: Int, held: Int, layers n: Int = 2, heads: Int = 2, sinks: Int = 0, dropout: Float = 0, flow: Bool = false) {
         self.steps = steps; self.outputs = outputs
-        _hidden.wrappedValue = Linear(width, 2 * width)
-        _stepPos.wrappedValue = MLXRandom.normal([steps, 2 * width]) * 0.02
-        let o = Linear(2 * width, outputs)
-        // Most keys are up most of the time: start every key and button at ~2% held, the mouse still.
+        if flow { _flow.wrappedValue = FlowMouseHead(width: width, steps: steps) }
+        _inputProj.wrappedValue = Linear(width, width, bias: true)
+        _posTokens.wrappedValue = MLXRandom.normal([steps + 1, width]) * 3.0
+        _layers.wrappedValue = (0 ..< max(1, n)).map { _ in
+            TransformerLayer(width: width, heads: max(1, heads), kvHeads: max(1, heads), dropout: dropout, sinks: sinks)
+        }
+        let o = Linear(width, outputs)
+        // Most keys are up most of the time: start every key and button at ~2% held (training starts
+        // them at their share in the data instead: `setHeldRates`), and the mouse exactly still: its
+        // rows start at zero, so the first updates don't push the trunk around to quieten a random
+        // mouse (with random rows, games without mouse movement learned to ignore the picture).
         let bias = (0 ..< outputs).map { $0 < held ? Float(-4) : 0 }
-        o.update(parameters: ModuleParameters.unflattened(["bias": MLXArray(bias)]))
+        let rowMask = MLXArray((0 ..< outputs).map { $0 < held ? Float(1) : 0 }).reshaped(outputs, 1)
+        o.update(parameters: ModuleParameters.unflattened(["bias": MLXArray(bias), "weight": o.weight * rowMask]))
         _out.wrappedValue = o
+    }
+
+    /// Starts each key's and button's held probability at its share in the training data (`rates`,
+    /// one per held output), so the first updates teach when, not how often.
+    public func setHeldRates(_ rates: [Float]) {
+        var b = out.bias!.asType(.float32).asArray(Float.self)
+        for (i, p) in rates.enumerated() where i < b.count { let q = min(0.98, max(0.002, p)); b[i] = log(q / (1 - q)) }
+        out.update(parameters: ModuleParameters.unflattened(["bias": MLXArray(b).asType(out.bias!.dtype)]))
     }
 
     /// `[..., D]` → `[..., steps, outputs]`.
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h = hidden(x).expandedDimensions(axis: -2) + stepPos.asType(x.dtype)
-        return out(silu(h))
+        let lead = Array(x.shape.dropLast()), D = x.dim(-1)
+        let n = lead.reduce(1, *)
+        let a = inputProj(x.reshaped(n, 1, D))
+        var h = concatenated([a, MLXArray.zeros([n, steps, D], dtype: a.dtype)], axis: 1) + posTokens.asType(a.dtype)
+        let mask = ActionDecoder.causalMask(steps + 1)
+        for layer in layers { h = layer(h, mask: mask) }
+        return out(h[0..., 1..., 0...]).reshaped(lead + [steps, outputs])
+    }
+}
+
+/// Plans' mouse path by flow matching (pi0-style, tiny): from noise to the path in a few Euler
+/// steps, conditioned on the decision state. Its input state is cut from the trunk's gradient
+/// (knowledge insulation, pi0.5): the smooth regression keeps teaching the trunk about the mouse,
+/// so a noisy flow head can't unsettle a trunk trained on little data.
+public final class FlowMouseHead: Module {
+    @ModuleInfo var cond: Linear
+    @ModuleInfo(key: "in_proj") var inProj: Linear
+    @ModuleInfo var mid: Linear
+    @ModuleInfo var out: Linear
+    public let steps: Int
+    static let hidden = 256, timeFeatures = 16
+    /// Euler steps when drawing a path.
+    public static var sampleSteps = 8
+
+    init(width: Int, steps: Int) {
+        self.steps = steps
+        let h = Self.hidden
+        _cond.wrappedValue = Linear(width, h)
+        _inProj.wrappedValue = Linear(steps * 2 + Self.timeFeatures, h)
+        _mid.wrappedValue = Linear(h, h)
+        let o = Linear(h, steps * 2)
+        o.update(parameters: ModuleParameters.unflattened(["weight": MLXArray.zeros([steps * 2, h]), "bias": MLXArray.zeros([steps * 2])]))
+        _out.wrappedValue = o
+    }
+
+    /// sin/cos features of the flow time τ `[...]` → `[..., timeFeatures]`.
+    static func timeEmbedding(_ t: MLXArray) -> MLXArray {
+        let half = timeFeatures / 2
+        let freqs = exp(MLXArray(0 ..< half).asType(.float32) * Float(-log(1000.0) / Double(half - 1)))
+        let a = t.asType(.float32).expandedDimensions(axis: -1) * freqs * 2 * Float.pi * 10
+        return concatenated([sin(a), cos(a)], axis: -1)
+    }
+
+    /// Velocity for path `x` `[..., steps, 2]` at time `t` `[...]` given decision states `state` `[..., D]`.
+    func velocity(_ x: MLXArray, t: MLXArray, state: MLXArray) -> MLXArray {
+        let lead = Array(x.shape.dropLast(2))
+        let inp = concatenated([x.reshaped(lead + [steps * 2]).asType(.float32), Self.timeEmbedding(t)], axis: -1)
+        var h = silu(inProj(inp.asType(inProj.weight.dtype)) + cond(state.asType(cond.weight.dtype)))
+        h = h + silu(mid(h))
+        return out(h).reshaped(lead + [steps, 2])
+    }
+
+    /// Flow-matching loss for target paths `[..., steps, 2]` (−1...1) with step weights `mask` `[..., steps]`.
+    public func loss(state: MLXArray, target: MLXArray, mask: MLXArray) -> MLXArray {
+        let s = stopGradient(state)
+        let lead = Array(target.shape.dropLast(2))
+        let t = MLXRandom.uniform(0 ..< 1, lead)
+        let noise = MLXRandom.normal(target.shape)
+        let tt = t.expandedDimensions(axes: [-1, -2])
+        let xt = tt * target.asType(.float32) + (1 - tt) * noise
+        let v = velocity(xt, t: t, state: s).asType(.float32)
+        let err = ((v - (target.asType(.float32) - noise)).square()).sum(axis: -1)
+        let w = mask.asType(.float32)
+        return (err * w).sum() / maximum(w.sum(), MLXArray(Float(1)))
+    }
+
+    /// Draws paths `[..., steps, 2]` (−1...1). `noiseScale` 0 = the path from zero noise (steady).
+    public func sample(state: MLXArray, noiseScale: Float = 1) -> MLXArray {
+        let lead = Array(state.shape.dropLast())
+        var x = MLXRandom.normal(lead + [steps, 2]) * noiseScale
+        let n = max(1, Self.sampleSteps)
+        for i in 0 ..< n {
+            let t = MLXArray.full(lead, values: MLXArray(Float(i) / Float(n)))
+            x = x + velocity(x, t: t, state: state).asType(.float32) / Float(n)
+        }
+        return clip(x, min: -1, max: 1)
     }
 }
 
@@ -634,12 +784,14 @@ extension PolicyModel {
 
     /// Loads the pretrained encoder of ViT eyes (no-op otherwise).
     public func loadEyes(pretrainedRoot root: URL = PolicyModel.pretrainedRoot) throws {
-        guard let eyes, let folder = eyes.kind.hubFolder else { return }
+        // loaded once: checkpoint swaps (Run, RL) leave the frozen encoder as it is
+        guard let eyes, let folder = eyes.kind.hubFolder, !eyes.pretrainedLoaded else { return }
         let url = root.appendingPathComponent("hub").appendingPathComponent(folder).appendingPathComponent("model.safetensors")
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw WeightIOError.mismatch("\(eyes.kind.label) isn't downloaded (Settings › Downloads)")
         }
         try eyes.loadPretrained(url)
         eyes.encoder.freeze()
+        eyes.pretrainedLoaded = true
     }
 }

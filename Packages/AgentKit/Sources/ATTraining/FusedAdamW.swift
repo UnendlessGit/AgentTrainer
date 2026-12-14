@@ -25,6 +25,8 @@ final class FusedAdamW {
     private let kernelFP32: @Sendable ([MLXArray]) -> [MLXArray]
     /// Parameters whose compute copy stays fp32.
     var keepsFP32: (String) -> Bool = { _ in false }
+    /// Share of the learning rate per parameter (e.g. fine-tuned pretrained eyes learn slower); 1 = all of it.
+    var learningRateScale: (String) -> Float = { _ in 1 }
     private var normFn: (@Sendable ([MLXArray]) -> [MLXArray])?
 
     init(learningRate: Float, betas: (Float, Float), eps: Float, weightDecay: Float, computeType: DType) {
@@ -85,13 +87,17 @@ final class FusedAdamW {
         }
         let params = Dictionary(uniqueKeysWithValues: master.parameters().flattened())
         let lr = MLXArray(learningRate)
+        var scaled: [Float: MLXArray] = [:]
         var newMaster: [(String, MLXArray)] = [], newCompute: [(String, MLXArray)] = []
         newMaster.reserveCapacity(grads.count); newCompute.reserveCapacity(grads.count)
         for (k, g) in grads {
             guard let p = params[k] else { continue }
             let t = (steps[k] ?? 0) + 1
             let (c1, c2) = correction(t)
-            let out = (keepsFP32(k) ? kernelFP32 : kernel)([p, g, m[k] ?? MLXArray.zeros(like: p), v[k] ?? MLXArray.zeros(like: p), lr, scale, c1, c2])
+            let s = learningRateScale(k)
+            let lrk: MLXArray
+            if s == 1 { lrk = lr } else if let x = scaled[s] { lrk = x } else { lrk = MLXArray(learningRate * s); scaled[s] = lrk }
+            let out = (keepsFP32(k) ? kernelFP32 : kernel)([p, g, m[k] ?? MLXArray.zeros(like: p), v[k] ?? MLXArray.zeros(like: p), lrk, scale, c1, c2])
             newMaster.append((k, out[0])); m[k] = out[1]; v[k] = out[2]; newCompute.append((k, out[3]))
             steps[k] = t
         }

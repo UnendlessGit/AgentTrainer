@@ -87,7 +87,7 @@ enum RunSelfTest {
             let (model, def, ckpt) = try await Task.detached { try ModelLoader.load(modelURL) }.value
             let bench: Double = await Task.detached {
                 let st = PolicyStepper(model: model)
-                let frames = PolicyModel.randomFrames(4, size: def.architecture.frameSize)
+                let frames = PolicyModel.randomFrames(4, for: def.architecture)
                 for i in 0 ..< 40 { _ = st.step(frame: frames[i % 4], text: nil) }
                 var total = 0.0
                 for i in 0 ..< 120 {

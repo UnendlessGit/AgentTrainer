@@ -150,9 +150,17 @@ final class TrainingController {
         }
         let split = Self.split(recs, fraction: model.definition.training.validationFraction, seed: model.definition.training.seed)
         let p = settings.paths
-        let req = TrainingRequest(modelURL: model.url, trainRecordings: split.train, validationRecordings: split.validation,
+        var req = TrainingRequest(modelURL: model.url, trainRecordings: split.train, validationRecordings: split.validation,
                                   cacheRoot: p.cacheRoot, pretrainedRoot: p.pretrainedRoot, resumeFrom: resumeFrom,
                                   memoryLimitGB: settings.stored.mlxMemoryLimitGB)
+        // A new model that starts from another one (used only while it has no checkpoints of its own).
+        if let s = model.definition.startFrom, model.checkpoints.isEmpty {
+            guard let other = models.entry(s.modelID) else {
+                errorMessage = "\(s.name), this model's starting point, is gone. Choose another starting point in Models → \(model.definition.name) → Overview."
+                return
+            }
+            req.startFromModel = other.url; req.startFromCheckpoint = s.checkpoint
+        }
         guard let data = try? JSONEncoder().encode(EngineJob.train(req)) else { return }
         errorMessage = nil
         progress = []; validation = []; logs = []; dataset = nil

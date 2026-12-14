@@ -89,6 +89,7 @@ struct ModelsView: View {
     func subtitle(_ m: ModelEntry) -> String {
         if m.checkpoints.contains("best"), let st = ModelPackage.checkpointState(m.url, name: "best") { return "\(m.definition.trainedSteps) steps · best \(st.step)" }
         if m.definition.isTrained { return "\(m.definition.trainedSteps) steps trained" }
+        if let s = m.definition.startFrom { return "Starts from \(s.name) · not trained" }
         return m.definition.initialization == .blank ? "Not trained" : "Pretrained · not trained"
     }
 }
@@ -261,9 +262,9 @@ struct ModelEditor: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Starting point").font(Theme.font(14, .semibold))
                         ForEach(ModelInitialization.allCases, id: \.self) { i in
-                            let on = def.initialization == i
+                            let on = def.initialization == i && def.startFrom == nil
                             Button {
-                                withAnimation(Theme.snappy) { def.initialization = i; applyInitialization(i) }
+                                withAnimation(Theme.snappy) { def.initialization = i; def.startFrom = nil; applyInitialization(i) }
                             } label: {
                                 HStack(alignment: .top, spacing: 12) {
                                     Circle().strokeBorder(on ? Theme.text : Theme.faint, lineWidth: on ? 5 : 1.5).frame(width: 16, height: 16).padding(.top, 2)
@@ -278,6 +279,7 @@ struct ModelEditor: View {
                             .buttonStyle(RowButtonStyle(selected: on, radius: 12))
                             .disabled(locked)
                         }
+                        StartingModelPicker(def: $def, models: app.models.models, locked: locked)
                         if def.initialization != .blank { PretrainedStatus(app: app, initialization: def.initialization).padding(.top, 4) }
                     }
                 }
@@ -388,7 +390,7 @@ struct ModelEditor: View {
         let hub = LanguageModels.visionEncoders[a.resolvedEncoder]
         let missing = hub.map { !app.hub.state($0).done } ?? false
         Row(title: "Eyes", detail: a.usesViT
-            ? "\(a.resolvedEncoder.label), pretrained and frozen: each recording is encoded once into the training cache, so training is fast. Its image tokens: the whole picture, or 4 or 16 regions with the whole picture added.\(missing ? " Not downloaded yet: Settings › Downloads." : "")"
+            ? "\(a.resolvedEncoder.label), pretrained. Its image tokens: the whole picture, or 4 or 16 regions with the whole picture added.\(missing ? " Not downloaded yet: Settings › Downloads." : "")"
             : "Pixel2Play's EfficientNet stem, trained along with the model.") {
             Picker("", selection: Binding(get: { a.resolvedEncoder }, set: { k in
                 def.architecture.encoder = k == .p2pStem ? nil : k
@@ -406,6 +408,20 @@ struct ModelEditor: View {
                 Button("Download \(hub.approximateBytes.bytesText)") { app.hub.start(hub) }.buttonStyle(.atSmallPrimary)
             }
         }
+        if a.usesViT {
+            Row(title: "Eyes training", detail: a.finetunesEyes
+                ? "Fine-tuned: the eyes learn too, slowly, from the frames themselves. Slower to train and uses more memory; may notice game-specific details frozen eyes miss."
+                : "Frozen: each recording is encoded once into the training cache, so training is fast. The eyes never change.") {
+                Segmented(options: EyesTraining.allCases.map { ($0, $0.label) },
+                          selection: Binding(get: { a.eyesTraining ?? .frozen }, set: { def.architecture.eyesTraining = $0 == .frozen ? nil : $0 }), compact: true)
+                    .disabled(shapeLocked)
+            }
+            if a.finetunesEyes {
+                LabeledSlider(title: "Eyes learning rate", value: Binding(get: { a.eyesLearningRateScale ?? 0.1 }, set: { def.architecture.eyesLearningRateScale = $0 }),
+                              range: 0.01 ... 1, step: 0.01, format: { String(format: "%.2f× the rest", $0) })
+                    .disabled(locked)
+            }
+        }
     }
 
     private var imageTokensBinding: Binding<Int> {
@@ -418,7 +434,7 @@ struct ModelEditor: View {
         let a = def.architecture
         let languageExtras = a.screenText || a.literalTyping
         return Rows(title: "Hands", footer: a.usesPlans
-            ? "Every time it looks, the model plans the next \(String(format: "%.2f", Double(a.planSteps) / Double(a.stepRateHz))) s (\(a.planSteps) actions at \(a.stepRateHz) a second): held or not for each key and button, and smooth mouse movement. Run plays the plan and makes a new one at every look. RL Training and the mind map use Classic hands for now."
+            ? "Every time it looks, the model plans the next \(String(format: "%.2f", Double(a.planSteps) / Double(a.stepRateHz))) s (\(a.planSteps) actions at \(a.stepRateHz) a second): held or not for each key and button, and smooth mouse movement. Run plays the plan and makes a new one at every look. RL Training learns with Good moves for plans (PPO needs Classic hands)."
             : "Pixel2Play's way: one action per act step, each key, button and mouse step chosen in turn (mouse in steps of a fixed size).") {
             Row(title: "How actions are chosen", detail: languageExtras ? "Plans don't read on-screen text or type yet (Vision & language)." : nil) {
                 Segmented(options: Hands.allCases.map { ($0, $0.label) },
@@ -428,7 +444,7 @@ struct ModelEditor: View {
             if a.usesPlans {
                 Row(title: "Look rate", detail: "Frames the model looks at per second. Fewer looks leave more time for each one; actions still go out at the act rate.") {
                     Picker("", selection: Binding(get: { a.lookRate }, set: { def.architecture.lookRateHz = $0 })) {
-                        ForEach(PolicyArchitecture.lookRates(act: a.stepRateHz).filter { $0 >= 2 }, id: \.self) { Text("\($0) / s").tag($0) }
+                        ForEach(PolicyArchitecture.lookRates(act: a.stepRateHz).filter { $0 >= 2 || $0 == a.lookRate }, id: \.self) { Text("\($0) / s").tag($0) }
                     }
                     .labelsHidden().fixedSize()
                     .disabled(locked)
@@ -436,6 +452,25 @@ struct ModelEditor: View {
                 LabeledSlider(title: "Plan length", value: Binding(get: { a.planSeconds ?? 0.25 }, set: { def.architecture.planSeconds = $0 }),
                               range: 0.1 ... 1, step: 0.05, format: { String(format: "%.2f s", $0) })
                     .disabled(locked)
+                if def.actions.movesMouse {
+                    Row(title: "Mouse path", detail: (a.mouseHead ?? .smooth) == .flow
+                        ? "Flow: draws a path from everything it learned you might do (8 small steps from noise), so two different moves stay two moves instead of averaging into one. Best for aiming and camera games; a little slower."
+                        : "Smooth: one best guess of the path. Fast and steady; where you might go either left or right, it averages.") {
+                        Segmented(options: MouseHead.allCases.map { ($0, $0.label) },
+                                  selection: Binding(get: { a.mouseHead ?? .smooth }, set: { def.architecture.mouseHead = $0 == .smooth ? nil : $0 }), compact: true)
+                            .disabled(locked)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledSlider(title: "Labeller", value: Binding(get: { a.labelDelaySeconds ?? 0 }, set: { def.architecture.labelDelaySeconds = $0 == 0 ? nil : $0 }),
+                                  range: 0 ... 0.5, step: 0.05, format: { $0 == 0 ? "off" : String(format: "sees %.2f s ahead", $0) })
+                        .disabled(locked)
+                    Text(a.isLabeller
+                         ? "This model doesn't play: it learns what was pressed from a moment of what followed, so it can guess the inputs of videos that have none (Library › Import Videos, then Guess Inputs). Train it on recordings of the same game; past actions stay off."
+                         : "Off: a normal model. On, the model becomes a labeller for imported videos instead of a player.")
+                        .font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                .onChange(of: a.isLabeller) { _, on in if on { def.architecture.pastActions = .off } }
             }
         }
     }
@@ -472,11 +507,22 @@ struct ModelEditor: View {
     private var visionLanguage: some View {
         VStack(alignment: .leading, spacing: 18) {
         HStack(alignment: .top, spacing: 18) {
-            Rows(title: "Vision", footer: "Frames are squashed to a square like Pixel2Play; the same GPU resize is used for training and running.") {
+            Rows(title: "Vision", footer: def.architecture.resolvedAspect == .wide
+                 ? "Frames keep a 16:9 widescreen shape, so nothing is squashed and the model sees more across. The same GPU resize is used for training and running."
+                 : "Frames are squashed to a square like Pixel2Play; the same GPU resize is used for training and running.") {
                 eyesRow
+                Row(title: "Picture shape", detail: def.architecture.resolvedAspect == .wide
+                    ? "Widescreen: the game's real shape. Costs about \(Int((Double(def.architecture.frameHeight) / Double(def.architecture.frameWidth) * 100).rounded()))% of a square picture's pixels at the same width."
+                    : "Square: the whole screen squashed to a square, as Pixel2Play does.") {
+                    Segmented(options: FrameAspect.allCases.map { ($0, $0.label) },
+                              selection: Binding(get: { def.architecture.resolvedAspect }, set: { def.architecture.frameAspect = $0 == .square ? nil : $0 }), compact: true)
+                        .disabled(shapeLocked)
+                }
                 Row(title: "Input size") {
                     Picker("", selection: $def.architecture.frameSize) {
-                        ForEach(def.architecture.resolvedEncoder.frameSizes, id: \.self) { Text("\($0) × \($0)").tag($0) }
+                        ForEach(def.architecture.resolvedEncoder.frameSizes, id: \.self) { w in
+                            Text("\(w) × \(def.architecture.frameHeight(width: w))").tag(w)
+                        }
                     }
                     .labelsHidden().fixedSize()
                     .disabled(shapeLocked)
@@ -516,7 +562,7 @@ struct ModelEditor: View {
             }
         }
         // Extra windows stay editable after training (new ones start switched off).
-        CameraViewsPanel(views: $def.architecture.views, frameSize: def.architecture.frameSize, trained: def.isTrained)
+        CameraViewsPanel(views: $def.architecture.views, frameSize: def.architecture.frameWidth, frameHeight: def.architecture.frameHeight, trained: def.isTrained)
         }
     }
 
@@ -564,6 +610,8 @@ struct ModelEditor: View {
     }
 
     func applyInitialization(_ i: ModelInitialization) {
+        // Pixel2Play's weights expect its own eyes and a square picture
+        if i != .blank { def.architecture.encoder = nil; def.architecture.frameAspect = nil; def.architecture.eyesTraining = nil }
         switch i {
         case .p2p150M: def.architecture.layers = 10; def.architecture.width = 1024; def.architecture.heads = 16; def.architecture.kvHeads = 16
             def.architecture.decoderLayers = 3; def.architecture.decoderHeads = 8; def.architecture.frameSize = 192; def.actions.keySlots = 4
@@ -582,7 +630,7 @@ struct ModelEditor: View {
             model.train(false)
             model.convert(to: .bfloat16)
             let stepper = PolicyStepper(model: model)
-            let frames = PolicyModel.randomFrames(2, size: arch.frameSize)
+            let frames = PolicyModel.randomFrames(2, for: arch)
             for i in 0 ..< arch.contextSteps + 5 { _ = stepper.step(frame: frames[i % 2], text: nil) }
             let t0 = Date()
             for i in 0 ..< 60 { _ = stepper.step(frame: frames[i % 2], text: nil) }
@@ -590,9 +638,11 @@ struct ModelEditor: View {
             MLX.GPU.clearCache()
             return r
         }.value
-        let budget = 1000 / Double(arch.stepRateHz)
+        // the model runs once per look (plans) or per act step (classic)
+        let rate = arch.lookRate, what = arch.usesPlans ? "look" : "decision"
+        let budget = 1000 / Double(rate)
         withAnimation(Theme.spring) {
-            bench = String(format: "%.1f ms per decision · up to %.0f per second %@", ms, 1000 / ms, ms < budget * 0.8 ? "✓" : "· too slow for \(arch.stepRateHz) Hz")
+            bench = String(format: "%.1f ms per %@ · up to %.0f per second %@", ms, what, 1000 / ms, ms < budget * 0.8 ? "✓" : "· too slow for \(rate) a second")
         }
     }
 }
@@ -786,6 +836,9 @@ struct TrainingPanels: View {
                                 value: $training.repeatDecay, range: 0.3 ... 1, step: 0.05, format: { $0 == 1 ? "off" : "\(Int(($0 * 100).rounded()))%" })
                     focusSlider("Skip idle stretches over", detail: "Leaves out of training what follows the first half second of a stretch with no input at all that lasts longer than this (menus, waiting, away).",
                                 value: $training.idleSeconds, range: 0 ... 30, step: 1, format: { $0 == 0 ? "off" : "\(Int($0)) s" })
+                    focusSlider("Corrections count", detail: "Correction recordings (your fixes while the AI ran, and Test Arena corrections) are trained this many times per pass. They're short and aimed exactly at the model's mistakes.",
+                                value: Binding(get: { Double(training.correctionRepeats) }, set: { training.correctionRepeats = Int($0) }),
+                                range: 1 ... 5, step: 1, format: { $0 == 1 ? "off" : "\(Int($0))×" })
                 }
                 Rows(title: "Extra goal", footer: "Trained alongside the main goal and dropped when the model runs, so it costs nothing in Run.") {
                     focusSlider("Predict what was just done", detail: pastActions == .off

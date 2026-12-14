@@ -75,11 +75,15 @@ final class PlanValidator {
         var mouseErr = 0.0, mouseN = 0, jerkPred = 0.0, jerkTrue = 0.0
         var dirs: [(Double, Double)] = []
         let hasHistory = model.planHistory != nil
+        // AT_PLAN_PROBE=1: per key / pointer event, how often it is held vs predicted (diagnostics)
+        let probe = ProcessInfo.processInfo.environment["AT_PLAN_PROBE"] != nil
+        var probeTrue = [Double](repeating: 0, count: nH), probeProb = [Double](repeating: 0, count: nH)
+        var probeRight = [Double](repeating: 0, count: nH), probeN = 0.0, probeOnTrue = [Int](repeating: 0, count: nH), probeOnPred = [Int](repeating: 0, count: nH)
         for ref in clips {
             guard let clip = try? loader.load(ref) else { continue }
-            let Sz = dataset.frameSize
+            let Sz = dataset.frameSize, Szh = dataset.frameHeight
             let cached = !clip.features.isEmpty
-            let frames = cached ? MLXArray.zeros([1, T, 1, 1, 3], dtype: .uint8) : MLXArray(clip.frames, [1, T, Sz, Sz, 3], dtype: .uint8)
+            let frames = cached ? MLXArray.zeros([1, T, 1, 1, 3], dtype: .uint8) : MLXArray(clip.frames, [1, T, Szh, Sz, 3], dtype: .uint8)
             let targets = MLXArray(clip.planTargets, [1, T, H, A]), mask = MLXArray(clip.planMask, [1, T, H])
             let history = MLXArray(clip.planHistory, [1, T, A])
             let (text, present) = embed(clip)
@@ -87,7 +91,7 @@ final class PlanValidator {
             let shown = model.architecture.views.map { ViewTiling.compose(main: frames, views: $0, inputs: vin) } ?? frames
             let img = cached ? Trainer.framesOrTokens(model, MLXArray(clip.features, [1, T, ViTEyes.cachedTokens, clip.features.count / (T * ViTEyes.cachedTokens * 2)], dtype: .float16), cached: true).1!
                 : model.clipImageTokens(shown)
-            let out = model.planForward(frames: frames, history: history, text: text, textPresent: present, imageTokens: img, views: vin).plan
+            let (out, aOut) = model.planForward(frames: frames, history: history, text: text, textPresent: present, imageTokens: img, views: vin)
             let parts = PlanLoss.compute(out, targets: targets, mask: mask, space: space)
             let rolled = concatenated([img[0..., (T / 2)..., 0..., 0...], img[0..., 0 ..< (T / 2), 0..., 0...]], axis: 1)
             let outShuffled = model.planForward(frames: frames, history: history, text: text, textPresent: present, imageTokens: rolled, views: vin).plan
@@ -99,7 +103,9 @@ final class PlanValidator {
                                           historyKeep: MLXArray.zeros([1, T], dtype: .bool), imageTokens: img, views: vin).plan
                 bl = PlanLoss.compute(o, targets: targets, mask: mask, space: space)
             }
-            let probs = sigmoid(out[.ellipsis, 0 ..< nH].asType(.float32)), mouse = tanh(out[.ellipsis, nH...].asType(.float32))
+            let probs = sigmoid(out[.ellipsis, 0 ..< nH].asType(.float32))
+            // flow mouse: its steadiest path (no noise), so scores don't vary from run to run
+            let mouse = model.planHead?.flow.map { $0.sample(state: aOut, noiseScale: 0) } ?? tanh(out[.ellipsis, nH...].asType(.float32))
             eval(parts.total, sh.total, kl, probs, mouse)
             if let bl { eval(bl.total) }
             let m = Double(mask.sum().item(Float.self))
@@ -124,10 +130,24 @@ final class PlanValidator {
                         if i < nK { if on { pk.insert(Int32(i)) }; if truth { tk.insert(Int32(i)) } }
                         else { if on { pp.insert(Int32(i)) }; if truth { tp.insert(Int32(i)) } }
                     }
+                    if probe, mk[base] > 0 {
+                        probeN += 1
+                        for i in 0 ..< nH {
+                            let pr = Double(p[base * nH + i]), tr = Double(clip.planTargets[base * A + i])
+                            probeTrue[i] += tr; probeProb[i] += pr; probeRight[i] += ((pr > 0.5) == (tr > 0.5)) ? 1 : 0
+                        }
+                    }
                     predK.append(pk); trueK.append(tk); predP.append(pp); trueP.append(tp)
                     act.append(mk[base] > 0)
                     pm.append((Double(mm[base * 2]), Double(mm[base * 2 + 1])))
                     tm.append((Double(clip.planTargets[base * A + nH]), Double(clip.planTargets[base * A + nH + 1])))
+                }
+            }
+            if probe {
+                for i in 0 ..< nH {
+                    let c = Int32(i), ps = i < nK ? predK : predP, ts = i < nK ? trueK : trueP
+                    for t in ps.indices where act[t] && ps[t].contains(c) && (t == 0 || !ps[t - 1].contains(c)) { probeOnPred[i] += 1 }
+                    for t in ts.indices where act[t] && ts[t].contains(c) && (t == 0 || !ts[t - 1].contains(c)) { probeOnTrue[i] += 1 }
                 }
             }
             keyStats.add(pred: predK, truth: trueK, mask: act)
@@ -147,6 +167,14 @@ final class PlanValidator {
             }
         }
         guard n > 0 else { return nil }
+        if probe, probeN > 0 {
+            let names = space.keys + space.pointerEvents.map(\.rawValue)
+            for i in 0 ..< nH {
+                print(String(format: "PROBE %@: held %.1f%% · predicted p %.1f%% · right at 0.5 %.1f%% · presses true %d pred %d",
+                             i < names.count ? names[i] : "\(i)", probeTrue[i] / probeN * 100, probeProb[i] / probeN * 100, probeRight[i] / probeN * 100,
+                             probeOnTrue[i], probeOnPred[i]))
+            }
+        }
         let loss = normal / n
         let dirAcc = dirs.isEmpty ? 0 : Double(dirs.filter { ($0.0 > 0) == ($0.1 > 0) }.count) / Double(dirs.count)
         // perplexity has no meaning for plans (held/not per key, continuous mouse): 0

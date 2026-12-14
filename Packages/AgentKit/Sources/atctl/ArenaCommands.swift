@@ -16,15 +16,16 @@ enum ArenaCommands {
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let episodes = o.int("--episodes", 4)
         let seconds = o.double("--minutes", 10) * 60 / Double(episodes)
-        // Demonstration seeds (1000 + episode) must never reach the exam seeds (50 000 and up).
-        guard 1000 + episodes <= Int(ExamSettings().seed) else { throw CLIError("Too many episodes: their seeds would overlap the exam's") }
+        // Demonstration seeds (--first-seed, default 1000, + episode) must never reach the exam seeds (50 000 and up).
+        let first = o.int("--first-seed", 1000)
+        guard first >= 0, first + episodes <= Int(ExamSettings().seed) else { throw CLIError("Those seeds would overlap the exam's (50 000 and up)") }
         let t0 = Date()
         for e in 0 ..< episodes {
-            let url = try ArenaRecorder.generate(mode: mode, seconds: seconds, seed: UInt64(1000 + e), destination: out, name: "\(mode.rawValue)-\(e)")
+            let url = try ArenaRecorder.generate(mode: mode, seconds: seconds, seed: UInt64(first + e), destination: out, name: "\(mode.rawValue)-\(e)")
             print("wrote \(url.lastPathComponent)")
         }
         print(String(format: "generated %.0f s of %@ demonstrations in %.1f s (seeds %d–%d; exams use %d and up)", seconds * Double(episodes), mode.rawValue,
-                     Date().timeIntervalSince(t0), 1000, 1000 + episodes - 1, Int(ExamSettings().seed)))
+                     Date().timeIntervalSince(t0), first, first + episodes - 1, Int(ExamSettings().seed)))
     }
 
     /// atctl train --model <x.atmodel> --data <folder> [--create gameP2P150|compact|appControl|tiny…] [--steps N]
@@ -55,11 +56,20 @@ enum ArenaCommands {
             if let h = o.value("--hands").flatMap(Hands.init(rawValue:)) { def.architecture.hands = h }
             if let l = o.value("--look-rate").flatMap(Int.init) { def.architecture.lookRateHz = l }
             if let p = o.value("--plan-seconds").flatMap(Double.init) { def.architecture.planSeconds = p }
+            if let m = o.value("--mouse-head").flatMap(MouseHead.init(rawValue:)) { def.architecture.mouseHead = m == .smooth ? nil : m }
+            // a labeller: --label-delay 0.1 (seconds)
+            if let d = o.value("--label-delay").flatMap(Double.init) { def.architecture.labelDelaySeconds = d }
             // Phase 3: --encoder dinov2Small|dinov2Base|dinov3Small [--frame-size N]
             if let e = o.value("--encoder").flatMap(VisionEncoderKind.init(rawValue:)) {
                 def.architecture.encoder = e == .p2pStem ? nil : e
                 def.architecture.frameSize = o.value("--frame-size").flatMap(Int.init) ?? (e.frameSizes.contains(224) ? 224 : e.frameSizes[0])
+            } else if let f = o.value("--frame-size").flatMap(Int.init) {
+                def.architecture.frameSize = f
             }
+            // --eyes fineTune [--eyes-lr 0.1] · --aspect wide
+            if let t = o.value("--eyes").flatMap(EyesTraining.init(rawValue:)) { def.architecture.eyesTraining = t == .frozen ? nil : t }
+            if let s = o.value("--eyes-lr").flatMap(Double.init) { def.architecture.eyesLearningRateScale = s }
+            if let f = o.value("--aspect").flatMap(FrameAspect.init(rawValue:)) { def.architecture.frameAspect = f == .square ? nil : f }
             try? FileManager.default.removeItem(at: modelURL)
             try ModelPackage.write(def, to: modelURL)
         } else if let steps = o.value("--steps").flatMap(Int.init) {
@@ -77,8 +87,10 @@ enum ArenaCommands {
         let recs = LibraryFileSystem(root: data).recordings(in: data, recursive: true).map(\.url)
         let split = (recs.count > 1 ? recs.dropFirst() : recs[...], recs.count > 1 ? [recs[0]] : [])
         let paths = AppPaths.standard
-        let req = TrainingRequest(modelURL: modelURL, trainRecordings: Array(split.0), validationRecordings: split.1,
+        var req = TrainingRequest(modelURL: modelURL, trainRecordings: Array(split.0), validationRecordings: split.1,
                                   cacheRoot: paths.cacheRoot, pretrainedRoot: paths.pretrainedRoot, memoryLimitGB: o.double("--memory", 24))
+        // --start-from other.atmodel [--start-checkpoint name]: a new model starts from another one's brain
+        if let s = o.value("--start-from") { req.startFromModel = URL(fileURLWithPath: s); req.startFromCheckpoint = o.value("--start-checkpoint") }
         let trainer = Trainer(request: req, encoderFactory: { LanguageModels.instructionEncoder(pretrainedRoot: paths.pretrainedRoot) }) { e in
             switch e {
             case .phase(let p, let m): print("[\(p.rawValue)] \(m)")
@@ -123,7 +135,7 @@ enum ArenaCommands {
     /// atctl arena-eval --model <x.atmodel> --mode chase [--seconds 60] [--temperature 1]
     static func evaluate(_ args: [String]) throws {
         let o = Options(args)
-        let (model, _, ckpt) = try ModelLoader.load(URL(fileURLWithPath: o.value("--model") ?? "model.atmodel"))
+        let (model, def, ckpt) = try ModelLoader.load(URL(fileURLWithPath: o.value("--model") ?? "model.atmodel"))
         let mode = ArenaGame.Mode(rawValue: o.value("--mode") ?? "chase")!
         let enc = LanguageModels.instructionEncoder(pretrainedRoot: AppPaths.standard.pretrainedRoot)
         if o.flag("--diagnose") {
@@ -135,7 +147,7 @@ enum ArenaCommands {
         for s in 0 ..< o.int("--episodes", 3) {
             let r = ArenaEvaluator.evaluate(model: model, mode: mode, seconds: o.double("--seconds", 60), seed: UInt64(50_000 + s),
                                             temperature: Float(o.double("--temperature", 1)), useHistory: !o.flag("--no-history"),
-                                            embed: { t in try? enc?.embed([t]).first }, encoder: enc,
+                                            embed: { t in try? enc?.embed([t]).first }, encoder: enc, goodMoves: def.learnsGoodMoves,
                                             trace: o.flag("--trace") && s == 0 ? { i, a, st in
                                                 if (i < 120 && i % 3 == 0) || i % 60 == 0 { print("  t=\(i) keys=\(a.keys.sorted()) \(st)") }
                                             } : nil)

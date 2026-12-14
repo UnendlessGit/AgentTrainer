@@ -97,7 +97,7 @@ struct HUDView: View {
         return HStack(alignment: .top, spacing: 14 * s) {
             if o.vision {
                 VStack(alignment: .leading, spacing: 5 * s) {
-                    AIViewWithHeat(image: state?.image ?? model.vision, heat: state?.heat, actionHeats: state?.actionHeats ?? [], grid: state?.grid ?? 0,
+                    AIViewWithHeat(image: state?.image ?? model.vision, heat: state?.heat, actionHeats: state?.actionHeats ?? [], grid: state?.grid ?? 0, columns: state?.columns ?? 0,
                                    mode: ins.enabled ? ins.heatmap : .off, opacity: ins.heatOpacity, size: vs, corner: 10 * s)
                     if ins.enabled, ins.heatmap != .off {
                         HeatLegend(mode: ins.heatmap, actionHeats: state?.actionHeats ?? [], scale: s).frame(width: vs, alignment: .leading)

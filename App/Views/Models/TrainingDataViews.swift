@@ -20,11 +20,15 @@ struct TrainingDataTotals {
     var recordings = 0
     var seconds = 0.0
     var corrections = 0
+    /// Imported videos: with guessed inputs (trained on) and without (skipped until labelled).
+    var labelledVideos = 0, unlabelledVideos = 0
 
     init(_ recs: [LibraryRecording]) {
         recordings = recs.count
         seconds = recs.reduce(0) { $0 + $1.meta.duration }
         corrections = recs.filter(\.meta.isCorrectionRun).count
+        labelledVideos = recs.filter { $0.meta.isVideoOnly && $0.meta.pseudoLabels != nil }.count
+        unlabelledVideos = recs.filter { $0.meta.isVideoOnly && $0.meta.pseudoLabels == nil }.count
     }
 
     @MainActor
@@ -37,6 +41,8 @@ struct TrainingDataTotals {
         guard recordings > 0 else { return "No recordings chosen" }
         var s = "\(recordings) recording\(recordings == 1 ? "" : "s") · \(seconds.durationText)"
         if corrections > 0 { s += " · \(corrections) correction\(corrections == 1 ? "" : "s")" }
+        if labelledVideos > 0 { s += " · \(labelledVideos) video\(labelledVideos == 1 ? "" : "s") with guessed inputs" }
+        if unlabelledVideos > 0 { s += " · \(unlabelledVideos) video\(unlabelledVideos == 1 ? "" : "s") skipped (no inputs yet)" }
         return s
     }
 }

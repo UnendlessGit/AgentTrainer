@@ -19,6 +19,7 @@ struct RLTrainingSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             overview
+            methodPanel
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 18) {
                     Rows(title: "Each update", footer: "The model plays whole episodes, then pauses the game to learn from them. Updates happen between episodes, never in the middle of one.") {
@@ -48,12 +49,14 @@ struct RLTrainingSection: View {
                 }
                 VStack(alignment: .leading, spacing: 18) {
                     Rows(title: "Behaviour") {
-                        slider("Exploration", detail: "Keeps the model trying different things. Raise it if it gets stuck doing the same thing; lower it once it plays well.",
+                        slider("Exploration", detail: "Keeps the model trying different things. Raise it if it gets stuck doing the same thing; lower it once it plays well." + (goodMoves ? " (PPO only.)" : ""),
                                value: bind(\.entropyCoefficient), range: 0 ... 0.03, step: 0.001, format: { String(format: "%.3f", $0) })
+                            .disabled(goodMoves)
                         slider("Stay near start", detail: isNew ? "Keeps the model close to where it started. Off suits a new model: there is nothing learned to keep yet." : "Keeps the model close to what it learned from recordings, so chasing rewards doesn't make it forget how to play.",
                                value: bind(\.stayCloseCoefficient), range: 0 ... 0.2, step: 0.01, format: { $0 == 0 ? "off" : String(format: "%.2f", $0) })
-                        slider("Change limit", detail: "The most a single update may change how likely any action is. Smaller is safer and slower.",
+                        slider("Change limit", detail: "The most a single update may change how likely any action is. Smaller is safer and slower." + (goodMoves ? " (PPO only.)" : ""),
                                value: bind(\.clip), range: 0.05 ... 0.4, step: 0.01, format: { "\(Int(($0 * 100).rounded()))%" })
+                            .disabled(goodMoves)
                     }
                     Rows(title: "Advanced") {
                         Row(title: "Reward-guess warm-up", detail: "Updates at the start where only the part that predicts rewards learns, so the first real updates aren't led by random guesses.") {
@@ -73,6 +76,31 @@ struct RLTrainingSection: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private var goodMoves: Bool { def.rlMethod == .goodMoves }
+
+    // MARK: Method
+
+    private var methodPanel: some View {
+        Rows(title: "Method", footer: goodMoves
+             ? "Every update learns from all recent play, not just the newest episodes: the reward-guessing part scores each decision, the ones that did better than expected become “good”, and the model learns to tell good moves from bad. When it plays (here and in Run) it asks for good moves. Uses failures too, so it needs less play than PPO."
+             : "PPO learns from the newest episodes only, nudging the model toward what earned more reward than expected, a little at a time. The standard choice; needs more play.") {
+            Row(title: "How it learns from rewards") {
+                Segmented(options: RLMethod.allCases.map { ($0, $0.label) },
+                          selection: Binding(get: { def.rlMethod }, set: { m in var h = hp; h.method = m; set(h) }), compact: true)
+                    .disabled(def.architecture.usesPlans)
+                    .help(def.architecture.usesPlans ? "Plan models learn with Good moves (PPO needs Classic hands)" : "")
+            }
+            if goodMoves {
+                slider("Good share", detail: "How many decisions count as good: the best ones by how much better than expected they did. Fewer is pickier.",
+                       value: bind(\.goodShare), range: 0.1 ... 0.6, step: 0.05, format: { "\(Int(($0 * 100).rounded()))%" })
+                slider("Learn without the label", detail: "Share of play studied without saying good or bad. The reward guess learns from these, and the model still plays sensibly when not asked.",
+                       value: bind(\.labelDropout), range: 0.1 ... 0.6, step: 0.05, format: { "\(Int(($0 * 100).rounded()))%" })
+                slider("Play remembered", detail: "How much of the most recent play (all RL sessions of this model) every update learns from. More reuses more of the past; each update takes longer.",
+                       value: bind(\.episodeMemoryMinutes), range: 5 ... 120, step: 5, format: { "\(Int($0)) min" })
             }
         }
     }

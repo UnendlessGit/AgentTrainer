@@ -17,7 +17,7 @@ enum StreamParityCommand {
         let model = PolicyModel(architecture: arch, actions: actions)
         model.train(false)
         let S = actions.slotCount
-        let frames = PolicyModel.randomFrames(T, size: arch.frameSize).reshaped(1, T, arch.frameSize, arch.frameSize, 3)
+        let frames = PolicyModel.randomFrames(T, for: arch).reshaped(1, T, arch.frameHeight, arch.frameWidth, 3)
         let counts = actions.slotClassCounts
         let acts = stacked((0 ..< S).map { MLXRandom.randInt(low: 0, high: counts[$0], [1, T]).asType(.int32) }, axis: -1)
         let text = MLXRandom.normal([1, T, 768]) * 0.05

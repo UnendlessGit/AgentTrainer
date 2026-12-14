@@ -56,7 +56,7 @@ struct InsideSettingsRows: View {
     }
 
     private var footer: String {
-        var s = "The grid is \(model.map { "\($0.definition.architecture.frameSize / 16)×\($0.definition.architecture.frameSize / 16)" } ?? "12×12") cells, so it shows regions, not outlines. Heatmaps are a guide to what matters to the model, not proof."
+        var s = "The grid is \(model.map { "\($0.definition.architecture.gridColumns)×\($0.definition.architecture.gridRows)" } ?? "12×12") cells, so it shows regions, not outlines. Heatmaps are a guide to what matters to the model, not proof."
         if running, options.enabled, costMs > 0 {
             s = String(format: "Now: %.1f ms per update%@. ", costMs, costMs > 20 ? " (enough to delay that decision a little: try Calm or Encoding)" : "") + s
         }

@@ -102,7 +102,7 @@ struct SettingsView: View {
                 PathRow(title: "Recordings library", url: app.settings.paths.libraryRoot) { u in settings.stored.libraryRoot = u.path; app.applyStorageRoots() }
                 PathRow(title: "Models and checkpoints", url: app.settings.paths.modelsRoot) { u in settings.stored.modelsRoot = u.path; app.applyStorageRoots() }
                 PathRow(title: "Training cache", url: app.settings.paths.cacheRoot) { u in settings.stored.cacheRoot = u.path; app.applyStorageRoots() }
-                CacheRow(cacheRoot: app.settings.paths.cacheRoot)
+                CacheRow(cacheRoot: app.settings.paths.cacheRoot, inUse: app.training.isActive || app.reinforce.isActive || app.exams.isRunning)
                 Row(title: "Default locations") {
                     Button("Reset") {
                         settings.stored.libraryRoot = nil; settings.stored.modelsRoot = nil; settings.stored.cacheRoot = nil
@@ -268,6 +268,8 @@ enum SystemInfo {
 /// button to empty it. Recordings are never touched; whatever is needed is rebuilt the next time.
 struct CacheRow: View {
     let cacheRoot: URL
+    /// Training, RL Training or an exam is reading the cache: clearing waits until they finish.
+    var inUse = false
     @State private var bytes: Int64?
     @State private var clearing = false
     var body: some View {
@@ -282,7 +284,8 @@ struct CacheRow: View {
                 }
             }
             .buttonStyle(.atSmallDestructive)
-            .disabled(clearing || bytes == 0)
+            .disabled(clearing || bytes == 0 || inUse)
+            .help(inUse ? "Training or an exam is using the cache: clear it when it finishes" : "Delete the cache; it is rebuilt the next time a model needs it")
         }
         .task(id: cacheRoot) {
             let root = cacheRoot

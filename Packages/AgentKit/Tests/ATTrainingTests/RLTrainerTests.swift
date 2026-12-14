@@ -3,6 +3,7 @@
 @testable import ATTraining
 import Foundation
 import MLX
+import MLXNN
 import MLXRandom
 import XCTest
 
@@ -90,6 +91,8 @@ final class RLTrainerTests: XCTestCase {
         var stratifiedStem = true
         /// Store the playing policy's log-probabilities and values with each decision.
         var storeStats = true
+        /// PPO (nil) or good moves.
+        var method: RLMethod?
 
         /// "new" or "old" (everything as before the second round of fixes), then factors switched to
         /// old ("-x") or new ("+x"): clips, stats, lambda, norm, compile, stem.
@@ -149,10 +152,14 @@ final class RLTrainerTests: XCTestCase {
         rl.hyperparameters.minibatchClips = 16
         rl.hyperparameters.saveEveryUpdates = 100
         if let l = cfg.lambda { rl.hyperparameters.creditHalfLifeSeconds = nil; rl.hyperparameters.gaeLambda = l }
+        rl.hyperparameters.method = cfg.method
+        // good moves relearns everything it remembers each update: keep the last ~3 updates' play
+        rl.hyperparameters.episodeMemoryMinutes = 3
         def.reinforcement = rl
         let modelURL = root.appendingPathComponent("rl-test.atmodel")
         try ModelPackage.write(def, to: modelURL)
-        let session = root.appendingPathComponent("session")
+        // laid out like the app's sessions (<model>-<time>/episodes/…), so good moves finds earlier episodes
+        let session = root.appendingPathComponent("rltest-1")
 
         let lock = NSCondition()
         var weights: URL?
@@ -192,11 +199,12 @@ final class RLTrainerTests: XCTestCase {
             model.train(false)
             let stepper = PolicyStepper(model: model)
             stepper.computesValue = cfg.storeStats // as in a game: PPO learns from the playing policy's own numbers
+            stepper.quality = cfg.method == .goodMoves ? 1 : nil
             var dirs: [URL] = []
             for _ in 0 ..< 32 {
                 episodeIndex += 1
                 stepper.reset()
-                let dir = session.appendingPathComponent("ep-\(episodeIndex)")
+                let dir = session.appendingPathComponent("episodes").appendingPathComponent("ep-\(episodeIndex)")
                 let writer = try RLEpisodeWriter(directory: dir, frameSize: 32, slots: space.slotCount, inputCount: 1)
                 var sum = 0.0
                 for _ in 0 ..< 20 {
@@ -231,6 +239,7 @@ final class RLTrainerTests: XCTestCase {
             model.train(false)
             for v: Float in [1, -1] {
                 let st = PolicyStepper(model: model)
+                st.quality = cfg.method == .goodMoves ? 1 : nil
                 var pa = 0, pd = 0
                 let n = 200
                 for _ in 0 ..< n {
@@ -259,6 +268,50 @@ final class RLTrainerTests: XCTestCase {
         XCTAssertGreaterThan(r.pressA[1] ?? 0, 0.5, "the policy should press A when the input is positive")
         XCTAssertLessThan(r.pressA[-1] ?? 1, 0.05, "and not when it's negative")
         XCTAssertGreaterThan(r.rewards.suffix(3).reduce(0, +) / 3, r.rewards.prefix(3).reduce(0, +) / 3 + 4)
+    }
+
+    /// Good moves on the same task (slow; AT_RL_LEARNING_TEST=1): labels from the value head's
+    /// advantages, every earlier episode reused, "good" asked for when playing.
+    func testGoodMovesLearnsToReadAnInput() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AT_RL_LEARNING_TEST"] != nil, "set AT_RL_LEARNING_TEST=1 to run the good-moves learning test")
+        var cfg = LearnConfig()
+        cfg.method = .goodMoves
+        let r = try runLearning(cfg)
+        print("Good-moves learning:", r.line)
+        XCTAssertGreaterThan(r.pressA[1] ?? 0, 0.5, "the policy should press A when the input is positive")
+        XCTAssertLessThan(r.pressA[-1] ?? 1, 0.1, "and not when it's negative")
+    }
+
+    func testGoodMovesLabels() {
+        // the best 30% by advantage are good (1), the rest bad (2)
+        let adv: [[Float]] = [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]
+        let l = RLTrainer.goodMovesLabels(adv, goodShare: 0.3)
+        XCTAssertEqual(l[0], [2, 2, 2, 2, 2])
+        XCTAssertEqual(l[1], [2, 2, 1, 1, 1])
+        XCTAssertEqual(RLTrainer.goodMovesLabels([[]], goodShare: 0.3), [[]])
+    }
+
+    /// The label starts at zero: asking for good moves changes nothing until training teaches it,
+    /// and "unknown" (0) never adds anything.
+    func testGoodMovesLabelStartsNeutral() {
+        MLXRandom.seed(3)
+        var a = PolicyArchitecture()
+        a.width = 64; a.layers = 1; a.heads = 2; a.kvHeads = 2; a.decoderHeads = 2; a.decoderLayers = 1; a.frameSize = 32
+        let m = PolicyModel(architecture: a, actions: .gameDefault, reinforcement: true)
+        m.train(false)
+        let frame = MLXRandom.randInt(low: 0, high: 256, [32, 32, 3]).asType(.uint8)
+        let S = m.actions.slotCount, forced = (0 ..< S).map { _ in Int32(0) }
+        let plain = PolicyStepper(model: m), asked = PolicyStepper(model: m)
+        asked.quality = 1
+        let p = plain.step(frame: frame, text: nil, forced: forced, returnLogits: true).logits!, q = asked.step(frame: frame, text: nil, forced: forced, returnLogits: true).logits!
+        XCTAssertEqual(p, q)
+        // a trained label row moves the output; row 0 stays out of it
+        m.update(parameters: ModuleParameters.unflattened(["rl_quality.weight": MLXRandom.normal([3, 64])]))
+        let o = ObservationInputs(values: MLXArray.zeros([1, 1, 1]), slots: MLXArray.zeros([1, 1, 1], dtype: .int32), present: MLXArray.zeros([1, 1, 1], dtype: .bool),
+                                  quality: MLXArray([Int32(0)], [1, 1]))
+        XCTAssertEqual(abs(m.observationExtra(o)!).max().item(Float.self), 0)
+        var o1 = o; o1.quality = MLXArray([Int32(1)], [1, 1])
+        XCTAssertGreaterThan(abs(m.observationExtra(o1)!).max().item(Float.self), 0)
     }
 
     /// Controlled comparisons (each run several minutes): AT_RL_EXPERIMENT="new:1,old:1,new-clips:2:6"

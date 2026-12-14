@@ -1,3 +1,4 @@
+import ATCapture
 import ATCore
 import ImageIO
 import SwiftUI
@@ -10,6 +11,8 @@ struct LibraryView: View {
     private var expanded: Set<URL> { get { app.libraryUI.expanded } nonmutating set { app.libraryUI.expanded = newValue } }
     private var search: String { get { app.libraryUI.search } nonmutating set { app.libraryUI.search = newValue } }
     @State private var newFolderParent: URL?
+    @State private var importingVideos = false
+    @State private var videoImport: String?
     @State private var renaming: URL?
     @State private var renamingMany: [URL] = []
     @State private var instructionFor: [URL] = []
@@ -173,6 +176,34 @@ struct LibraryView: View {
 
     // MARK: Sidebar
 
+    /// Where imported videos go: the selected folder, the selected recording's folder, or the Library itself.
+    private var importFolder: URL {
+        guard let u = selection.first else { return lib.fs.root }
+        var isDir: ObjCBool = false
+        if u.pathExtension != RecordingPackage.fileExtension, FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue { return u }
+        return u.deletingLastPathComponent()
+    }
+
+    private func importVideos(_ urls: [URL]) {
+        let folder = importFolder
+        videoImport = "Importing \(urls.count) video\(urls.count == 1 ? "" : "s")…"
+        Task {
+            var done = 0, failed: [String] = []
+            for u in urls {
+                let scoped = u.startAccessingSecurityScopedResource()
+                let r = await Task.detached { Result { try VideoImporter.importVideo(u, into: folder) } }.value
+                if scoped { u.stopAccessingSecurityScopedResource() }
+                if case .failure(let e) = r { failed.append("\(u.lastPathComponent): \(e.localizedDescription)") } else { done += 1 }
+                videoImport = "Imported \(done) of \(urls.count)…"
+            }
+            lib.refresh()
+            videoImport = failed.isEmpty ? nil : failed.joined(separator: "\n")
+            if failed.isEmpty { return }
+            try? await Task.sleep(for: .seconds(8))
+            videoImport = nil
+        }
+    }
+
     private var sidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -187,6 +218,10 @@ struct LibraryView: View {
                 .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 Button { nameField = ""; newFolderParent = lib.fs.root } label: { Image(systemName: "folder.badge.plus").font(.system(size: 14)) }
                     .buttonStyle(ATButtonStyle(kind: .secondary, height: 34)).help("New folder")
+                Button { importingVideos = true } label: { Image(systemName: "film.stack").font(.system(size: 13)) }
+                    .buttonStyle(ATButtonStyle(kind: .secondary, height: 34))
+                    .help("Import videos: gameplay without recorded input. A labeller model can guess their inputs so they can join training.")
+                    .disabled(videoImport != nil)
             }
             .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 10)
             // Filter once typing pauses, not on every keystroke.
@@ -195,6 +230,14 @@ struct LibraryView: View {
                 if !q.isEmpty { try? await Task.sleep(for: .milliseconds(120)) }
                 guard !Task.isCancelled else { return }
                 query = q
+            }
+            .fileImporter(isPresented: $importingVideos, allowedContentTypes: [.movie], allowsMultipleSelection: true) { result in
+                guard case .success(let urls) = result, !urls.isEmpty else { return }
+                importVideos(urls)
+            }
+            if let videoImport {
+                Text(videoImport).font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.horizontal, 16).padding(.bottom, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let e = lib.lastError {

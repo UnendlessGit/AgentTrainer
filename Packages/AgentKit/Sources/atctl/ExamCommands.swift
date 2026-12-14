@@ -72,13 +72,14 @@ enum ExamCommands {
         if o.flag("--write") { try ExamLog.append(r, model: url); print("saved to \(url.lastPathComponent)/\(ExamLog.file)") }
     }
 
-    /// atctl benchmark --model m.atmodel --folder "Freerunning" [--folder …] [--checkpoint X] [--clips 64] [--write]
+    /// atctl benchmark --model m.atmodel --folder "Freerunning" [--folder …] [--dir /any/folder …] [--checkpoint X] [--clips 64] [--write]
     /// Offline exam on held-out Library recordings (only read; see TrainingSplit.examRecordings).
     static func recordings(_ args: [String]) throws {
         let o = Options(args)
         let url = URL(fileURLWithPath: o.value("--model") ?? "model.atmodel")
         let folders = args.indices.filter { args[$0] == "--folder" && $0 + 1 < args.count }.map { args[$0 + 1] }
-        guard !folders.isEmpty else { throw CLIError("Give at least one --folder (relative to the Library).") }
+        let dirs = args.indices.filter { args[$0] == "--dir" && $0 + 1 < args.count }.map { args[$0 + 1] }
+        guard !folders.isEmpty || !dirs.isEmpty else { throw CLIError("Give at least one --folder (relative to the Library) or --dir (any folder of recordings).") }
         let def = try ModelPackage.read(url)
         let paths = AppPaths.standard
         let fs = LibraryFileSystem(root: paths.libraryRoot)
@@ -94,6 +95,13 @@ enum ExamCommands {
             let h = TrainingSplit.examRecordings(folder: r, modelFolders: trained ? modelRecs : nil,
                                                   fraction: def.training.validationFraction, seed: def.training.seed)
             print("\(f): \(r.count) recordings, scoring \(h.count) \(trained ? "this model held out" : "(default held-out share; the model never trained on this folder)")")
+            heldOut += h; all += r
+        }
+        for d in dirs {
+            let r = fs.recordings(in: URL(fileURLWithPath: d, isDirectory: true), recursive: false).map(\.url)
+            guard !r.isEmpty else { throw CLIError("No recordings in \(d)") }
+            let h = TrainingSplit.examRecordings(folder: r, modelFolders: nil, fraction: def.training.validationFraction, seed: def.training.seed)
+            print("\(d): \(r.count) recordings, scoring \(h.count)")
             heldOut += h; all += r
         }
         var s = ExamSettings()

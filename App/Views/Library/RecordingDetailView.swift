@@ -19,6 +19,8 @@ struct RecordingDetailView: View {
     @State private var comparing = false
     @State private var compareError: String?
     @State private var compareProgress = 0.0
+    @State private var labelling: Double?
+    @State private var labelMessage: String?
     @State private var comparedModel: URL?
     /// Recordings with extra windows play all of them together (nil without).
     @State private var multi: MultiViewPlayback?
@@ -49,6 +51,37 @@ struct RecordingDetailView: View {
         }
     }
 
+    /// Imported videos: guess their inputs with a labeller model (a plan model trained with a label delay).
+    @ViewBuilder private var labelMenu: some View {
+        let labellers = app.models.models.filter { $0.definition.architecture.isLabeller && !$0.checkpoints.isEmpty }
+        if let p = labelling {
+            ProgressView(value: p).tint(Theme.ai).frame(width: 90)
+        } else {
+            Menu {
+                if labellers.isEmpty { Text("No labeller yet: Models › Actions › Hands › Labeller") }
+                ForEach(labellers) { m in Button(m.definition.name) { guessInputs(with: m) } }
+            } label: { Text(recording.meta.pseudoLabels == nil ? "Guess Inputs…" : "Guess Again…") }
+            .menuStyle(.button).buttonStyle(.atSmall).fixedSize()
+            .help(labelMessage ?? "A labeller model watches the video and guesses what was pressed, so it can be trained on like a recording.")
+        }
+    }
+
+    private func guessInputs(with m: ModelEntry) {
+        let url = recording.url, model = m.url, cache = app.settings.paths.cacheRoot
+        labelling = 0
+        Task {
+            let r = await Task.detached {
+                Result { try PseudoLabeller.label(recording: url, modelURL: model, cacheRoot: cache) { f in Task { @MainActor in labelling = f } } }
+            }.value
+            labelling = nil
+            switch r {
+            case .success(let res): labelMessage = String(format: "Guessed %d steps (%.0f%% clear calls).", res.steps, res.info.confidentShare * 100)
+            case .failure(let e): labelMessage = e.localizedDescription
+            }
+            app.library.refresh()
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -57,12 +90,17 @@ struct RecordingDetailView: View {
                         HStack(spacing: 8) {
                             SectionLabel(app.library.relativeName(recording.folder))
                             if recording.meta.isCorrectionRun { CorrectionTag(model: recording.meta.modelName) }
+                            if recording.meta.isVideoOnly {
+                                Pill(text: recording.meta.pseudoLabels.map { "Video · inputs guessed by \($0.modelName)" } ?? "Video · no inputs", color: Theme.ai)
+                                    .help(recording.meta.pseudoLabels.map { String(format: "Imported video. Its inputs were guessed by %@ (%.0f%% of steps clear calls); training uses them.", $0.modelName, $0.confidentShare * 100) }
+                                          ?? "Imported video without input: training skips it until a labeller model guesses its inputs.")
+                            }
                         }
                         Text(recording.meta.name).displayStyle(38).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer(minLength: 12)
                     HStack(spacing: 8) {
-                        replayButton
+                        if recording.meta.isVideoOnly { labelMenu } else { replayButton }
                         Button("Rename", action: onRename).buttonStyle(.atSmall)
                         splitMenu
                         Menu {
@@ -107,7 +145,8 @@ struct RecordingDetailView: View {
                         replayInspector
                     }
                     VStack(alignment: .leading, spacing: 14) {
-                        ReplayPanel(app: app, recording: recording)
+                        // an imported video has no keys or mouse of its own to play back
+                        if !recording.meta.isVideoOnly { ReplayPanel(app: app, recording: recording) }
                         infoRows
                         PlayheadReader(playhead: playhead) { t in
                             AnnotationEditor(annotations: annBinding, currentTime: t, duration: recording.meta.duration, app: app, recording: recording)

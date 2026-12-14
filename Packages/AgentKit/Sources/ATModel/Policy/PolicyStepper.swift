@@ -69,6 +69,10 @@ public final class PolicyStepper {
     public var temperature: Float = 1
     /// When false, past actions are hidden from the model (it decides from what it sees only).
     public var useActionHistory = true
+    /// Good-moves models: the label asked for every step (1 = good; nil = none, as trained without one).
+    public var quality: Int32?
+    /// Flow mouse heads: noise scale of the drawn path (nil = follows the temperature, at most 1).
+    public var flowNoise: Float?
     /// RoPE positions are rebased once they exceed this. fp32 rotation angles lose ~position × 6e-8
     /// radians: 0.004 at 2^16 (training never goes past a few thousand), 0.06 at 2^20. Rebasing is
     /// one cheap rotation of the cache every couple of minutes.
@@ -298,6 +302,7 @@ public final class PolicyStepper {
                                                                              present: o.present.reshaped(1, -1))) {
             thinkingExtra = thinkingExtra.map { $0.reshaped(1, -1) + e } ?? e
         }
+        if let q = quality, let e = m.qualityExtra(q) { thinkingExtra = thinkingExtra.map { $0.reshaped(1, -1) + e } ?? e }
         if let p = previousAction { previous = MLXArray(p).reshaped(1, S) }
 
         // Tokens: actions(t-1) (none when past actions are off) then [text, image(s), thinking, a_out](t).
@@ -309,11 +314,11 @@ public final class PolicyStepper {
             : m.historyTokens(m.actionEmbeddings(previous), keep: useActionHistory ? nil : MLXArray([false]))
         let txt = textTokenFor(text)
         // The inside view's heatmaps need the stem's feature grid: build the token from it.
-        var features: MLXArray?
+        var features: MLXArray?, eyesCLS: MLXArray?
         let img: MLXArray
-        if imageToken == nil, request?.needsFeatures == true, m.eyes == nil {
-            let (f, t) = featuresAndToken(frame)
-            features = f
+        if imageToken == nil, request?.needsFeatures == true {
+            let (f, cls, t) = featuresAndToken(frame)
+            features = f; eyesCLS = cls
             img = t.reshaped(1, K, D)
         } else {
             img = (imageToken ?? compiledVision([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]).reshaped(1, K, D)
@@ -357,14 +362,17 @@ public final class PolicyStepper {
         if plans, let head = m.planHead {
             let nH = m.actions.planHeldCount
             let raw = head(aOutState.reshaped(1, D)).reshaped(head.steps, head.outputs).asType(.float32)
-            let held = sigmoid(raw[0..., 0 ..< nH] / max(Float(temperature), 1e-4)), mouse = tanh(raw[0..., nH...])
+            let held = sigmoid(raw[0..., 0 ..< nH] / max(Float(temperature), 1e-4))
+            // a flow mouse head draws the path (noise follows the temperature: 0 = its steadiest path)
+            let mouse = head.flow.map { $0.sample(state: aOutState.reshaped(1, D), noiseScale: flowNoise ?? min(1, Float(temperature))).reshaped(head.steps, 2) }
+                ?? tanh(raw[0..., nH...])
             let v = valueEstimate(aOutState)
             eval([held, mouse] + (v.map { [$0] } ?? []), keys, values)
             var result = StepResult(classes: [], logits: nil)
             result.plan = PlanOutput(steps: head.steps, heldCount: nH, held: held.asArray(Float.self), mouse: mouse.asArray(Float.self))
             result.value = v?.item(Float.self)
             if let request {
-                result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
+                result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, eyesCLS: eyesCLS, queries: queries,
                                          aOutState: aOutState, lang: langTokens, chosen: Array(repeating: 0, count: S), frame: frame)
             }
             stepIndex += 1
@@ -389,7 +397,7 @@ public final class PolicyStepper {
             result.logProb = logp.item(Float.self)
             result.value = v?.item(Float.self)
             if let request {
-                result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
+                result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, eyesCLS: eyesCLS, queries: queries,
                                          aOutState: aOutState, lang: langTokens, chosen: c, frame: frame)
             }
             stepIndex += 1
@@ -430,7 +438,7 @@ public final class PolicyStepper {
         result.logProb = sampledLogp ? logp.item(Float.self) : nil
         result.value = v?.item(Float.self)
         if let request {
-            result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
+            result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, eyesCLS: eyesCLS, queries: queries,
                                      aOutState: aOutState, lang: langTokens, chosen: c, frame: frame)
         }
         stepIndex += 1
@@ -438,7 +446,7 @@ public final class PolicyStepper {
     }
 
     private func insight(_ request: InsightRequest, inputs x: MLXArray, offset: MLXArray, mask: MLXArray, first: Int, features: MLXArray?,
-                         queries: [MLXArray], aOutState: MLXArray, lang: (summary: MLXArray?, memory: MLXArray, mask: MLXArray)?,
+                         eyesCLS: MLXArray?, queries: [MLXArray], aOutState: MLXArray, lang: (summary: MLXArray?, memory: MLXArray, mask: MLXArray)?,
                          chosen c: [Int32], frame: MLXArray) -> Insight {
         let m = model
         let S = m.actions.slotCount, D = m.width, H = layout.slots, K = m.architecture.imageTokenCount
@@ -449,7 +457,7 @@ public final class PolicyStepper {
         let act = H > 0 ? x[0..., 0 ..< H, 0...] : txt
         let think = x[0..., (H + 1 + K) ..< (x.dim(1) - 1), 0...], aOut = x[0..., (x.dim(1) - 1)..., 0...]
         let ctx = InsightContext(act: act, txt: txt, think: think, aOut: aOut, offset: offset, mask: mask, first: first, features: features,
-                                 queries: queries, aOutState: aOutState.reshaped(1, D), memory: lang?.memory, memoryMask: lang?.mask)
+                                 eyesCLS: eyesCLS, queries: queries, aOutState: aOutState.reshaped(1, D), memory: lang?.memory, memoryMask: lang?.mask)
         return makeInsight(request, ctx, chosen: c, frame: frame)
     }
 

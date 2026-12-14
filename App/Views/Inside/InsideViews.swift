@@ -32,21 +32,24 @@ enum InsidePalette {
 
 /// Turns grid heat values into a small RGBA image (scaled up smoothly when drawn).
 enum HeatImage {
-    static func single(_ values: [Float], grid: Int) -> CGImage? {
-        guard grid > 0, values.count == grid * grid else { return nil }
-        var px = [UInt8](repeating: 0, count: grid * grid * 4)
+    /// `grid` rows × `columns` (0: square) of values, row-major.
+    static func single(_ values: [Float], grid: Int, columns: Int = 0) -> CGImage? {
+        let cols = columns > 0 ? columns : grid
+        guard grid > 0, values.count == grid * cols else { return nil }
+        var px = [UInt8](repeating: 0, count: grid * cols * 4)
         for i in 0 ..< values.count {
             let (r, g, b, a) = InsidePalette.heat(values[i])
             px[i * 4] = UInt8(Int(r) * Int(a) / 255); px[i * 4 + 1] = UInt8(Int(g) * Int(a) / 255); px[i * 4 + 2] = UInt8(Int(b) * Int(a) / 255); px[i * 4 + 3] = a
         }
-        return make(px, grid)
+        return make(px, grid, cols)
     }
 
     /// Per-action maps blended: each cell takes the colours of the actions it pushes, by strength.
-    static func blended(_ heats: [[Float]], grid: Int) -> CGImage? {
-        guard grid > 0, !heats.isEmpty, heats.allSatisfy({ $0.count == grid * grid }) else { return nil }
-        var px = [UInt8](repeating: 0, count: grid * grid * 4)
-        for i in 0 ..< grid * grid {
+    static func blended(_ heats: [[Float]], grid: Int, columns: Int = 0) -> CGImage? {
+        let cols = columns > 0 ? columns : grid
+        guard grid > 0, !heats.isEmpty, heats.allSatisfy({ $0.count == grid * cols }) else { return nil }
+        var px = [UInt8](repeating: 0, count: grid * cols * 4)
+        for i in 0 ..< grid * cols {
             var r = 0.0, g = 0.0, b = 0.0, total = 0.0, peak = 0.0
             for (k, h) in heats.enumerated() {
                 let v = Double(max(0, h[i]))
@@ -58,12 +61,12 @@ enum HeatImage {
             px[i * 4] = UInt8(min(255, r / total * 255 * a)); px[i * 4 + 1] = UInt8(min(255, g / total * 255 * a)); px[i * 4 + 2] = UInt8(min(255, b / total * 255 * a))
             px[i * 4 + 3] = UInt8(a * 255)
         }
-        return make(px, grid)
+        return make(px, grid, cols)
     }
 
-    private static func make(_ px: [UInt8], _ grid: Int) -> CGImage? {
+    private static func make(_ px: [UInt8], _ rows: Int, _ cols: Int) -> CGImage? {
         guard let provider = CGDataProvider(data: Data(px) as CFData) else { return nil }
-        return CGImage(width: grid, height: grid, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: grid * 4, space: CGColorSpaceCreateDeviceRGB(),
+        return CGImage(width: cols, height: rows, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: cols * 4, space: CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider, decode: nil,
                        shouldInterpolate: true, intent: .defaultIntent)
     }
@@ -75,6 +78,8 @@ struct AIViewWithHeat: View {
     var heat: [Float]?
     var actionHeats: [Insight.ActionHeat] = []
     var grid: Int = 0
+    /// Heatmap columns (0: as many as rows).
+    var columns: Int = 0
     var mode: InsightHeatmapMode = .off
     var opacity: Double = 0.7
     var size: CGFloat = 160
@@ -91,15 +96,21 @@ struct AIViewWithHeat: View {
                     .transition(.opacity)
             }
         }
-        .frame(width: size, height: size)
+        .frame(width: size, height: height)
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous).strokeBorder(Theme.hairlineStrong))
     }
 
+    /// `size` is the width; widescreen pictures are shorter.
+    private var height: CGFloat {
+        guard let image, image.width > 0 else { return size }
+        return (size * CGFloat(image.height) / CGFloat(image.width)).rounded()
+    }
+
     private var overlay: CGImage? {
         switch mode {
-        case .perAction: HeatImage.blended(actionHeats.map(\.values), grid: grid)
-        case .decision, .encoding: heat.flatMap { HeatImage.single($0, grid: grid) }
+        case .perAction: HeatImage.blended(actionHeats.map(\.values), grid: grid, columns: columns)
+        case .decision, .encoding: heat.flatMap { HeatImage.single($0, grid: grid, columns: columns) }
         case .off: nil
         }
     }

@@ -110,10 +110,6 @@ final class ReinforceController {
     func start(model entry: ModelEntry) async {
         guard phase == .idle else { return }
         errorMessage = nil
-        if entry.definition.architecture.usesPlans {
-            errorMessage = "RL Training works with Classic hands for now. \(entry.definition.name) plans its actions (Models › Actions › Hands)."
-            return
-        }
         if runner.isRunning { errorMessage = "Stop the AI in the Run tab first: RL Training plays in the same window."; return }
         if runner.targets.isEmpty { await runner.refreshTargets() }
         guard runner.selectedTarget != nil else { errorMessage = "Choose the game's window or display in the Run tab first."; return }
@@ -164,8 +160,36 @@ final class ReinforceController {
         hud.hide()
         timer?.invalidate(); timer = nil
         models.refresh()
-        if let s = session { try? FileManager.default.removeItem(at: s) }
+        // good moves learns from past sessions too: keep this one's episodes (pruned to its memory)
+        if let s = session {
+            if let id = modelID, let e = models.entry(id), e.definition.rlMethod == .goodMoves {
+                pruneRemembered(e)
+                let left = (try? FileManager.default.contentsOfDirectory(atPath: s.appendingPathComponent("episodes").path)) ?? []
+                if left.isEmpty { try? FileManager.default.removeItem(at: s) }
+            } else {
+                try? FileManager.default.removeItem(at: s)
+            }
+        }
         session = nil
+    }
+
+    /// Good moves: this model's kept episodes (every session) beyond its "Play remembered" are deleted, oldest first.
+    private func pruneRemembered(_ e: ModelEntry) {
+        guard let s = session else { return }
+        let fm = FileManager.default
+        let prefix = String(e.id.uuidString.prefix(8)) + "-"
+        let minutes = e.definition.reinforcement?.hyperparameters.episodeMemoryMinutes ?? 30
+        var budget = minutes * 60 * Double(e.definition.architecture.stepRateHz) * 1.2   // a little spare: training picks the newest
+        var all: [(Date, URL, Int)] = []
+        for d in (try? fm.contentsOfDirectory(at: s.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? [] where d.lastPathComponent.hasPrefix(prefix) {
+            for ep in (try? fm.contentsOfDirectory(at: d.appendingPathComponent("episodes"), includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+                let steps = (try? JSONSerialization.jsonObject(with: Data(contentsOf: ep.appendingPathComponent("meta.json")))) .flatMap { ($0 as? [String: Any])?["steps"] as? Int } ?? 0
+                all.append(((try? ep.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast, ep, steps))
+            }
+        }
+        for (_, url, steps) in all.sorted(by: { $0.0 > $1.0 }) {
+            if budget > 0 { budget -= Double(steps) } else { try? fm.removeItem(at: url) }
+        }
     }
 
     private func stopRuntime() {
@@ -193,6 +217,7 @@ final class ReinforceController {
                 return m
             }.value
             var o = runner.runtimeOptions(target: target)
+            o.asksForGoodMoves = true   // good moves learns from what it plays when asked (Run's toggle is for Run)
             // PPO learns from what the policy really chose: sample at temperature 1, keep its own history.
             o.temperature = 1
             o.dryRun = false
@@ -206,6 +231,8 @@ final class ReinforceController {
             let c = RLCollector(directory: session.appendingPathComponent("episodes"), frameSize: def.architecture.frameSize, slotCount: def.actions.slotCount,
                                 stepRateHz: def.architecture.stepRateHz, usesActionHistory: o.useActionHistory,
                                 goKeyCode: goKey, assignSlots: { registry.slots(for: $0) }, pressGo: { [weak rt] in rt?.tapKey(goKey) })
+            c.frameHeight = def.architecture.frameHeight
+            if def.architecture.usesPlans { c.planLayout = (def.architecture.actStepsPerLook, def.actions.planWidth) }
             c.setPolicyVersion(update)
             // token-mode camera views are stored with each episode (tiled ones are in the main frames)
             if def.architecture.views?.mode == .tokens { c.viewSizes = Dictionary(uniqueKeysWithValues: def.architecture.extraViews.map { ($0.id, $0.size) }) }
@@ -266,8 +293,10 @@ final class ReinforceController {
     private func updated(_ s: RLUpdateStats) {
         updates.append(s)
         models.refresh()
-        // the episodes are learned from: free the disk space
-        if let dir = session?.appendingPathComponent("episodes"),
+        // the episodes are learned from: free the disk space (good moves keeps them, up to its memory)
+        if let id = modelID, let e = models.entry(id), e.definition.rlMethod == .goodMoves {
+            pruneRemembered(e)
+        } else if let dir = session?.appendingPathComponent("episodes"),
            let used = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
             let keep = Set(pending.map(\.standardizedFileURL))
             for u in used where !keep.contains(u.standardizedFileURL) { try? FileManager.default.removeItem(at: u) }

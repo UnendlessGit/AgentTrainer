@@ -93,12 +93,13 @@ struct ArenaView: View {
         let url = e.url, m = mode, root = app.settings.paths.pretrainedRoot
         result = await Task.detached {
             do {
-                let (model, _, ckpt) = try ModelLoader.load(url)
+                let (model, def, ckpt) = try ModelLoader.load(url)
                 let enc = LanguageModels.instructionEncoder(pretrainedRoot: root)
                 var lines: [String] = []
                 var rel = 0.0
                 for s in 0 ..< 3 {
-                    let r = ArenaEvaluator.evaluate(model: model, mode: m, seconds: 60, seed: UInt64(9000 + s), embed: { t in try? enc?.embed([t]).first }, encoder: enc)
+                    let r = ArenaEvaluator.evaluate(model: model, mode: m, seconds: 60, seed: UInt64(9000 + s), embed: { t in try? enc?.embed([t]).first }, encoder: enc,
+                                                    goodMoves: def.learnsGoodMoves)
                     rel += r.relative / 3
                     lines.append("Episode \(s + 1): model \(r.score) · expert \(r.expertScore) · random \(r.randomScore)")
                 }

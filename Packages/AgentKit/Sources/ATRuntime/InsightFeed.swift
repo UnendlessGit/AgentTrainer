@@ -32,11 +32,12 @@ final class FrameHistory {
     private var frames: [Data?]
     private var head = 0
     let side = 56
-    private let source: Int
+    private let source: Int, sourceHeight: Int
 
-    init(capacity: Int, source: Int) {
+    init(capacity: Int, source: Int, sourceHeight: Int? = nil) {
         frames = Array(repeating: nil, count: max(1, capacity))
         self.source = source
+        self.sourceHeight = sourceHeight ?? source
     }
 
     func push(_ rgb: Data) {
@@ -44,9 +45,9 @@ final class FrameHistory {
         rgb.withUnsafeBytes { s in
             small.withUnsafeMutableBytes { d in
                 let sp = s.bindMemory(to: UInt8.self), dp = d.bindMemory(to: UInt8.self)
-                guard sp.count >= source * source * 3 else { return }
+                guard sp.count >= source * sourceHeight * 3 else { return }
                 for y in 0 ..< side {
-                    let sy = y * source / side
+                    let sy = y * sourceHeight / side
                     for x in 0 ..< side {
                         let sx = x * source / side
                         for c in 0 ..< 3 { dp[(y * side + x) * 3 + c] = sp[(sy * source + sx) * 3 + c] }

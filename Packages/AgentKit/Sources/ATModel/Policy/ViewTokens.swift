@@ -43,13 +43,13 @@ public struct ViewInputs {
 
 /// Tiled mode: extra views drawn as tiles along the bottom of the main picture (no extra tokens).
 public enum ViewTiling {
-    /// `main`: uint8 `[..., F, F, 3]`; each view's frames uint8 `[..., s, s, 3]` (same leading dims).
+    /// `main`: uint8 `[..., H, W, 3]`; each view's frames uint8 `[..., s, s, 3]` (same leading dims).
     /// A missing view (no frames, or present = 0) shows as a black tile, so the model sees the gap.
     public static func compose(main: MLXArray, views: ViewsConfig, inputs: ViewInputs?) -> MLXArray {
         guard views.mode == .tiled, !views.extras.isEmpty else { return main }
-        let F = main.dim(-2)
+        let W = main.dim(-2), H = main.dim(-3)
         var out = main
-        for (v, r) in zip(views.extras, views.tileRects(mainSize: F)) {
+        for (v, r) in zip(views.extras, views.tileRects(width: W, height: H)) {
             guard let r else { continue }
             let lead = Array(main.shape.dropLast(3))
             var tile: MLXArray

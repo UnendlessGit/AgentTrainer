@@ -32,7 +32,7 @@ public enum MindMapBuilder {
         let (model, def, ckpt) = try ModelLoader.load(modelURL)
         let a = def.architecture
         let rate = Double(a.stepRateHz)
-        let size = a.frameSize
+        let size = a.frameWidth, sizeH = a.frameHeight
         let warm = Int(min(a.memorySeconds, 5) * rate)
         let segmentSteps = Int(12 * rate)
         let every = 3
@@ -57,9 +57,10 @@ public enum MindMapBuilder {
         for r in recs {
             if cancelled() { throw CancellationError() }
             let share = max(1, Int((Double(r.steps.count) / Double(totalSteps) * Double(segments)).rounded()))
-            let proxy = try proxyURL(r.url, meta: r.meta, size: size, cacheRoot: cacheRoot) { s in progress(Progress(fraction: Double(done) / totalWork, status: s)) }
+            let proxy = try proxyURL(r.url, meta: r.meta, width: size, height: sizeH, cacheRoot: cacheRoot) { s in progress(Progress(fraction: Double(done) / totalWork, status: s)) }
             let reader = try ProxyReader(url: proxy)
             let stepper = PolicyStepper(model: model)
+            stepper.quality = def.learnsGoodMoves ? 1 : nil
             stepper.temperature = 0
             let span = max(1, r.steps.count - segmentSteps)
             for k in 0 ..< share {
@@ -68,16 +69,21 @@ public enum MindMapBuilder {
                 let end = min(r.steps.count, start + segmentSteps)
                 stepper.reset()
                 var prev: [Int32]?
+                // plan models look every actPerLook act steps (with what was done since the last look), as in Run
+                let plans = a.usesPlans, R = a.actStepsPerLook
                 for i in start ..< end {
+                    if plans, (i - start) % R != 0 { done += 1; continue }
                     var frame = try reader.frame(min(Int(r.steps[i].frameIndex), reader.frameCount - 1))
                     if def.actions.mouseMode == .absolute {
                         let c = i > 0 ? (r.steps[i - 1].action.absX, r.steps[i - 1].action.absY) : (r.steps[i].action.absX, r.steps[i].action.absY)
-                        frame.withUnsafeMutableBytes { FrameResizer.drawCursorMarker($0, size: reader.width, at: CGPoint(x: c.0, y: c.1)) }
+                        frame.withUnsafeMutableBytes { FrameResizer.drawCursorMarker($0, width: reader.width, height: reader.height, at: CGPoint(x: c.0, y: c.1)) }
                     }
-                    _ = stepper.step(frame: MLXArray(frame, [reader.height, reader.width, 3], dtype: .uint8), text: nil, previousAction: prev)
+                    let since = plans && i - R >= start ? def.actions.planSummary(r.steps[(i - R) ..< i].map { def.actions.planRow($0.action) }[...]) : nil
+                    _ = stepper.step(frame: MLXArray(frame, [reader.height, reader.width, 3], dtype: .uint8), text: nil, previousAction: plans ? nil : prev,
+                                     previousPlan: since)
                     prev = def.actions.encode(r.steps[i].action)
                     done += 1
-                    if i - start >= warm, (i - start) % every == 0, let s = stepper.lastAOutState {
+                    if i - start >= warm, ((i - start) / (plans ? R : 1)) % every == 0, let s = stepper.lastAOutState {
                         states.append(s.asType(.float32).asArray(Float.self))
                         labels.append(label(r.steps[i], def.actions))
                     }
@@ -151,14 +157,15 @@ public enum MindMapBuilder {
     }
 
     /// The recording's frames at the model's size (in the package, cached, or built from the video).
-    static func proxyURL(_ url: URL, meta: RecordingMeta, size: Int, cacheRoot: URL, status: (String) -> Void) throws -> URL {
-        let inPackage = url.appendingPathComponent(RecordingPackage.proxy(size: size))
+    static func proxyURL(_ url: URL, meta: RecordingMeta, width: Int, height: Int, cacheRoot: URL, status: (String) -> Void) throws -> URL {
+        let name = RecordingPackage.proxy(width: width, height: height)
+        let inPackage = url.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: inPackage.path) { return inPackage }
-        let cached = cacheRoot.appendingPathComponent("proxies").appendingPathComponent(meta.id.uuidString).appendingPathComponent("proxy-\(size).atproxy")
+        let cached = cacheRoot.appendingPathComponent("proxies").appendingPathComponent(meta.id.uuidString).appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: cached.path) { return cached }
-        status("Preparing \(size)×\(size) frames for \(meta.name)")
+        status("Preparing \(width)×\(height) frames for \(meta.name)")
         try FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try ProxyBuilder.build(recording: url, size: size, to: cached)
+        try ProxyBuilder.build(recording: url, width: width, height: height, to: cached)
         return cached
     }
 }

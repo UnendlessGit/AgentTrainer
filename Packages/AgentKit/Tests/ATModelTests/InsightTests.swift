@@ -100,3 +100,60 @@ import Testing
         }
     }
 }
+
+/// The inside view of models with pretrained eyes: heatmaps over the patch grid (16:9 too), and the
+/// re-run from the patch grid reproduces the step.
+@Suite(.serialized) struct EyesInsightTests {
+    func model(wide: Bool) -> PolicyModel {
+        var a = tinyArchitecture()
+        a.encoder = .dinov2Small; a.frameSize = 56; a.imageTokens = 4; a.pastActions = .off
+        if wide { a.frameAspect = .wide }
+        let m = PolicyModel(architecture: a, actions: .gameDefault)
+        m.train(false)
+        return m
+    }
+
+    @Test(arguments: [false, true])
+    func heatmapsCoverThePatchGrid(wide: Bool) throws {
+        MLXRandom.seed(21)
+        let m = model(wide: wide), a = m.architecture
+        let stepper = PolicyStepper(model: m, contextSteps: 3)
+        let S = m.actions.slotCount
+        var r: StepResult!
+        for t in 0 ..< 3 {
+            let frame = MLXRandom.randInt(low: 0, high: 256, [a.frameHeight, a.frameWidth, 3], key: MLXRandom.key(UInt64(40 + t))).asType(.uint8)
+            r = stepper.step(frame: frame, text: nil, forced: (0 ..< S).map { _ in Int32(0) },
+                             insight: t == 2 ? InsightRequest(heatmap: .decision, perAction: true, intents: true, occlusion: true, alsoEncoding: true) : nil)
+        }
+        let i = try #require(r.insight)
+        #expect(i.grid == a.gridRows && i.columns == a.gridColumns)
+        let n = a.gridRows * a.gridColumns
+        #expect(i.heat?.count == n && i.encoding?.count == n && i.occlusion?.count == n)
+        #expect((i.encoding ?? []).contains { $0 > 0 })
+        #expect(i.actionHeats.allSatisfy { $0.values.count == n })
+        let p = try #require(i.chosenProbability), q = try #require(i.rerunProbability)
+        #expect(abs(p - q) < 1e-3 * max(1, p) + 1e-6, "rerun \(q) vs step \(p)")
+    }
+}
+
+/// Plan models' inside view: intents and the decision map from the plan's first act step.
+@Suite(.serialized) struct PlanInsightTests {
+    @Test func plansHaveIntentsAndDecisionMaps() throws {
+        MLXRandom.seed(31)
+        var a = tinyArchitecture()
+        a.frameSize = 64; a.hands = .plans; a.pastActions = .summary; a.stepRateHz = 20; a.lookRateHz = 10
+        let m = PolicyModel(architecture: a, actions: .gameDefault)
+        m.train(false)
+        let stepper = PolicyStepper(model: m, contextSteps: 3)
+        var r: StepResult!
+        for t in 0 ..< 3 {
+            let frame = MLXRandom.randInt(low: 0, high: 256, [64, 64, 3], key: MLXRandom.key(UInt64(60 + t))).asType(.uint8)
+            r = stepper.step(frame: frame, text: nil, insight: t == 2 ? InsightRequest(heatmap: .decision, intents: true, memory: true) : nil)
+        }
+        let i = try #require(r.insight)
+        #expect(i.heatKind == .decision && i.heat?.count == 16)
+        #expect(!(i.keys.isEmpty && i.pointer.isEmpty))
+        #expect(i.confidence >= 0 && i.confidence <= 1)
+        #expect(i.memory.count > 0)
+    }
+}

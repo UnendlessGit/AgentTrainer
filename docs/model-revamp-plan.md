@@ -329,8 +329,30 @@ slowly (14%) next to Patches. **Defaults for new size presets: past actions Off,
 2. Flow-matching mouse head with knowledge insulation.
 3. IDM pseudo-labelling of input-less footage.
 
-**Research track**: recurrent long memory; world-model dreaming; a slow local VLM "coach" giving
-sub-goal instructions at 1–2 Hz (Lumine/SIMA-style thinking, only if action-only models plateau).
+*Phase 2–5 status (2026-12-15, overnight): built; measurements below.*
+
+| item | status |
+|---|---|
+| 1.2 PTP (predict past actions) | covered by the extra goal "Predict what was just done" (the previous action, where hidden) |
+| 1.3 Game-state goal (predict data-bar values) | **not built**: recordings don't store data-bar values yet (only RL episodes do) |
+| 1.4 Idle filtering | built ("Skip idle stretches over", Learning focus) |
+| 2.1 Held-state chunk head, continuous mouse | built (Models › Actions › Hands › Plans) |
+| 2.2 Act rate and look rate; receding-horizon executor | built; training-time RTC prefixes not needed: a look finishes inside one act step on this Mac, so plans never run late |
+| 2.3 Piano-roll HUD; RL for plans | built. RL Training trains plan models with Good moves (one RL step per look; no log-probabilities needed); PPO stays Classic-only |
+| 3.1 Encoder bench | `atctl vit-bench`; SigLIP2 and ConvNeXt not added (DINOv2/v3 cover pretrained eyes) |
+| 3.2 Aspect-correct (16:9) frames; feature cache + Clear Cache; fine-tune ("Best") | built |
+| 3.2 Foveated memory | **research track**: masking old steps down to summary tokens doesn't save time unless the memory cache is compacted, a rework of the streaming core; per-layer windows (`historySteps`) and memory length are already settings |
+| 3.3 Inside view for v2 | built: pretrained eyes (all maps over the patch grid); plans (intents, decision and encoding maps, memory, state, mind map; per-action maps and occlusion not yet) |
+| 4.1 Advantage conditioning (RECAP / CFGRL) | built as RL Training's "Good moves" method; Run asks for good moves (toggle). Classifier-free guidance strength not built (it needs two memory caches per step) |
+| 4.2 RaC corrections | "Corrections count ×N" in Learning focus; arena corrections drive plan models properly |
+| 4.3 Off-policy residual RL | **research track** (not built) |
+| 5.1 Starting point: another model | built (keys matched by name; "Use its shape"). A multi-game base model is a model trained on several folders, then used as the starting point |
+| 5.2 Flow-matching mouse head | built (Plans › Mouse path › Flow, knowledge insulation) |
+| 5.3 Pseudo-labelling input-less video | built: Library › Import Videos; a labeller (Plans › Labeller) guesses inputs; Guess Inputs writes them beside the video |
+
+**Research track**: recurrent long memory; foveated memory with a compacted cache; off-policy
+residual RL; world-model dreaming; a slow local VLM "coach" giving sub-goal instructions at
+1–2 Hz (Lumine/SIMA-style thinking, only if action-only models plateau).
 
 ## 8. Compatibility, risks, decisions
 

@@ -62,9 +62,9 @@ final class Validator {
 
         for ref in clips {
             guard let clip = try? loader.load(ref) else { continue }
-            let T = dataset.length, Sz = dataset.frameSize
+            let T = dataset.length, Sz = dataset.frameSize, Szh = dataset.frameHeight
             let cached = !clip.features.isEmpty
-            let frames = cached ? MLXArray.zeros([1, T, 1, 1, 3], dtype: .uint8) : MLXArray(clip.frames, [1, T, Sz, Sz, 3], dtype: .uint8)
+            let frames = cached ? MLXArray.zeros([1, T, 1, 1, 3], dtype: .uint8) : MLXArray(clip.frames, [1, T, Szh, Sz, 3], dtype: .uint8)
             let acts = MLXArray(clip.classes, [1, T, S])
             let mask = MLXArray(clip.mask, [1, T])
             let (text, present) = embed(clip)

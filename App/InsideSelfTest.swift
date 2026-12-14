@@ -49,14 +49,14 @@ enum InsideSelfTest {
                            r.mind.compactMap { $0 }.count, ins.count))
                 if let first = ins.first {
                     log("LIBRARY sample: keys \(first.keys.prefix(3).map { "\($0.label) \(Int($0.p * 100))%" }) · confidence \(Int(first.confidence * 100)) · mouse \(first.mouse.map { String(format: "%.2f,%.2f", $0.x, $0.y) } ?? "-")")
-                    if let h = first.heat { save(h, grid: first.grid, to: dir.appendingPathComponent("heat-decision.png")) }
-                    if let h = first.encoding { save(h, grid: first.grid, to: dir.appendingPathComponent("heat-encoding.png")) }
+                    if let h = first.heat { save(h, grid: first.grid, columns: first.columns, to: dir.appendingPathComponent("heat-decision.png")) }
+                    if let h = first.encoding { save(h, grid: first.grid, columns: first.columns, to: dir.appendingPathComponent("heat-encoding.png")) }
                 }
                 let t2 = Date()
                 if let o = try await Task.detached(operation: { try ReplayInspector.occlusion(modelURL: url, recording: rec, at: 6) }).value, let map = o.occlusion {
                     log(String(format: "OCCLUSION: %d cells in %.1f s · rerun matches step: %@", map.count, Date().timeIntervalSince(t2),
                                abs((o.rerunProbability ?? -1) - (o.chosenProbability ?? -2)) < 1e-3 ? "yes" : "NO"))
-                    save(map, grid: o.grid, to: dir.appendingPathComponent("heat-occlusion.png"))
+                    save(map, grid: o.grid, columns: o.columns, to: dir.appendingPathComponent("heat-occlusion.png"))
                 }
             } catch { log("LIBRARY FAIL: \(error.localizedDescription)") }
         }
@@ -89,13 +89,13 @@ enum InsideSelfTest {
         }
     }
 
-    @MainActor static func save(_ values: [Float], grid: Int, to url: URL) {
-        guard let img = HeatImage.single(values, grid: grid) else { return }
+    @MainActor static func save(_ values: [Float], grid: Int, columns: Int = 0, to url: URL) {
+        guard let img = HeatImage.single(values, grid: grid, columns: columns) else { return }
         let big = NSImage(size: NSSize(width: 192, height: 192))
         big.lockFocus()
         NSGraphicsContext.current?.imageInterpolation = .high
         NSColor.black.setFill(); NSRect(x: 0, y: 0, width: 192, height: 192).fill()
-        NSImage(cgImage: img, size: NSSize(width: grid, height: grid)).draw(in: NSRect(x: 0, y: 0, width: 192, height: 192))
+        NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)).draw(in: NSRect(x: 0, y: 0, width: 192, height: 192))
         big.unlockFocus()
         if let tiff = big.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) { try? rep.representation(using: .png, properties: [:])?.write(to: url) }
     }

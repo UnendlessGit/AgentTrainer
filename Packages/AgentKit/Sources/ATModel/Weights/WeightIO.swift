@@ -16,8 +16,10 @@ public enum WeightIOError: Error, LocalizedError {
 extension PolicyModel {
     /// Writes all parameters (and BatchNorm statistics) as safetensors.
     public func saveWeights(to url: URL, metadata: [String: String] = [:]) throws {
-        // a frozen pretrained encoder comes from the Pretrained folder, not from checkpoints
-        let flat = Dictionary(uniqueKeysWithValues: parameters().flattened().filter { !$0.0.hasPrefix("eyes.encoder.") })
+        // a frozen pretrained encoder comes from the Pretrained folder, not from checkpoints; a
+        // fine-tuned one is part of the model
+        let keepsEncoder = architecture.finetunesEyes
+        let flat = Dictionary(uniqueKeysWithValues: parameters().flattened().filter { keepsEncoder || !$0.0.hasPrefix("eyes.encoder.") })
         try save(arrays: flat, metadata: metadata, url: url)
     }
 
@@ -32,7 +34,11 @@ extension PolicyModel {
             guard k.hasPrefix("view_tokens."), let w = loaded[k], w.shape != v.shape else { return nil }
             return k.split(separator: ".").dropFirst().first.map(String.init)
         })
-        func isReset(_ k: String) -> Bool { k.hasPrefix("view_tokens.") && resetViews.contains(k.split(separator: ".").dropFirst().first.map(String.init) ?? "") }
+        func isReset(_ k: String) -> Bool {
+            // models with pretrained eyes never use the Pixel2Play stem: older checkpoints hold it at another shape
+            if eyes != nil, k.hasPrefix("vision.") { return true }
+            return k.hasPrefix("view_tokens.") && resetViews.contains(k.split(separator: ".").dropFirst().first.map(String.init) ?? "")
+        }
         for (k, v) in current {
             guard let w = loaded[k] else {
                 // Reinforcement-learning parts are added the first time a model trains in a game.
@@ -49,6 +55,8 @@ extension PolicyModel {
         if let bad = probes.first(where: { !$0.1.item(Float.self).isFinite }) { throw WeightIOError.notFinite(bad.0) }
         update(parameters: ModuleParameters.unflattened(current.keys.compactMap { k in loaded[k].flatMap { $0.shape == current[k]!.shape && !isReset(k) ? (k, $0.asType(current[k]!.dtype)) : nil } }))
         eval(self)
-        if eyes != nil, !loaded.keys.contains(where: { $0.hasPrefix("eyes.encoder.") }) { try loadEyes() }
+        if let eyes {
+            if loaded.keys.contains(where: { $0.hasPrefix("eyes.encoder.") }) { eyes.pretrainedLoaded = true } else { try loadEyes() }
+        }
     }
 }

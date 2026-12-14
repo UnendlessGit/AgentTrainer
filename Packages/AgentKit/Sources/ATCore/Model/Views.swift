@@ -39,13 +39,16 @@ public struct ViewsConfig: Codable, Hashable, Sendable {
 
     /// Where each extra view's tile goes in a `mainSize`² tiled frame: a row along the bottom edge,
     /// right to left, each tile its own size (a tile that doesn't fit is left out).
-    public func tileRects(mainSize: Int) -> [(x: Int, y: Int, size: Int)?] {
-        var right = mainSize
+    public func tileRects(mainSize: Int) -> [(x: Int, y: Int, size: Int)?] { tileRects(width: mainSize, height: mainSize) }
+
+    /// Tiles along the bottom right of a `width`×`height` main picture, right to left.
+    public func tileRects(width: Int, height: Int) -> [(x: Int, y: Int, size: Int)?] {
+        var right = width
         return extras.map { v in
-            let s = min(v.size, mainSize)
+            let s = min(v.size, height, width)
             guard right - s >= 0 else { return nil }
             right -= s
-            return (right, mainSize - s, s)
+            return (right, height - s, s)
         }
     }
 }

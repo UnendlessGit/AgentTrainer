@@ -1,5 +1,16 @@
 import Foundation
 
+/// How RL Training turns rewards into a better policy.
+public enum RLMethod: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Proximal Policy Optimization: learns from the newest episodes only (on-policy).
+    case ppo
+    /// Advantage-conditioned (RECAP / CFGRL style): learns from every episode played so far. The
+    /// value head scores each decision; decisions that did better than expected are labelled "good",
+    /// the rest "bad", and the model imitates all of them given their label. Run asks for "good".
+    case goodMoves
+    public var label: String { self == .ppo ? "PPO" : "Good moves" }
+}
+
 /// How a model learns from rewards (PPO). Defaults suit a model already trained on recordings;
 /// `forNewModel` is bolder.
 public struct RLHyperparameters: Codable, Hashable, Sendable {
@@ -34,6 +45,17 @@ public struct RLHyperparameters: Codable, Hashable, Sendable {
     public var minibatchClips = 4
     /// Save a checkpoint every this many updates.
     public var saveEveryUpdates = 5
+    /// PPO or "good moves" (nil = PPO, as before it was a choice).
+    public var method: RLMethod? = nil
+    /// Good moves: share of decisions labelled good (the best-advantage ones).
+    public var goodShare = 0.3
+    /// Good moves: share of clips trained without their label (the value head learns on these, and
+    /// the model also learns to play without being asked).
+    public var labelDropout = 0.3
+    /// Good moves: how much of the newest play each update learns from, in minutes (all this model's
+    /// RL sessions; older episodes are left out).
+    public var episodeMemoryMinutes = 30.0
+    public var resolvedMethod: RLMethod { method ?? .ppo }
     public init() {}
 
     /// Settings for a model that hasn't learned anything yet: faster learning, no anchor.
@@ -61,6 +83,7 @@ public struct RLHyperparameters: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case stepsPerUpdate, epochs, learningRate, clip, rewardHalfLifeSeconds, gaeLambda, creditHalfLifeSeconds, entropyCoefficient, valueCoefficient
         case stayCloseCoefficient, valueWarmupUpdates, targetKL, gradientClip, clipLength, minibatchClips, saveEveryUpdates
+        case method, goodShare, labelDropout, episodeMemoryMinutes
     }
 
     public init(from d: Decoder) throws {
@@ -80,6 +103,9 @@ public struct RLHyperparameters: Codable, Hashable, Sendable {
         stayCloseCoefficient = v(.stayCloseCoefficient, x.stayCloseCoefficient); valueWarmupUpdates = v(.valueWarmupUpdates, x.valueWarmupUpdates)
         targetKL = v(.targetKL, x.targetKL); gradientClip = v(.gradientClip, x.gradientClip); clipLength = v(.clipLength, x.clipLength)
         minibatchClips = v(.minibatchClips, x.minibatchClips); saveEveryUpdates = v(.saveEveryUpdates, x.saveEveryUpdates)
+        method = try? c.decodeIfPresent(RLMethod.self, forKey: .method)
+        goodShare = v(.goodShare, x.goodShare); labelDropout = v(.labelDropout, x.labelDropout)
+        episodeMemoryMinutes = v(.episodeMemoryMinutes, x.episodeMemoryMinutes)
     }
 }
 

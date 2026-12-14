@@ -14,15 +14,21 @@ import MLX
 public enum FeatureCache {
     public static let folder = "features"
 
-    public static func url(cacheRoot: URL, recordingID: UUID, kind: VisionEncoderKind, frameSize: Int) -> URL {
-        cacheRoot.appendingPathComponent(folder).appendingPathComponent("\(kind.rawValue)-\(frameSize)")
+    /// Bumped whenever cached features would differ from what the encoder computes live.
+    static let version = 2
+
+    public static func url(cacheRoot: URL, recordingID: UUID, kind: VisionEncoderKind, width: Int, height: Int) -> URL {
+        cacheRoot.appendingPathComponent(folder).appendingPathComponent("\(kind.rawValue)-\(width)x\(height)-v\(version)")
             .appendingPathComponent("\(recordingID.uuidString).atfeat")
     }
 
     /// The cache file for a recording, built from its proxy if missing or incomplete.
     static func ensure(proxy: URL, recordingID: UUID, name: String, eyes: ViTEyes, cacheRoot: URL, log: (String) -> Void) throws -> URL {
-        let out = url(cacheRoot: cacheRoot, recordingID: recordingID, kind: eyes.kind, frameSize: eyes.frameSize)
+        let out = url(cacheRoot: cacheRoot, recordingID: recordingID, kind: eyes.kind, width: eyes.frameSize, height: eyes.frameHeight)
         let reader = try ProxyReader(url: proxy)
+        guard reader.width == eyes.frameSize, reader.height == eyes.frameHeight else {
+            throw ProxyFileError.io("frames are \(reader.width)×\(reader.height), the eyes need \(eyes.frameSize)×\(eyes.frameHeight)")
+        }
         if let r = try? FeatureReader(url: out), r.frames == reader.frameCount { return out }
         log("Encoding \(name) with \(eyes.kind.label) (once; kept in the cache)…")
         try FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -30,7 +36,7 @@ public enum FeatureCache {
         FileManager.default.createFile(atPath: tmp.path, contents: nil)
         let h = try FileHandle(forWritingTo: tmp)
         defer { try? h.close() }
-        let S = reader.width, fb = S * S * 3, tokens = ViTEyes.cachedTokens, width = eyes.kind.width
+        let W = reader.width, H = reader.height, fb = W * H * 3, tokens = ViTEyes.cachedTokens, width = eyes.kind.width
         var header = Data("ATF1".utf8)
         for v in [UInt32(reader.frameCount), UInt32(tokens), UInt32(width)] { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
         try h.write(contentsOf: header)
@@ -42,7 +48,7 @@ public enum FeatureCache {
             try frames.withUnsafeMutableBytes { buf in
                 for k in 0 ..< n { try reader.read(frame: i + k, into: buf.baseAddress! + k * fb) }
             }
-            let f = eyes.features(MLXArray(frames, [n, S, S, 3], dtype: .uint8)).asType(.float16)
+            let f = eyes.features(MLXArray(frames, [n, H, W, 3], dtype: .uint8)).asType(.float16)
             eval(f)
             try h.write(contentsOf: f.asData(access: .copy).data)
             i += n

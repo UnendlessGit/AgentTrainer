@@ -52,7 +52,6 @@ final class MindMapController {
         let recs = recordings(for: entry)
         guard !recs.isEmpty else { errorMessage = "Add training folders to \(entry.definition.name) first (Models › Data): the mind map is made from its recordings."; return }
         guard !entry.checkpoints.isEmpty else { errorMessage = "Train \(entry.definition.name) first: the mind map shows how a trained model thinks."; return }
-        guard !entry.definition.architecture.usesPlans else { errorMessage = "The mind map works with Classic hands for now."; return }
         building = entry.id
         progress = 0
         status = "Starting"

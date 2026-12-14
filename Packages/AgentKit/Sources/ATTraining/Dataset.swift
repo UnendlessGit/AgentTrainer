@@ -47,7 +47,13 @@ struct ClipRef: Hashable {
 final class TrainingDataset {
     let recordings: [PreparedRecording]
     let length: Int
+    /// Frame width (`frameSize`) and height in pixels.
     let frameSize: Int
+    let frameHeight: Int
+    /// Correction recordings' clips per pass (see `TrainingHyperparameters.correctionRepeats`).
+    var correctionRepeats = 1
+    /// Labellers: plan targets are the actions this many act steps before each look.
+    var labelDelay = 0
     let slots: Int
     let absoluteCursor: Bool
     var screenItems = 0
@@ -70,8 +76,9 @@ final class TrainingDataset {
     /// Recording steps a clip covers.
     var span: Int { length * actPerLook }
 
-    init(recordings: [PreparedRecording], length: Int, frameSize: Int, slots: Int, absoluteCursor: Bool) {
-        self.recordings = recordings; self.length = length; self.frameSize = frameSize; self.slots = slots; self.absoluteCursor = absoluteCursor
+    init(recordings: [PreparedRecording], length: Int, frameSize: Int, frameHeight: Int? = nil, slots: Int, absoluteCursor: Bool) {
+        self.recordings = recordings; self.length = length; self.frameSize = frameSize; self.frameHeight = frameHeight ?? frameSize
+        self.slots = slots; self.absoluteCursor = absoluteCursor
     }
 
     var totalSteps: Int { recordings.reduce(0) { $0 + $1.stepCount } }
@@ -84,9 +91,12 @@ final class TrainingDataset {
         var out: [ClipRef] = []
         for (ri, r) in recordings.enumerated() {
             guard r.stepCount > span / 4 else { continue }
-            // plan models start clips on a look (whole multiples of actPerLook)
-            let phase = r.stepCount > span ? Int(rng.next() % UInt64(length)) * actPerLook : 0
-            out += Self.plan(lossMask: r.lossMask, length: span, phase: phase).map { ClipRef(recording: ri, start: $0.start, trainEnd: $0.trainEnd) }
+            // corrections can count several times, each time cut at another phase
+            for _ in 0 ..< (r.meta.isCorrectionRun ? max(1, correctionRepeats) : 1) {
+                // plan models start clips on a look (whole multiples of actPerLook)
+                let phase = r.stepCount > span ? Int(rng.next() % UInt64(length)) * actPerLook : 0
+                out += Self.plan(lossMask: r.lossMask, length: span, phase: phase).map { ClipRef(recording: ri, start: $0.start, trainEnd: $0.trainEnd) }
+            }
         }
         out.shuffle(using: &rng)
         return out
@@ -126,11 +136,14 @@ enum DatasetBuilder {
     static func prepare(urls: [URL], model: ModelDefinition, cacheRoot: URL, texts: TextTable, forTraining: Bool = false,
                         log: (String) -> Void) throws -> [PreparedRecording] {
         let rate = model.architecture.stepRateHz
-        let size = model.architecture.frameSize
+        let width = model.architecture.frameWidth, height = model.architecture.frameHeight
         var out: [PreparedRecording] = []
         for url in urls {
             guard let meta = try? RecordingIO.readMeta(url) else { log("Skipped \(url.lastPathComponent): unreadable"); continue }
-            let frames = try RecordingIO.readFrames(url), events = try RecordingIO.readEvents(url)
+            guard let events = try RecordingIO.readTrainingEvents(url, meta: meta) else {
+                log("Skipped \(meta.name): an imported video with no inputs yet (label it with a labeller model first)"); continue
+            }
+            let frames = try RecordingIO.readFrames(url)
             var ann = RecordingIO.readAnnotations(url)
             // Instructions with variations: the main wording stands in for all of them in `text`.
             if model.usesInstructions { for seg in ann.segments { texts.register(seg) } }
@@ -140,7 +153,7 @@ enum DatasetBuilder {
             }
             let steps = TimelineBuilder.build(frames: frames, events: events, meta: meta, annotations: ann, rateHz: rate)
             guard !steps.isEmpty else { log("Skipped \(meta.name): too short"); continue }
-            let proxy = try proxyURL(for: url, meta: meta, size: size, cacheRoot: cacheRoot, log: log)
+            let proxy = try proxyURL(for: url, meta: meta, width: width, height: height, cacheRoot: cacheRoot, log: log)
             var cursor: [(Double, Double)] = []
             var prev = (steps[0].action.absX, steps[0].action.absY)
             for s in steps { cursor.append(prev); prev = (s.action.absX, s.action.absY) }
@@ -211,13 +224,20 @@ enum DatasetBuilder {
     }
 
     static func proxyURL(for url: URL, meta: RecordingMeta, size: Int, cacheRoot: URL, log: (String) -> Void) throws -> URL {
-        let inPackage = url.appendingPathComponent(RecordingPackage.proxy(size: size))
+        try proxyURL(for: url, meta: meta, width: size, height: size, cacheRoot: cacheRoot, log: log)
+    }
+
+    /// The recording's frames at `width`×`height`: its own proxy when it has one that size, else one
+    /// made from its video into the Cache folder (recordings are never written to).
+    static func proxyURL(for url: URL, meta: RecordingMeta, width: Int, height: Int, cacheRoot: URL, log: (String) -> Void) throws -> URL {
+        let name = RecordingPackage.proxy(width: width, height: height)
+        let inPackage = url.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: inPackage.path) { return inPackage }
-        let cached = cacheRoot.appendingPathComponent("proxies").appendingPathComponent(meta.id.uuidString).appendingPathComponent("proxy-\(size).atproxy")
+        let cached = cacheRoot.appendingPathComponent("proxies").appendingPathComponent(meta.id.uuidString).appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: cached.path) { return cached }
-        log("Preparing \(size)×\(size) frames for \(meta.name)…")
+        log("Preparing \(width)×\(height) frames for \(meta.name)…")
         try FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try ProxyBuilder.build(recording: url, size: size, to: cached)
+        try ProxyBuilder.build(recording: url, width: width, height: height, to: cached)
         return cached
     }
 
@@ -226,7 +246,7 @@ enum DatasetBuilder {
         var xs: [Double] = []
         for url in urls {
             guard let meta = try? RecordingIO.readMeta(url), let frames = try? RecordingIO.readFrames(url),
-                  let events = try? RecordingIO.readEvents(url) else { continue }
+                  let events = (try? RecordingIO.readTrainingEvents(url, meta: meta)) ?? nil else { continue }
             let steps = TimelineBuilder.build(frames: frames, events: events, meta: meta, annotations: RecordingAnnotations(), rateHz: model.architecture.stepRateHz)
             xs += steps.map(\.action.dx).filter { $0 != 0 }
         }
@@ -314,6 +334,11 @@ final class ClipLoader: @unchecked Sendable {
     private(set) var epoch = 0
     private var seed: UInt64
     private var stopped = false
+    /// Clip loads that failed in a row, and the last error: training stops with it instead of waiting
+    /// forever when the frames or feature cache have gone (e.g. the cache was cleared mid-run).
+    private var failuresInARow = 0
+    private var lastError: Error?
+    static let maxFailuresInARow = 64
     var clipsPerEpoch: Int
 
     init(dataset: TrainingDataset, seed: UInt64, capacity: Int = 4) {
@@ -329,8 +354,11 @@ final class ClipLoader: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         refill()
-        while ready.isEmpty && !stopped { lock.wait(); refill() }
+        while ready.isEmpty && !stopped && failuresInARow < Self.maxFailuresInARow { lock.wait(); refill() }
         if stopped { throw CancellationError() }
+        if ready.isEmpty, let e = lastError {
+            throw TrainerError.data("Can't read the training data (\(e.localizedDescription)). If the cache was cleared, start training again to rebuild it.")
+        }
         let c = ready.removeFirst()
         refill()
         return c
@@ -349,10 +377,13 @@ final class ClipLoader: @unchecked Sendable {
             let ref = pending.removeFirst()
             inFlight += 1
             queue.async { [self] in
-                let clip = try? load(ref)
+                let result = Result { try load(ref) }
                 lock.lock()
                 inFlight -= 1
-                if let clip { ready.append(clip) }
+                switch result {
+                case .success(let clip): ready.append(clip); failuresInARow = 0
+                case .failure(let e): failuresInARow += 1; lastError = e
+                }
                 lock.broadcast()
                 lock.unlock()
             }
@@ -408,9 +439,9 @@ final class ClipLoader: @unchecked Sendable {
     func load(_ ref: ClipRef) throws -> ClipData {
         if dataset.plans { return try loadPlan(ref) }
         let rec = dataset.recordings[ref.recording]
-        let T = dataset.length, S = dataset.frameSize
+        let T = dataset.length, W = dataset.frameSize, H = dataset.frameHeight
         let cached = try featureReader(ref.recording)
-        let fb = cached == nil ? S * S * 3 : 0
+        let fb = cached == nil ? W * H * 3 : 0
         let rd = try reader(ref.recording)
         defer { give(ref.recording, rd) }
         var frames = Data(count: T * fb)
@@ -425,7 +456,7 @@ final class ClipLoader: @unchecked Sendable {
                     let dst = buf.baseAddress! + t * fb
                     try rd.read(frame: min(Int(rec.frameIndex[i]), rd.frameCount - 1), into: dst)
                     if dataset.absoluteCursor {
-                        FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), size: S,
+                        FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), width: W, height: H,
                                                       at: CGPoint(x: rec.cursor[i].0, y: rec.cursor[i].1))
                     }
                 }
@@ -489,7 +520,7 @@ extension ClipLoader {
     /// model-controlled stretches, and after `trainEnd`), plus what happened since the last look.
     func loadPlan(_ ref: ClipRef) throws -> ClipData {
         let rec = dataset.recordings[ref.recording]
-        let T = dataset.length, S = dataset.frameSize, fb = S * S * 3, R = dataset.actPerLook, H = dataset.planSteps
+        let T = dataset.length, W = dataset.frameSize, fh = dataset.frameHeight, fb = W * fh * 3, R = dataset.actPerLook, H = dataset.planSteps
         let A = rec.planRows.first?.count ?? 0
         let cached = try featureReader(ref.recording)
         let rd = try reader(ref.recording)
@@ -505,7 +536,7 @@ extension ClipLoader {
                     let dst = buf.baseAddress! + t * fb
                     try rd.read(frame: min(Int(rec.frameIndex[i]), rd.frameCount - 1), into: dst)
                     if dataset.absoluteCursor {
-                        FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), size: S,
+                        FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), width: W, height: fh,
                                                       at: CGPoint(x: rec.cursor[i].0, y: rec.cursor[i].1))
                     }
                 }
@@ -513,13 +544,16 @@ extension ClipLoader {
                 let look = ref.start + t * R
                 lookMask.append(look < end && rec.lossMask[i])
                 for h in 0 ..< H {
-                    let j = look + h
+                    let j = look + h - dataset.labelDelay   // labellers: what was done a moment before the look
                     guard j < rec.stepCount else { break }
+                    guard j >= 0 else { continue }
                     for a in 0 ..< A { targets[(t * H + h) * A + a] = rec.planRows[j][a] }
                     mask[t * H + h] = look < end && j < rec.stepCount && rec.lossMask[j] ? 1 : 0
                 }
-                if let space = dataset.space, look - R >= 0, look <= rec.stepCount {
-                    let summary = space.planSummary(rec.planRows[(look - R) ..< look])
+                // What Run plays from this look (its first R act steps), summarised: past-action tokens sit
+                // after a_out, so the next look reads it, as Run's "since the last look" summary.
+                if let space = dataset.space, look < rec.stepCount {
+                    let summary = space.planSummary(rec.planRows[look ..< min(look + R, rec.stepCount)])
                     for a in 0 ..< min(A, summary.count) { history[t * A + a] = summary[a] }
                 }
             }

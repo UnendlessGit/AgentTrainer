@@ -22,6 +22,7 @@ public enum ReplayInspector {
         public var frameIndex: [Int] = []
         public var proxy: URL?
         public var frameSize = 0
+        public var frameHeight = 0
         public var modelName = ""
         public var mindMap: MindMap?
 
@@ -43,14 +44,18 @@ public enum ReplayInspector {
         let proxy: URL
     }
 
+    /// Where frames resized for a model are kept (the app's Cache folder; set by the app).
+    nonisolated(unsafe) public static var cacheRoot = AppPaths.standard.cacheRoot
+
     static func setup(modelURL: URL, recording: URL) throws -> Setup {
         let (model, def, _) = try ModelLoader.load(modelURL)
         let meta = try RecordingIO.readMeta(recording)
-        let frames = try RecordingIO.readFrames(recording), events = try RecordingIO.readEvents(recording)
+        // imported videos: the inputs a labeller guessed (none yet: an empty timeline of input)
+        let frames = try RecordingIO.readFrames(recording), events = (try RecordingIO.readTrainingEvents(recording, meta: meta)) ?? []
         let steps = TimelineBuilder.build(frames: frames, events: events, meta: meta, annotations: RecordingIO.readAnnotations(recording), rateHz: def.architecture.stepRateHz)
-        let size = def.architecture.frameSize
-        let sized = recording.appendingPathComponent(RecordingPackage.proxy(size: size))
-        let proxy = FileManager.default.fileExists(atPath: sized.path) ? sized : recording.appendingPathComponent(RecordingPackage.proxy(size: 192))
+        let a = def.architecture
+        // the model's own frame shape: in the recording, in the Cache, or made there now
+        let proxy = try MindMapBuilder.proxyURL(recording, meta: meta, width: a.frameWidth, height: a.frameHeight, cacheRoot: cacheRoot) { _ in }
         return Setup(model: model, def: def, steps: steps, reader: try ProxyReader(url: proxy), proxy: proxy)
     }
 
@@ -58,7 +63,7 @@ public enum ReplayInspector {
         var frame = try s.reader.frame(min(Int(s.steps[i].frameIndex), s.reader.frameCount - 1))
         if s.def.actions.mouseMode == .absolute {
             let c = i > 0 ? (s.steps[i - 1].action.absX, s.steps[i - 1].action.absY) : (s.steps[i].action.absX, s.steps[i].action.absY)
-            frame.withUnsafeMutableBytes { FrameResizer.drawCursorMarker($0, size: s.reader.width, at: CGPoint(x: c.0, y: c.1)) }
+            frame.withUnsafeMutableBytes { FrameResizer.drawCursorMarker($0, width: s.reader.width, height: s.reader.height, at: CGPoint(x: c.0, y: c.1)) }
         }
         return MLXArray(frame, [s.reader.height, s.reader.width, 3], dtype: .uint8)
     }
@@ -71,6 +76,7 @@ public enum ReplayInspector {
         let def = s.def
         let stepper = PolicyStepper(model: s.model)
         stepper.temperature = 0
+        stepper.quality = s.def.learnsGoodMoves ? 1 : nil   // as Run plays it
         let rate = Double(def.architecture.stepRateHz)
         let map = insight ? MindMap.load(model: modelURL) : nil
         // Warm the memory with the seconds before the window, like a running model would have.
@@ -78,7 +84,7 @@ public enum ReplayInspector {
         let to = min(s.steps.count, from + Int(seconds * rate))
         guard from < to else { return Result(start: start, rateHz: Int(rate), human: [], model: [], keyAgreement: 0) }
         var out = Result(start: start, rateHz: Int(rate), human: [], model: [], keyAgreement: 0)
-        out.proxy = s.proxy; out.frameSize = s.reader.width; out.modelName = def.name; out.mindMap = map
+        out.proxy = s.proxy; out.frameSize = s.reader.width; out.frameHeight = s.reader.height; out.modelName = def.name; out.mindMap = map
         var prev: [Int32]?
         var agree = 0
         // Plan models look every `actPerLook` steps and play their plan in between.
@@ -105,8 +111,9 @@ public enum ReplayInspector {
             let r = stepper.step(frame: try frame(s, i), text: nil, previousAction: prev, previousPlan: summary, insight: request)
             prev = def.actions.encode(s.steps[i].action)
             progress?(Double(i - first + 1) / Double(to - first))
-            guard i >= from else { continue }
+            // (kept during the warm-up too, so the warm-up also looks only every actPerLook steps)
             if plans, let p = r.plan { plan = p.actions(space: def.actions) }
+            guard i >= from else { continue }
             let m = plans ? (plan.first ?? TimestepAction()) : def.actions.decode(r.classes) { lo, hi, _ in (lo + hi) / 2 }
             out.human.append(s.steps[i].action)
             out.model.append(m)
@@ -128,6 +135,7 @@ public enum ReplayInspector {
         let s = try setup(modelURL: modelURL, recording: recording)
         let stepper = PolicyStepper(model: s.model)
         stepper.temperature = 0
+        stepper.quality = s.def.learnsGoodMoves ? 1 : nil   // as Run plays it
         let rate = Double(s.def.architecture.stepRateHz)
         let at = min(s.steps.count - 1, max(0, Int(time * rate)))
         let first = max(0, at - Int(s.def.architecture.memorySeconds * rate))

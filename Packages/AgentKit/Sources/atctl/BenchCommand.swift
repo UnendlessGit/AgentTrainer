@@ -27,7 +27,7 @@ enum BenchCommand {
         if !o.flag("--fp32") { model.convert(to: .bfloat16) }
         if o.flag("--q8") { model.quantizeForInference() }
         let stepper = PolicyStepper(model: model)
-        let frames = PolicyModel.randomFrames(8, size: arch.frameSize)
+        let frames = PolicyModel.randomFrames(8, for: arch)
         eval(frames)
         let warm = arch.contextSteps + 20
         let n = o.int("--steps", 300)

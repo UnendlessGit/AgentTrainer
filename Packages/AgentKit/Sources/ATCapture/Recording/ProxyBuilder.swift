@@ -6,6 +6,10 @@ import Foundation
 /// resize as live capture. Frame order matches `frames.bin` (one proxy frame per decoded video frame).
 public enum ProxyBuilder {
     public static func build(recording: URL, size: Int, to dest: URL, progress: ((Double) -> Void)? = nil) throws {
+        try build(recording: recording, width: size, height: size, to: dest, progress: progress)
+    }
+
+    public static func build(recording: URL, width: Int, height: Int, to dest: URL, progress: ((Double) -> Void)? = nil) throws {
         let asset = AVURLAsset(url: recording.appendingPathComponent(RecordingPackage.video))
         guard let track = asset.tracks(withMediaType: .video).first else { throw ProxyFileError.corrupt("no video track") }
         let reader = try AVAssetReader(asset: asset)
@@ -15,12 +19,12 @@ public enum ProxyBuilder {
         reader.add(out)
         guard reader.startReading(), let resizer = FrameResizer() else { throw ProxyFileError.io("can't decode video") }
         let tmp = dest.appendingPathExtension("partial")
-        let writer = try ProxyWriter(url: tmp, width: size, height: size)
+        let writer = try ProxyWriter(url: tmp, width: width, height: height)
         let total = max(1, (try? RecordingIO.readMeta(recording).frameCount) ?? 1)
         var n = 0
         while let sb = out.copyNextSampleBuffer() {
             guard let pb = sb.imageBuffer else { continue }
-            resizer.resize(pb, size: size) { writer.append($0) }
+            resizer.resize(pb, width: width, height: height) { writer.append($0) }
             n += 1
             if n % 60 == 0 { progress?(Double(n) / Double(total)) }
         }

@@ -82,7 +82,11 @@ public enum ViewComposer {
     /// Tiled mode: draws each view's `s×s` RGB8 picture into the `size×size` RGB8 main picture at
     /// its tile (missing views become black tiles).
     public static func tile(_ main: inout Data, size: Int, config: ViewsConfig, views: [String: Data]) {
-        let rects = config.tileRects(mainSize: size)
+        tile(&main, width: size, height: size, config: config, views: views)
+    }
+
+    public static func tile(_ main: inout Data, width size: Int, height: Int, config: ViewsConfig, views: [String: Data]) {
+        let rects = config.tileRects(width: size, height: height)
         main.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
             for (v, r) in zip(config.extras, rects) {

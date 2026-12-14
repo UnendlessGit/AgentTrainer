@@ -4,6 +4,8 @@
 @testable import ATModel
 @testable import ATTraining
 import MLX
+import MLXNN
+import MLXOptimizers
 import XCTest
 
 final class PlanDataTests: XCTestCase {
@@ -34,11 +36,45 @@ final class PlanDataTests: XCTestCase {
             for h in [0, H - 1] where look + h < rec.stepCount {
                 XCTAssertEqual(Array(clip.planTargets[((t * H + h) * A) ..< ((t * H + h + 1) * A)]), rec.planRows[look + h], "t \(t) h \(h)")
             }
-            XCTAssertEqual(Array(clip.planHistory[(t * A) ..< ((t + 1) * A)]), def.actions.planSummary(rec.planRows[(look - 3) ..< look]))
+            // what Run plays from this look (its first 3 act steps): the next look reads it as "since the last look"
+            XCTAssertEqual(Array(clip.planHistory[(t * A) ..< ((t + 1) * A)]), def.actions.planSummary(rec.planRows[look ..< look + 3]))
         }
         // the expert holds D the whole time: every target row has D held
         let d = def.actions.keys.firstIndex(of: "d")!
         XCTAssertTrue((0 ..< T).allSatisfy { clip.planTargets[($0 * H) * A + d] == 1 })
+    }
+
+    /// One act step per look and a one-step plan: the plan loader must give exactly Classic's frames,
+    /// and targets that are Classic's actions.
+    func testOneStepPlansSeeWhatClassicSees() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("plan1-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try ArenaRecorder.generate(mode: .drive, seconds: 8, rateHz: 30, seed: 5, destination: dir, name: "d")
+        var def = ModelDefinition.make(.tiny, name: "p")
+        def.architecture.stepRateHz = 30; def.architecture.memorySeconds = 2; def.architecture.pastActions = .off
+        let classicDef = def
+        def.architecture.hands = .plans; def.architecture.lookRateHz = 30; def.architecture.planSeconds = 0.03
+        XCTAssertEqual(def.architecture.planSteps, 1)
+        let a = def.architecture
+        let pr = try DatasetBuilder.prepare(urls: [url], model: def, cacheRoot: dir, texts: TextTable(), forTraining: true) { _ in }
+        let cr = try DatasetBuilder.prepare(urls: [url], model: classicDef, cacheRoot: dir, texts: TextTable(), forTraining: true) { _ in }
+        let ps = TrainingDataset(recordings: pr, length: a.contextSteps, frameSize: a.frameSize, slots: def.actions.slotCount, absoluteCursor: false)
+        ps.actPerLook = 1; ps.planSteps = 1; ps.space = def.actions
+        let cs = TrainingDataset(recordings: cr, length: classicDef.architecture.contextSteps, frameSize: a.frameSize, slots: def.actions.slotCount, absoluteCursor: false)
+        XCTAssertEqual(ps.length, cs.length)
+        let pl = ClipLoader(dataset: ps, seed: 1), cl = ClipLoader(dataset: cs, seed: 1)
+        defer { pl.stop(); cl.stop() }
+        let ref = ClipRef(recording: 0, start: 40)
+        let p = try pl.loadPlan(ref), c = try cl.load(ref)
+        XCTAssertEqual(p.frames, c.frames, "the same frames")
+        let A = def.actions.planWidth, S = def.actions.slotCount
+        for t in 0 ..< ps.length where p.planMask[t] > 0 {
+            let row = Array(p.planTargets[t * A ..< (t + 1) * A])
+            let classic = def.actions.planRow(def.actions.decode(Array(c.classes[t * S ..< (t + 1) * S])))
+            XCTAssertEqual(Array(row[0 ..< def.actions.planHeldCount]), Array(classic[0 ..< def.actions.planHeldCount]), "step \(t): the same keys")
+        }
+        XCTAssertTrue(p.planTargets.contains { $0 > 0.5 }, "some keys are held in the clip")
     }
 
     func testPlanLoss() {

@@ -83,9 +83,9 @@ public final class Trainer: @unchecked Sendable {
 
         let a = def.architecture
         let length = a.contextSteps
-        var trainSet = TrainingDataset(recordings: trainRecs, length: length, frameSize: a.frameSize, slots: def.actions.slotCount,
+        var trainSet = TrainingDataset(recordings: trainRecs, length: length, frameSize: a.frameWidth, frameHeight: a.frameHeight, slots: def.actions.slotCount,
                                        absoluteCursor: def.actions.mouseMode == .absolute)
-        var valSet = TrainingDataset(recordings: valRecs, length: length, frameSize: a.frameSize, slots: def.actions.slotCount,
+        var valSet = TrainingDataset(recordings: valRecs, length: length, frameSize: a.frameWidth, frameHeight: a.frameHeight, slots: def.actions.slotCount,
                                      absoluteCursor: def.actions.mouseMode == .absolute)
         trainSet.wordings = texts.wordings
         if !texts.wordings.isEmpty { log("\(texts.wordings.count) instructions have variations; each clip uses one at random") }
@@ -98,10 +98,12 @@ public final class Trainer: @unchecked Sendable {
         // Plan models: recordings at the act rate, one frame per look, plans as targets.
         let plans = a.usesPlans
         if plans {
-            for d in [trainSet, valSet] { d.actPerLook = a.actStepsPerLook; d.planSteps = a.planSteps; d.space = def.actions }
+            for d in [trainSet, valSet] { d.actPerLook = a.actStepsPerLook; d.planSteps = a.planSteps; d.space = def.actions; d.labelDelay = a.labelDelaySteps }
+            if a.isLabeller { log(String(format: "Labeller: learns what was pressed %.2f s before each frame", Double(a.labelDelaySteps) / Double(a.stepRateHz))) }
             log("Plans: looks \(a.lookRate)×/s, acts \(a.stepRateHz)×/s, each plan \(a.planSteps) act steps")
         }
         trainSet.viewDropout = a.extraViews.isEmpty ? 0 : 0.15
+        trainSet.correctionRepeats = hp.correctionRepeats
         if !a.extraViews.isEmpty {
             let have = trainRecs.map { r in a.extraViews.filter { r.views[$0.id] != nil }.count }
             log("Camera views: \(a.extraViews.map(\.name).joined(separator: ", ")) · \(have.filter { $0 == a.extraViews.count }.count) of \(trainRecs.count) recordings have all of them (missing views train as missing)")
@@ -155,6 +157,21 @@ public final class Trainer: @unchecked Sendable {
                 baseSteps = max(def.trainedSteps, newestCheckpointStep())
                 log("New training run of \(hp.totalSteps) steps from \(ck.lastPathComponent)")
             }
+        } else if let other = request.startFromModel {
+            // Another model's brain: whatever matches is copied in (keys by name), the rest starts fresh.
+            let source = try ModelPackage.read(other)
+            let names = ModelPackage.checkpointNames(other)
+            // the checkpoint chosen, else the one it runs with (as Run picks it)
+            guard let ck = [request.startFromCheckpoint, source.activeCheckpoint].compactMap({ $0 }).first(where: names.contains) ?? names.last else {
+                throw TrainerError.data("\(source.name) has no checkpoints to start from: train it first, or choose another starting point.")
+            }
+            if let stem = AppPathsHelper.pretrained(.p2p150M, root: request.pretrainedRoot), !a.usesViT {
+                try P2PImporter.loadVisionStem(checkpoint: stem, into: master)   // a fallback for a stem the other model lacks
+            }
+            let r = try master.transferWeights(from: other.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(ck).appendingPathComponent(ModelPackage.weights),
+                                               source: source.actions)
+            log("Started from \(source.name) (\(ck)): \(r.summary)")
+            if r.share < 0.5 { log("Most of this model differs from \(source.name) (size, eyes or image detail), so most of it starts fresh") }
         } else if let pre = AppPathsHelper.pretrained(def.initialization, root: request.pretrainedRoot) {
             let r = try P2PImporter.load(checkpoint: pre, into: master)
             log("Initialized from Pixel2Play (\(r))")
@@ -165,6 +182,14 @@ public final class Trainer: @unchecked Sendable {
             }
             if def.initialization != .blank { throw TrainerError.missingPretrained(def.initialization.label) }
         }
+        // A new plan head starts each key and button at its share of the training steps, so the first
+        // updates teach when to press, not how often (see PlanHead).
+        if a.usesPlans, resumeFrom == nil, request.startFromModel == nil, let head = master.planHead {
+            let nH = def.actions.planHeldCount
+            var held = [Double](repeating: 0, count: nH), n = 0.0
+            for r in trainRecs { for (i, row) in r.planRows.enumerated() where r.lossMask[i] { n += 1; for k in 0 ..< nH where row[k] > 0.5 { held[k] += 1 } } }
+            if n > 0 { head.setHeldRates(held.map { Float($0 / n) }) }
+        }
         master.freezeBatchNormStatistics()
         let compute = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl, auxiliary: hp.inverseDynamicsWeight > 0)
         compute.update(parameters: ModuleParameters.unflattened(master.parameters().flattened().map { ($0.0, $0.1.asType(PolicyModel.keepsFP32($0.0) ? .float32 : computeType)) }))
@@ -173,11 +198,22 @@ public final class Trainer: @unchecked Sendable {
         // Recordings have no environment inputs or rewards: leave the reinforcement parts as they are.
         if rl { compute.freezeReinforcementParts(); master.freezeReinforcementParts() }
         compute.visionGradientFrames = min(32, length)
-        // Frozen pretrained eyes: never trained (neither copy), and every recording encoded once into the cache.
-        let cachedEyes = a.usesViT
+        // Frozen pretrained eyes: never trained (neither copy), and every recording encoded once into the
+        // cache. Not when the pictures change per training clip: the absolute-mouse pointer marker and
+        // tiled camera views are drawn into each frame, so those models encode their frames as they train.
+        if a.finetunesEyes {
+            // fine-tuned eyes: they learn at a share of the rate, from the frames (no cache)
+            master.eyes?.trainable = true; compute.eyes?.trainable = true
+            let s = Float(a.eyesLearningRateScale ?? 0.1)
+            opt.learningRateScale = { $0.hasPrefix("eyes.encoder.") ? s : 1 }
+            log(String(format: "Fine-tuning %@ at %.2g× the learning rate", a.resolvedEncoder.label, s))
+        } else {
+            master.eyes?.freezeEncoder(); compute.eyes?.freezeEncoder()
+        }
+        let cachedEyes = a.usesViT && Self.cachesFeatures(a, def.actions)
+        if a.usesViT && !cachedEyes && !a.finetunesEyes { log("Encoding frames as they train (the pointer marker or tiled views change the pictures), so no feature cache") }
         var featureShape = (tokens: 0, width: 0)
         if cachedEyes, let eyes = master.eyes {
-            master.eyes?.freezeEncoder(); compute.eyes?.freezeEncoder()
             emit(.phase(.preparing, "Encoding recordings with \(eyes.kind.label)"))
             for r in trainRecs + valRecs {
                 r.featureURL = try FeatureCache.ensure(proxy: r.proxyURL, recordingID: r.meta.id, name: r.meta.name, eyes: eyes, cacheRoot: request.cacheRoot, log: log)
@@ -250,9 +286,12 @@ public final class Trainer: @unchecked Sendable {
             if plans {
                 // inputs: frames, targets, mask, text, present, keep, history, [view frames, presence]×views
                 let views = viewIDs.isEmpty ? nil : ViewInputsArrays(ids: viewIDs, arrays: []).inputs(from: Array(b[7...]))
-                let out = m.planForward(frames: frames, history: b[6], text: b[3], textPresent: b[4], historyKeep: b[5], imageTokens: img, views: views).plan
+                let (out, aOut) = m.planForward(frames: frames, history: b[6], text: b[3], textPresent: b[4], historyKeep: b[5], imageTokens: img, views: views)
                 let p = PlanLoss.compute(out, targets: b[1], mask: b[2], space: space)
-                return [p.total] + p.perHead
+                // flow mouse head: learns from a stopped copy of the decision state (knowledge insulation)
+                guard let flow = m.planHead?.flow else { return [p.total] + p.perHead }
+                let fl = flow.loss(state: aOut, target: b[1][.ellipsis, space.planHeldCount...], mask: b[2])
+                return [p.total + fl] + p.perHead
             }
             var lang: LanguageInputs?
             if hasLanguage {
@@ -329,11 +368,11 @@ public final class Trainer: @unchecked Sendable {
                 var clips: [ClipData] = []
                 for _ in 0 ..< batch { clips.append(try loader.next()) }
                 mark("1 wait for data")
-                let S = a.frameSize, T = length
+                let S = a.frameWidth, SH = a.frameHeight, T = length
                 if plans {
                     let H = a.planSteps, A = space.planWidth
                     let frames = cachedEyes ? MLXArray(clips.reduce(Data()) { $0 + $1.features }, [clips.count, T, featureShape.tokens, featureShape.width], dtype: .float16)
-                        : stacked(clips.map { augmenter.augment(MLXArray($0.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType).0 })
+                        : stacked(clips.map { augmenter.augment(MLXArray($0.frames, [T, SH, S, 3], dtype: .uint8), dtype: computeType).0 })
                     let (text, present) = textArrays(clips, dropout: true)
                     let keep = MLXArray(clips.flatMap { _ in Self.historyKeepMask(length: T, dropout: hp.historyDropout) }, [clips.count, T])
                     var inputs = [frames, MLXArray(clips.flatMap(\.planTargets), [clips.count, T, H, A]), MLXArray(clips.flatMap(\.planMask), [clips.count, T, H]),
@@ -364,7 +403,7 @@ public final class Trainer: @unchecked Sendable {
                     classes = clips.flatMap(\.classes)
                 } else {
                     frames = stacked(clips.map { c -> MLXArray in
-                        let (f, geometry) = augmenter.augment(MLXArray(c.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType)
+                        let (f, geometry) = augmenter.augment(MLXArray(c.frames, [T, SH, S, 3], dtype: .uint8), dtype: computeType)
                         classes += geometry.map { Self.warpPointer(c.classes, $0, space: space) } ?? c.classes
                         return f
                     })
@@ -583,10 +622,11 @@ public final class Trainer: @unchecked Sendable {
 
     static let bestName = "best"
 
-    /// What "best" and early stopping compare: the held-out loss averaged with the same loss when
-    /// the past actions are hidden. With past actions visible a model that copies itself scores
-    /// well while playing badly (the classic failure: it never learned to react to the screen);
-    /// half the weight on the history-hidden loss favours models that decide from what they see.
+    /// Whether a ViT model trains from the feature cache: only when its pictures are the plain proxy frames.
+    public static func cachesFeatures(_ a: PolicyArchitecture, _ space: ActionSpaceConfig) -> Bool {
+        a.usesViT && !a.finetunesEyes && space.mouseMode != .absolute && a.views?.mode != .tiled
+    }
+
     /// Frames for a forward pass, and image tokens when `x` holds cached features `[B, T, tokens, width]`
     /// (the frames are then a placeholder that only carries B and T).
     static func framesOrTokens(_ m: PolicyModel, _ x: MLXArray, cached: Bool) -> (MLXArray, MLXArray?) {
@@ -596,6 +636,10 @@ public final class Trainer: @unchecked Sendable {
         return (MLXArray.zeros([B, T, 1, 1, 3], dtype: .uint8), tokens)
     }
 
+    /// What "best" and early stopping compare: the held-out loss averaged with the same loss when
+    /// the past actions are hidden. With past actions visible a model that copies itself scores
+    /// well while playing badly (the classic failure: it never learned to react to the screen);
+    /// half the weight on the history-hidden loss favours models that decide from what they see.
     static func selectionLoss(_ m: ValidationMetrics, space: ActionSpaceConfig) -> Double {
         // plan models: their own loss (no per-class heads)
         if m.plan == true, let loss = m.loss { return loss + 0.5 * (m.historyReliance ?? 0) }
@@ -771,9 +815,10 @@ public final class Trainer: @unchecked Sendable {
 }
 
 public enum TrainerError: Error, LocalizedError {
-    case noData, missingPretrained(String), diverged(step: Int)
+    case noData, missingPretrained(String), diverged(step: Int), data(String)
     public var errorDescription: String? {
         switch self {
+        case .data(let s): s
         case .noData: "None of the selected recordings could be used for training."
         case .missingPretrained(let n): "\(n) weights aren't downloaded yet. Download them in the AI Models tab or in Settings."
         case .diverged(let s): "Training stopped at step \(s): the loss became NaN or infinite. Nothing was saved from this step. Try a lower learning rate or turn gradient clipping on."

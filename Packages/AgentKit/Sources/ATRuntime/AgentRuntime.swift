@@ -21,6 +21,9 @@ public struct RuntimeOptions: Sendable {
     public var focusGuard = true
     /// Feed the model its past actions (as in training). Off = decide from the screen only.
     public var useActionHistory = true
+    /// Good-moves models (RL Training › Good moves): ask for the moves it learned are good. Off =
+    /// play as it would without a label (all its moves, good and bad, as it saw them).
+    public var asksForGoodMoves = true
     /// Keep the GPU clocked up between steps with a tiny filler kernel. Without it the GPU drops to a
     /// low clock when the model leaves it idle half the time, and steps get 2-3× slower.
     public var keepGPUWarm = true
@@ -329,14 +332,16 @@ public final class AgentRuntime: @unchecked Sendable {
     // MARK: Loop
 
     /// Blacks out normalised regions of a size x size RGB8 image.
-    static func blackOut(_ rgb: inout Data, size: Int, _ masks: [CGRect]) {
+    static func blackOut(_ rgb: inout Data, size: Int, _ masks: [CGRect]) { blackOut(&rgb, width: size, height: size, masks) }
+
+    static func blackOut(_ rgb: inout Data, width: Int, height: Int, _ masks: [CGRect]) {
         rgb.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
             for m in masks {
-                let x0 = max(0, Int((m.minX * Double(size)).rounded(.down))), x1 = min(size, Int((m.maxX * Double(size)).rounded(.up)))
-                let y0 = max(0, Int((m.minY * Double(size)).rounded(.down))), y1 = min(size, Int((m.maxY * Double(size)).rounded(.up)))
+                let x0 = max(0, Int((m.minX * Double(width)).rounded(.down))), x1 = min(width, Int((m.maxX * Double(width)).rounded(.up)))
+                let y0 = max(0, Int((m.minY * Double(height)).rounded(.down))), y1 = min(height, Int((m.maxY * Double(height)).rounded(.up)))
                 guard x1 > x0, y1 > y0 else { continue }
-                for y in y0 ..< y1 { for i in (y * size + x0) * 3 ..< (y * size + x1) * 3 { p[i] = 0 } }
+                for y in y0 ..< y1 { for i in (y * width + x0) * 3 ..< (y * width + x1) * 3 { p[i] = 0 } }
             }
         }
     }
@@ -345,9 +350,10 @@ public final class AgentRuntime: @unchecked Sendable {
         stepper = PolicyStepper(model: model)
         stepper.temperature = options.temperature
         stepper.useActionHistory = options.useActionHistory
+        stepper.quality = options.asksForGoodMoves && definition.learnsGoodMoves ? 1 : nil
         let rate = definition.architecture.stepRateHz
         let period = UInt64(1_000_000_000 / rate)
-        let size = definition.architecture.frameSize
+        let size = definition.architecture.frameWidth, sizeH = definition.architecture.frameHeight
         let space = definition.actions
         let absolute = space.mouseMode == .absolute && space.movesMouse
         // a model that doesn't move the mouse never does, whatever the Run tab allows
@@ -370,7 +376,7 @@ public final class AgentRuntime: @unchecked Sendable {
         defer { warmer?.finish() }
         var insight = options.insight
         var insightUpdates = 0
-        let history = FrameHistory(capacity: definition.architecture.contextSteps, source: definition.architecture.frameSize)
+        let history = FrameHistory(capacity: definition.architecture.contextSteps, source: size, sourceHeight: sizeH)
         // Plan models look every `actPerLook` ticks and play their plan in between.
         let plans = definition.architecture.usesPlans, actPerLook = definition.architecture.actStepsPerLook
         var plan: [TimestepAction] = [], planIndex = 0, ticksSinceLook = 0
@@ -425,9 +431,9 @@ public final class AgentRuntime: @unchecked Sendable {
             let cursor = absolute ? CGPoint(x: (loc.x - area.minX) / max(area.width, 1), y: (loc.y - area.minY) / max(area.height, 1)) : nil
             if look {
             let frameMasks = masks + (tick?.masks ?? [])
-            let ok: Bool? = resizer.resize(frame.pixelBuffer, size: size, cursor: cursor) { buf in
+            let ok: Bool? = resizer.resize(frame.pixelBuffer, width: size, height: sizeH, cursor: cursor) { buf in
                 rgb = Data(buf)
-                if !frameMasks.isEmpty { Self.blackOut(&rgb, size: size, frameMasks) }
+                if !frameMasks.isEmpty { Self.blackOut(&rgb, width: size, height: sizeH, frameMasks) }
                 return true
             }
             guard ok == true else { continue }
@@ -444,14 +450,14 @@ public final class AgentRuntime: @unchecked Sendable {
                         viewData[v.spec.id] = d
                     }
                 }
-                if let cfg = definition.architecture.views, cfg.mode == .tiled { ViewComposer.tile(&rgb, size: size, config: cfg, views: viewData) }
+                if let cfg = definition.architecture.views, cfg.mode == .tiled { ViewComposer.tile(&rgb, width: size, height: sizeH, config: cfg, views: viewData) }
             }
             let tokenViews = definition.architecture.views?.mode == .tokens
             let viewInputs: [String: MLXArray]? = tokenViews ? viewData.reduce(into: [:]) { out, kv in
                 let s = definition.architecture.extraViews.first { $0.id == kv.key }?.size ?? 0
                 if s > 0 { out[kv.key] = MLXArray(kv.value, [s, s, 3], dtype: .uint8) }
             } : nil
-            let input = MLXArray(rgb, [size, size, 3], dtype: .uint8)
+            let input = MLXArray(rgb, [sizeH, size, 3], dtype: .uint8)
             t1 = HostClock.now()
             let prevAction = tick?.newEpisode == true ? nil : prev
             if let feed {
@@ -474,7 +480,7 @@ public final class AgentRuntime: @unchecked Sendable {
                                       insight: request)
             if let r = result.insight, let ins = insight {
                 var f = InsightFrame(insight: r)
-                f.vision = Self.image(rgb, size: size, gray: definition.architecture.grayscale)
+                f.vision = Self.image(rgb, width: size, height: sizeH, gray: definition.architecture.grayscale)
                 if let state = r.state, let map = ins.mindMap, let p = map.project(state) { f.mind = (p.x, p.y) }
                 if !r.memory.isEmpty, let peak = r.memory.indices.dropFirst().max(by: { r.memory[$0] < r.memory[$1] }), r.memory[peak] > 0 {
                     f.peakSecondsAgo = Double(peak) / Double(definition.architecture.lookRate)
@@ -492,6 +498,11 @@ public final class AgentRuntime: @unchecked Sendable {
                 // one random number per key / button for the whole plan (see PlanOutput.actions)
                 plan = p.actions(space: space, random: options.temperature > 0 ? (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) } : nil)
                 action = plan[0]; planIndex = 1; ticksSinceLook = 0
+                // Training in a game: each look is one decision, with the rows it plans to play until the next look
+                if tick != nil, let rl {
+                    let rows = (0 ..< actPerLook).flatMap { space.planRow(plan[min($0, plan.count - 1)]) }
+                    rl.recordLook(frame: rgb, classes: space.encode(plan[0]), rows: rows, views: tokenViews ? viewData : [:], value: result.value)
+                }
                 onPlan?(PlanPreview(plan: p, actions: plan, space: space, actPerLook: actPerLook, rate: rate))
             } else {
                 action = space.decode(result.classes)
@@ -540,7 +551,7 @@ public final class AgentRuntime: @unchecked Sendable {
             output.set(keys: isPaused ? [] : action.keys, buttons: isPaused ? [] : Set(action.pointer.compactMap(\.buttonNumber)),
                        velocity: CGVector(dx: action.dx * Double(rate), dy: action.dy * Double(rate)),
                        scroll: action.pointer.contains(where: \.isScroll) ? CGVector(dx: 0, dy: action.pointer.contains(.scrollUp) || action.pointer.contains(.scrollUpFast) ? 1 : -1) : .zero)
-            if look, plans || stats.steps % 3 == 0, let onVision, let img = Self.image(rgb, size: size, gray: definition.architecture.grayscale) { onVision(img) }
+            if look, plans || stats.steps % 3 == 0, let onVision, let img = Self.image(rgb, width: size, height: sizeH, gray: definition.architecture.grayscale) { onVision(img) }
             if look, plans || stats.steps % 6 == 0, let onViews, let feed = viewFeed {
                 var imgs: [String: CGImage] = [:]
                 for v in feed.views { if let d = viewData[v.spec.id], let img = Self.image(d, size: v.spec.size, gray: definition.architecture.grayscale) { imgs[v.spec.id] = img } }
@@ -581,6 +592,7 @@ public final class AgentRuntime: @unchecked Sendable {
             let fresh = PolicyStepper(model: model)
             fresh.temperature = stepper.temperature
             fresh.useActionHistory = stepper.useActionHistory
+            fresh.quality = stepper.quality
             fresh.constraints = stepper.constraints
             fresh.computesValue = stepper.computesValue
             stepper = fresh
@@ -591,7 +603,9 @@ public final class AgentRuntime: @unchecked Sendable {
         }
     }
 
-    static func image(_ rgb: Data, size: Int, gray: Bool) -> CGImage? {
+    static func image(_ rgb: Data, size: Int, gray: Bool) -> CGImage? { image(rgb, width: size, height: size, gray: gray) }
+
+    static func image(_ rgb: Data, width: Int, height: Int, gray: Bool) -> CGImage? {
         var bytes = rgb
         if gray {
             bytes.withUnsafeMutableBytes { p in
@@ -603,7 +617,7 @@ public final class AgentRuntime: @unchecked Sendable {
             }
         }
         guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
-        return CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: size * 3,
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: width * 3,
                        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: 0), provider: provider,
                        decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }

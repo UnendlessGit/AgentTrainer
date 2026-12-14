@@ -60,6 +60,12 @@ struct RunView: View {
                             .toggleStyle(.oled)
                             .disabled(!run.prefs.useActionHistory)
                             .padding(.leading, 14)
+                            if run.selectedModel?.definition.learnsGoodMoves == true {
+                                Toggle(isOn: $run.prefs.asksForGoodMoves) {
+                                    Row(title: "Ask for good moves", detail: "This model learned from rewards with “Good moves”: it plays the moves that did better than expected. Off plays all its moves as it saw them, good and bad.")
+                                }
+                                .toggleStyle(.oled)
+                            }
                             Toggle(isOn: $run.prefs.startGameEpisodes) {
                                 Row(title: "Start game episodes", detail: "For models from RL Training: press the game's go key (F8) when it waits for the next episode.")
                             }

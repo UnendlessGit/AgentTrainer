@@ -1,5 +1,6 @@
 import ATCore
 import ATModel
+import ATRuntime
 import Foundation
 import Observation
 
@@ -70,6 +71,7 @@ final class AppModel {
         settings = s
         try? s.paths.ensureExists()
         PolicyModel.pretrainedRoot = s.paths.pretrainedRoot
+        ReplayInspector.cacheRoot = s.paths.cacheRoot
         library = LibraryStore(root: s.paths.libraryRoot)
         models = ModelStore(root: s.paths.modelsRoot)
         downloads = DownloadCenter(paths: s.paths)
@@ -131,6 +133,7 @@ final class AppModel {
         let p = settings.paths
         try? p.ensureExists()
         PolicyModel.pretrainedRoot = p.pretrainedRoot
+        ReplayInspector.cacheRoot = p.cacheRoot
         library.setRoot(p.libraryRoot)
         library.stripOldMarks()
         models.setRoot(p.modelsRoot)

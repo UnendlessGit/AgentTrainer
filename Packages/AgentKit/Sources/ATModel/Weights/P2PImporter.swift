@@ -122,6 +122,8 @@ public enum P2PImporter {
         let current = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         for (k, v) in out {
             guard let c = current[k] else { report.ignored.append(k); out[k] = nil; continue }
+            // a 16:9 picture or pretrained eyes give the stem's projection another shape: it starts fresh
+            if k.hasPrefix("vision.proj"), c.shape != v.shape { report.freshlyInitialized.append(k); out[k] = nil; continue }
             guard c.shape == v.shape else {
                 throw P2PImportError.incompatible("\(k): checkpoint \(v.shape) vs model \(c.shape)")
             }

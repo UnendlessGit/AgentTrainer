@@ -2,6 +2,7 @@ import ATCore
 import Foundation
 import MLX
 import MLXNN
+import MLXOptimizers
 import MLXRandom
 import Testing
 @testable import ATModel
@@ -74,19 +75,84 @@ import Testing
         stepper.temperature = 1
         let nH = space.planHeldCount, H = arch.planSteps
         var worst: Float = 0
+        func logit(_ p: Float) -> Float { log(max(p, 1e-7) / max(1 - p, 1e-7)) }
         for t in 0 ..< T {
-            let r = stepper.step(frame: frames[0, t], text: nil, previousPlan: history[0, t].asArray(Float.self))
-            let want = sigmoid(batch[0, t, 0..., 0 ..< nH].asType(.float32)).reshaped(-1).asArray(Float.self)
-            worst = max(worst, zip(r.plan!.held, want).map { abs($0 - $1) }.max() ?? 0)
+            // step t's past-action tokens follow its a_out, so look t reads history[t - 1] (Run: since the last look)
+            let prev = t > 0 ? history[0, t - 1].asArray(Float.self) : nil
+            let r = stepper.step(frame: frames[0, t], text: nil, previousPlan: prev)
+            let want = batch[0, t, 0..., 0 ..< nH].asType(.float32).reshaped(-1).asArray(Float.self)
+            // compare logits: near the −4 start bias probabilities hide differences
+            worst = max(worst, zip(r.plan!.held.map(logit), want).map { abs($0 - $1) }.max() ?? 0)
             #expect(r.plan!.steps == H)
         }
-        #expect(worst < 1e-3)
+        #expect(worst < 2e-2)
+    }
+
+    /// The plan head starts with the mouse exactly still (its rows zero: random ones taught keyboard-only
+    /// models to ignore the picture) and keys at their share in the data once training sets it.
+    @Test func headStartsStillAndAtBaseRates() {
+        let model = PolicyModel(architecture: { var a = tinyArchitecture(); a.hands = .plans; return a }(), actions: space)
+        let head = model.planHead!
+        let out = head(MLXRandom.normal([3, model.width]))
+        let nH = space.planHeldCount
+        #expect(abs(out[.ellipsis, nH...]).max().item(Float.self) == 0)
+        var rates = [Float](repeating: 0.01, count: nH); rates[0] = 0.3
+        head.setHeldRates(rates)
+        let b = sigmoid(head.out.bias![0 ..< nH]).asArray(Float.self)
+        #expect(abs(b[0] - 0.3) < 1e-4 && abs(b[1] - 0.01) < 1e-4)
     }
 
     @Test func plansStartQuiet() {
+        // before training sets the data's rates: every key and button biased to ~2% held
         let model = PolicyModel(architecture: { var a = tinyArchitecture(); a.hands = .plans; return a }(), actions: space)
-        let out = model.planHead!(MLXArray.zeros([1, model.width]))
-        let p = sigmoid(out[0, 0, 0 ..< space.planHeldCount]).asArray(Float.self)
-        #expect(p.allSatisfy { $0 < 0.05 })
+        let b = sigmoid(model.planHead!.out.bias![0 ..< space.planHeldCount]).asArray(Float.self)
+        #expect(b.allSatisfy { $0 < 0.05 })
+    }
+}
+
+/// The flow mouse head keeps two different moves apart where a single guess would average them.
+@Suite(.serialized) struct FlowMouseTests {
+    @Test func learnsBothOfTwoMoves() {
+        MLXRandom.seed(5)
+        let head = FlowMouseHead(width: 16, steps: 4)
+        let opt = Adam(learningRate: 3e-3)
+        let state = MLXArray.ones([64, 16])
+        let lossGrad = valueAndGrad(model: head) { (h: FlowMouseHead, x: [MLXArray]) -> [MLXArray] in
+            [h.loss(state: x[0], target: x[1], mask: MLXArray.ones([64, 4]))]
+        }
+        for _ in 0 ..< 600 {
+            // half the paths go +0.5 the whole way, half −0.5
+            let sign = MLXRandom.randInt(low: 0, high: 2, [64, 1, 1]).asType(.float32) * 2 - 1
+            let target = broadcast(sign * 0.5, to: [64, 4, 2])
+            let (_, g) = lossGrad(head, [state, target])
+            opt.update(model: head, gradients: g)
+            eval(head, opt)
+        }
+        let draws = head.sample(state: MLXArray.ones([400, 16])).mean(axes: [1, 2]).asArray(Float.self)
+        let up = draws.filter { $0 > 0.3 }.count, down = draws.filter { $0 < -0.3 }.count, middle = draws.filter { abs($0) < 0.15 }.count
+        #expect(up > 100 && down > 100, "both moves: \(up) up, \(down) down")
+        #expect(middle < 40, "few averaged paths: \(middle)")
+    }
+
+    @Test func stepperDrawsTheSteadiestPathAtZeroTemperature() {
+        MLXRandom.seed(6)
+        var a = tinyArchitecture()
+        a.hands = .plans; a.pastActions = .off; a.stepRateHz = 20; a.lookRateHz = 20; a.mouseHead = .flow
+        let model = PolicyModel(architecture: a, actions: .gameDefault)
+        model.train(false)
+        let flow = try! #require(model.planHead?.flow)
+        // give the head something to say
+        flow.update(parameters: ModuleParameters.unflattened(flow.parameters().flattened().map { ($0.0, MLXRandom.normal($0.1.shape) * 0.1) }))
+        let T = 3
+        let frames = PolicyModel.randomFrames(T, size: 32).reshaped(1, T, 32, 32, 3)
+        let (_, aOut) = model.planForward(frames: frames, history: nil, text: MLXArray.zeros([1, T, 768]), textPresent: MLXArray.zeros([1, T], dtype: .bool))
+        let want = flow.sample(state: aOut, noiseScale: 0)
+        let stepper = PolicyStepper(model: model, contextSteps: T)
+        stepper.temperature = 0
+        for t in 0 ..< T {
+            let p = stepper.step(frame: frames[0, t], text: nil).plan!
+            let w = want[0, t].reshaped(-1).asArray(Float.self)
+            #expect(zip(p.mouse, w).allSatisfy { abs($0 - $1) < 2e-3 })
+        }
     }
 }

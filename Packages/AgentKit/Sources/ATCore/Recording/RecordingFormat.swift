@@ -16,8 +16,12 @@ public enum RecordingPackage {
     public static let video = "video.mov"
     public static let frames = "frames.bin"
     public static let events = "events.bin"
+    /// Video-only recordings: inputs guessed by a labeller model (same format as `events.bin`).
+    public static let pseudoEvents = "pseudo-events.bin"
     public static let thumbnail = "thumb.jpg"
     public static func proxy(size: Int) -> String { "proxy-\(size).atproxy" }
+    /// A proxy of any shape (square proxies keep their old name).
+    public static func proxy(width: Int, height: Int) -> String { width == height ? proxy(size: width) : "proxy-\(width)x\(height).atproxy" }
     /// Extra camera views: `views/<view id>.atview`, each a recording package of its own (video,
     /// frames.bin on the same host clock, proxy; no input events).
     public static let viewsFolder = "views"
@@ -101,6 +105,11 @@ public struct RecordingMeta: Codable, Hashable, Sendable, Identifiable {
     public var masks: [CodableRect]? = nil
     /// Extra camera views recorded alongside (see `RecordingPackage.view`); nil = none.
     public var views: [RecordedView]? = nil
+    /// An imported video: no keyboard or mouse input of its own (nil = a normal recording).
+    public var videoOnly: Bool? = nil
+    /// A video-only recording whose inputs a labeller model guessed (`RecordingPackage.pseudoEvents`).
+    public var pseudoLabels: PseudoLabelInfo? = nil
+    public var isVideoOnly: Bool { videoOnly == true }
 
     public init(id: UUID = UUID(), name: String, createdAt: Date = Date(), appVersion: String, target: CaptureTargetInfo,
                 captureWidth: Int, captureHeight: Int, sourceRect: CodableRect, captureFPS: Int, showsCursor: Bool,
@@ -108,6 +117,18 @@ public struct RecordingMeta: Codable, Hashable, Sendable, Identifiable {
         self.id = id; self.name = name; self.createdAt = createdAt; self.appVersion = appVersion; self.target = target
         self.captureWidth = captureWidth; self.captureHeight = captureHeight; self.sourceRect = sourceRect
         self.captureFPS = captureFPS; self.showsCursor = showsCursor; self.input = input; self.task = task; self.tags = tags
+    }
+}
+
+/// Who guessed a video's inputs, and how sure it was.
+public struct PseudoLabelInfo: Codable, Hashable, Sendable {
+    public var modelID: UUID
+    public var modelName: String
+    public var date: Date
+    /// Share of steps where every key and button was a clear call (probability below 0.2 or above 0.8).
+    public var confidentShare: Double
+    public init(modelID: UUID, modelName: String, date: Date = Date(), confidentShare: Double) {
+        self.modelID = modelID; self.modelName = modelName; self.date = date; self.confidentShare = confidentShare
     }
 }
 
@@ -292,5 +313,14 @@ public enum RecordingIO {
     }
     public static func readEvents(_ package: URL) throws -> [InputEventRecord] {
         BinaryRecords.decodeEvents(try Data(contentsOf: package.appendingPathComponent(RecordingPackage.events)))
+    }
+
+    /// The inputs training learns from: the recording's own, or for an imported video the ones a
+    /// labeller guessed (nil = a video nobody has labelled yet: nothing to learn from).
+    public static func readTrainingEvents(_ package: URL, meta: RecordingMeta) throws -> [InputEventRecord]? {
+        guard meta.isVideoOnly else { return try readEvents(package) }
+        let url = package.appendingPathComponent(RecordingPackage.pseudoEvents)
+        guard meta.pseudoLabels != nil, FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return BinaryRecords.decodeEvents(try Data(contentsOf: url))
     }
 }

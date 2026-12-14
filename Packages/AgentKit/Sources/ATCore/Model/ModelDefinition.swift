@@ -86,6 +86,10 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
     /// Leave out of the loss what follows the first half second of a stretch with no input at all
     /// that lasts longer than this (seconds; 0 = off).
     public var idleSeconds = 0.0
+    /// Correction recordings (your fixes while the model ran, Run's correction shortcut, Test Arena
+    /// corrections) are trained this many times per pass over the data (1 = like any recording).
+    /// They're short and aimed exactly at the model's mistakes (RaC).
+    public var correctionRepeats = 1
     public init() {}
 
     enum CodingKeys: String, CodingKey {
@@ -93,7 +97,7 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         case gradientAccumulation, totalSteps, validationFraction, validateEverySteps, checkpointEveryMinutes, augmentations
         case augmentationStrength, instructionDropout, historyDropout, bf16, seed
         case saveBest, earlyStopping, earlyStoppingPatience
-        case changeWeight, repeatDecay, inverseDynamicsWeight, idleSeconds
+        case changeWeight, repeatDecay, inverseDynamicsWeight, idleSeconds, correctionRepeats
     }
 
     public init(from d: Decoder) throws {
@@ -113,6 +117,7 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         earlyStoppingPatience = v(.earlyStoppingPatience, def.earlyStoppingPatience)
         changeWeight = v(.changeWeight, def.changeWeight); repeatDecay = v(.repeatDecay, def.repeatDecay)
         inverseDynamicsWeight = v(.inverseDynamicsWeight, def.inverseDynamicsWeight); idleSeconds = v(.idleSeconds, def.idleSeconds)
+        correctionRepeats = v(.correctionRepeats, def.correctionRepeats)
     }
 
     /// Whether training weighs steps differently (otherwise every human step counts once).
@@ -123,6 +128,17 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
     }
 }
 
+/// Another model a new model starts from: its weights are copied in when training first starts
+/// (whatever matches; keys matched by name), then training goes on with this model's recordings.
+public struct StartingModel: Codable, Hashable, Sendable {
+    public var modelID: UUID
+    /// Its name when chosen (shown if the model is later deleted or renamed).
+    public var name: String
+    /// Its checkpoint to start from (nil = the one Run uses, else the newest).
+    public var checkpoint: String?
+    public init(modelID: UUID, name: String, checkpoint: String? = nil) { self.modelID = modelID; self.name = name; self.checkpoint = checkpoint }
+}
+
 /// A model the user created: its architecture, action vocabulary and training settings.
 public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
     public var id = UUID()
@@ -130,6 +146,8 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
     public var createdAt = Date()
     public var notes = ""
     public var initialization: ModelInitialization
+    /// Start from another model's brain instead (blank initialization; nil = no).
+    public var startFrom: StartingModel?
     public var architecture: PolicyArchitecture
     public var actions: ActionSpaceConfig
     public var training: TrainingHyperparameters
@@ -162,6 +180,11 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var parameterCount: Int { architecture.parameterCount(actions: actions) }
+    /// How RL Training learns: plan models always use good moves (PPO needs Classic hands' log-probabilities).
+    public var rlMethod: RLMethod { architecture.usesPlans ? .goodMoves : (reinforcement?.hyperparameters.resolvedMethod ?? .ppo) }
+    /// RL Training with "good moves": Run (and RL Training's own play) asks for good moves. The label
+    /// starts at zero, so asking changes nothing until training has taught it.
+    public var learnsGoodMoves: Bool { reinforcement != nil && rlMethod == .goodMoves }
     public var isTrained: Bool { trainedSteps > 0 }
 
     public enum Preset: String, CaseIterable, Identifiable, Sendable {

@@ -34,7 +34,36 @@ public enum VisionEncoderKind: String, Codable, CaseIterable, Hashable, Sendable
     public var license: String { switch self { case .p2pStem: "MIT" case .dinov3Small: "DINOv3 License" default: "Apache 2.0" } }
 }
 
+/// The shape of the frames a model sees.
+/// How pretrained eyes train.
+public enum EyesTraining: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Never change: each recording is encoded once into the cache (fast; Pixel2Play-sized models
+    /// train in minutes).
+    case frozen
+    /// Learn with the rest at a lower rate, from the frames themselves (no cache; slower, more memory).
+    case fineTune
+    public var label: String { self == .frozen ? "Frozen" : "Fine-tuned" }
+}
+
+public enum FrameAspect: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Squashed to a square (Pixel2Play).
+    case square
+    /// Widescreen 16:9, like most games: nothing squashed, more pixels across.
+    case wide
+    public var label: String { self == .square ? "Square" : "16:9" }
+}
+
 /// How a model turns what it sees into input.
+/// Plans: how the mouse path is predicted.
+public enum MouseHead: String, Codable, CaseIterable, Hashable, Sendable {
+    /// One smooth guess (regression): fast and steady; where you might go left or right it averages.
+    case smooth
+    /// Flow matching: draws a path from everything it learned you might do (8 small steps from
+    /// noise). Keeps distinct options apart; a little slower.
+    case flow
+    public var label: String { self == .smooth ? "Smooth" : "Flow" }
+}
+
 public enum Hands: String, Codable, CaseIterable, Hashable, Sendable {
     /// Pixel2Play: one action per step, decoded slot by slot (keys, buttons, mouse bins).
     case classic
@@ -106,14 +135,31 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
     public var imageTokenizer: ImageTokenizerKind? = nil
     /// Classic one-action-per-step decoding or plans (nil = classic).
     public var hands: Hands? = nil
-    /// The vision encoder (nil = Pixel2Play's EfficientNet stem). Pretrained ViTs run frozen: their
-    /// features are cached once per recording for training.
+    /// The vision encoder (nil = Pixel2Play's EfficientNet stem). Pretrained ViTs run frozen (their
+    /// features cached once per recording for training) or are fine-tuned (`eyesTraining`).
     public var encoder: VisionEncoderKind? = nil
+    /// Pretrained eyes: frozen and cached (nil, fast) or fine-tuned with the rest (slower, may see more).
+    public var eyesTraining: EyesTraining? = nil
+    /// Fine-tuned eyes learn at this share of the learning rate (nil = 0.1).
+    public var eyesLearningRateScale: Double? = nil
+    /// Square (nil, Pixel2Play) or 16:9 frames. `frameSize` is the width; 16:9 frames are
+    /// `frameHeight` tall (rounded to whole patches).
+    public var frameAspect: FrameAspect? = nil
     /// Plans: how often the model looks at a new frame (frames per second). A whole fraction of the
     /// act rate (`stepRateHz`); nil = the act rate.
     public var lookRateHz: Int? = nil
     /// Plans: how far ahead each plan reaches, in seconds (nil = 0.25).
     public var planSeconds: Double? = nil
+    /// Plans: how the mouse path is made (nil = one smooth guess).
+    public var mouseHead: MouseHead? = nil
+    /// A labeller (nil = a normal model): it learns what was pressed this many seconds ago from the
+    /// frames since, so it can guess the inputs of videos that have none (pseudo-labels). Seeing a
+    /// moment of what followed is what makes the guess reliable (an inverse-dynamics model).
+    public var labelDelaySeconds: Double? = nil
+    public var isLabeller: Bool { usesPlans && (labelDelaySeconds ?? 0) > 0 }
+    /// The labeller's delay in act steps.
+    public var labelDelaySteps: Int { isLabeller ? max(1, Int(((labelDelaySeconds ?? 0) * Double(stepRateHz)).rounded())) : 0 }
+    public var usesFlowMouse: Bool { usesPlans && mouseHead == .flow }
 
     public init() {}
 
@@ -133,12 +179,33 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
     public var planSteps: Int { max(actStepsPerLook, Int(((planSeconds ?? 0.25) * Double(stepRateHz)).rounded())) }
     /// Look rates that divide an act rate evenly, slowest first.
     public static func lookRates(act: Int) -> [Int] { (1 ... max(1, act)).filter { act % $0 == 0 } }
-    public var resolvedPastActions: PastActions { pastActions ?? .classic }
-    public var imageTokenCount: Int { max(1, imageTokens ?? 1) }
+    /// Labellers never see past actions: the recent inputs would give their answer away.
+    public var resolvedPastActions: PastActions { isLabeller ? .off : (pastActions ?? .classic) }
+    public var imageTokenCount: Int {
+        let k = max(1, imageTokens ?? 1)
+        // pretrained eyes pool into 1, 4 or 16 regions (a stored 9 means 4, as their eyes build it)
+        guard resolvedEncoder.isViT else { return k }
+        return k <= 1 ? 1 : (k < 16 ? 4 : 16)
+    }
     public var usesResampler: Bool { imageTokenCount > 1 }
     public var resolvedImageTokenizer: ImageTokenizerKind { imageTokenizer ?? .patches }
     public var resolvedEncoder: VisionEncoderKind { encoder ?? .p2pStem }
+    public var resolvedAspect: FrameAspect { frameAspect ?? .square }
+    /// Frame width and height in pixels (16:9 heights are whole patches of the eyes' patch size).
+    public var frameWidth: Int { frameSize }
+    public var frameHeight: Int { frameHeight(width: frameSize) }
+    /// The height this model's picture shape gives a picture `width` pixels wide.
+    public func frameHeight(width: Int) -> Int {
+        guard resolvedAspect == .wide else { return width }
+        let p = resolvedEncoder.patchSize
+        return max(p, Int((Double(width) * 9 / 16 / Double(p)).rounded()) * p)
+    }
+    /// The vision grid (stride-16 stem cells or ViT patches): rows × columns.
+    public var gridRows: Int { frameHeight / resolvedEncoder.patchSize }
+    public var gridColumns: Int { frameWidth / resolvedEncoder.patchSize }
     public var usesViT: Bool { resolvedEncoder.isViT }
+    /// Pretrained eyes that learn (their weights live in checkpoints).
+    public var finetunesEyes: Bool { usesViT && (eyesTraining ?? .frozen) == .fineTune }
     /// Past-action tokens per step for a model with `slots` action slots.
     public func historyTokens(slots: Int) -> Int {
         // Plans see past actions as one summary of what happened since the last look (or nothing).
@@ -162,17 +229,22 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
         let d = width, h = ffnHidden
         let block = 3 * d * d + d * d + 2 * d * h + h * d + 4 * d
         let decBlock = block + 2 * decoderSinks * d
-        let cells = (frameSize / 16) * (frameSize / 16)
-        let side = frameSize / 16, g = max(1, Int(Double(imageTokenCount).squareRoot().rounded())), r = (side + g - 1) / g
+        let cells = (frameHeight / 16) * (frameWidth / 16)
+        let g = max(1, Int(Double(imageTokenCount).squareRoot().rounded())), r = (frameWidth / 16 + g - 1) / g, rh = (frameHeight / 16 + g - 1) / g
         let several = resolvedImageTokenizer == .attention
             ? 112 * d + cells * d + imageTokenCount * d + 4 * d * d + 4 * d * d
-            : 112 * r * r * d + imageTokenCount * d
+            : 112 * r * rh * d + imageTokenCount * d
         let stem = usesViT ? 2 * resolvedEncoder.width * d + imageTokenCount * d + 2 * d
             : 850_000 + 2 * d + (usesResampler ? several : 112 * cells * d)
         let tables = (actions.keyClasses + actions.pointerClasses + actions.xClasses + actions.yClasses) * d * 2
         let tokens = d * (4 + thinkingTokens + actions.slotCount) + 768 * d + d * d + (actions.slotCount + 1) * d
         let viewTokens = (views?.mode == .tokens ? extraViews : []).reduce(0) { $0 + 112 * ($1.size / 16) * ($1.size / 16) * d + 4 * d }
-        return layers * block + decoderLayers * decBlock + stem + tables + tokens + viewTokens
+        // plans: the plan head's projection, step positions and outputs (its layers take the place of
+        // the classic decoder's, counted above), and a flow mouse head (~256 wide)
+        let H = planSteps, A = actions.planWidth
+        let planHead = usesPlans ? d * d + d + (H + 1) * d + d * A + A : 0
+        let flowHead = usesFlowMouse ? (d + 1) * 256 + (2 * H + 17) * 256 + 257 * 256 + 257 * 2 * H : 0
+        return layers * block + decoderLayers * decBlock + stem + tables + tokens + viewTokens + planHead + flowHead
     }
 
     public static var p2p150M: PolicyArchitecture { PolicyArchitecture() }

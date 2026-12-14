@@ -69,16 +69,16 @@ final class ViTEncoder: Module {
     @ParameterInfo(key: "registers") var registers: MLXArray?
     let patch: Int, width: Int, kind: VisionEncoderKind
 
-    init(kind: VisionEncoderKind, grid: Int) {
+    init(kind: VisionEncoderKind, rows: Int, columns: Int) {
         self.kind = kind
         patch = kind.patchSize; width = kind.width
         _patchEmbed.wrappedValue = Conv2d(inputChannels: 3, outputChannels: width, kernelSize: .init(patch), stride: .init(patch), bias: true)
         _cls.wrappedValue = MLXArray.zeros([1, 1, width])
-        _pos.wrappedValue = MLXArray.zeros([1, 1 + grid * grid, width])
+        _pos.wrappedValue = MLXArray.zeros([1, 1 + rows * columns, width])
         let v3 = kind.isDINOv3, eps: Float = v3 ? 1e-5 : 1e-6
         let list = (0 ..< kind.layers).map { _ in ViTBlock(width: kind.width, heads: kind.heads, eps: eps, qkvBias: !v3) }
         if v3 {
-            let r = Self.dinov3Rope(grid: grid, headDim: kind.width / kind.heads)
+            let r = Self.dinov3Rope(rows: rows, columns: columns, headDim: kind.width / kind.heads)
             for b in list { b.rope = r; b.prefix = 1 + kind.registers }
         }
         _blocks.wrappedValue = list
@@ -89,19 +89,22 @@ final class ViTEncoder: Module {
     /// DINOv3's rotary table (timm `RotaryEmbeddingDinoV3`, temperature 100): patch centres in −1…1
     /// per axis (y, x), periods 100^(2i / (headDim/2)) for i < headDim/4, angles 2π·coord/period,
     /// laid out [y freqs, x freqs] twice (rotate-half).
-    static func dinov3Rope(grid g: Int, headDim: Int) -> (sin: MLXArray, cos: MLXArray) {
+    static func dinov3Rope(grid g: Int, headDim: Int) -> (sin: MLXArray, cos: MLXArray) { dinov3Rope(rows: g, columns: g, headDim: headDim) }
+
+    static func dinov3Rope(rows: Int, columns: Int, headDim: Int) -> (sin: MLXArray, cos: MLXArray) {
         let q = headDim / 4
         let periods = (0 ..< q).map { pow(100.0, 2.0 * Double($0) / Double(headDim / 2)) }
         var s = [Float](), c = [Float]()
-        for y in 0 ..< g {
-            for x in 0 ..< g {
-                let cy = ((Double(y) + 0.5) / Double(g)) * 2 - 1, cx = ((Double(x) + 0.5) / Double(g)) * 2 - 1
+        // each axis normalised by its own size ("separate"), as DINOv3 does
+        for y in 0 ..< rows {
+            for x in 0 ..< columns {
+                let cy = ((Double(y) + 0.5) / Double(rows)) * 2 - 1, cx = ((Double(x) + 0.5) / Double(columns)) * 2 - 1
                 let angles = periods.map { 2 * Double.pi * cy / $0 } + periods.map { 2 * Double.pi * cx / $0 }
                 let row = angles + angles
                 s += row.map { Float(sin($0)) }; c += row.map { Float(cos($0)) }
             }
         }
-        return (MLXArray(s, [g * g, headDim]), MLXArray(c, [g * g, headDim]))
+        return (MLXArray(s, [rows * columns, headDim]), MLXArray(c, [rows * columns, headDim]))
     }
 
     /// ImageNet-normalised `[N, H, W, 3]` → `[N, 1 + gh·gw, D]` (CLS first), after the final norm.
@@ -133,14 +136,21 @@ public final class ViTEyes: Module {
     @ParameterInfo(key: "token_pos") var tokenPos: MLXArray
     @ModuleInfo(key: "token_norm") var tokenNorm: LayerNorm
     public let kind: VisionEncoderKind
-    public let frameSize: Int, tokens: Int
+    public let frameSize: Int, frameHeight: Int, tokens: Int
+    var rows: Int { frameHeight / kind.patchSize }
+    var columns: Int { frameSize / kind.patchSize }
     /// CLS + a 4 × 4 grid of pooled patches.
     public static let cachedTokens = 17
+    /// Whether the pretrained encoder weights are in (from the Pretrained folder, or from a
+    /// fine-tuned model's checkpoint).
+    public internal(set) var pretrainedLoaded = false
+    /// Fine-tuned eyes: gradients flow into the encoder (frozen eyes stop them).
+    public var trainable = false
 
-    init(kind: VisionEncoderKind, frameSize: Int, tokens: Int, width: Int) {
-        self.kind = kind; self.frameSize = frameSize
+    init(kind: VisionEncoderKind, frameSize: Int, frameHeight: Int? = nil, tokens: Int, width: Int) {
+        self.kind = kind; self.frameSize = frameSize; self.frameHeight = frameHeight ?? frameSize
         self.tokens = tokens <= 1 ? 1 : (tokens < 16 ? 4 : 16)
-        _encoder.wrappedValue = ViTEncoder(kind: kind, grid: frameSize / kind.patchSize)
+        _encoder.wrappedValue = ViTEncoder(kind: kind, rows: (frameHeight ?? frameSize) / kind.patchSize, columns: frameSize / kind.patchSize)
         _region.wrappedValue = Linear(kind.width, width)
         _global.wrappedValue = Linear(kind.width, width)
         _tokenPos.wrappedValue = MLXRandom.normal([self.tokens, width]) * 0.02
@@ -150,8 +160,8 @@ public final class ViTEyes: Module {
     static let mean = MLXArray([Float(0.485), 0.456, 0.406]), std = MLXArray([Float(0.229), 0.224, 0.225])
 
     /// A standalone encoder (parity checks, benchmarks): loads the pretrained weights itself.
-    public static func standalone(kind: VisionEncoderKind, frameSize: Int, pretrainedRoot: URL) throws -> ViTEyes {
-        let e = ViTEyes(kind: kind, frameSize: frameSize, tokens: 16, width: 64)
+    public static func standalone(kind: VisionEncoderKind, frameSize: Int, frameHeight: Int? = nil, pretrainedRoot: URL) throws -> ViTEyes {
+        let e = ViTEyes(kind: kind, frameSize: frameSize, frameHeight: frameHeight, tokens: 16, width: 64)
         try e.loadPretrained(pretrainedRoot.appendingPathComponent("hub").appendingPathComponent(kind.hubFolder!).appendingPathComponent("model.safetensors"))
         return e
     }
@@ -170,24 +180,63 @@ public final class ViTEyes: Module {
 
     /// uint8 `[N, H, W, 3]` RGB → the cached form `[N, 17, D_enc]` (frozen: no gradient).
     public func features(_ frames: MLXArray) -> MLXArray {
-        let x = (frames.asType(.float32) / 255 - Self.mean) / Self.std
-        let out = encoder(x.asType(encoder.cls.dtype))
-        let N = out.dim(0), D = out.dim(2), g = frameSize / kind.patchSize
-        let grid = out[0..., (1 + kind.registers)..., 0...].reshaped(N, g, g, D)
-        let pooled = Self.pool(grid, to: 4)
-        return stopGradient(concatenated([out[0..., 0 ..< 1, 0...], pooled.reshaped(N, 16, D)], axis: 1))
+        let (cls, grid) = patchGrid(frames)
+        return Self.cachedForm(cls: cls, grid: grid)
     }
 
-    /// Average-pools a `[N, g, g, D]` grid to `[N, r, r, D]` (zero-padded when g isn't a multiple).
+    /// The encoder's CLS output `[N, 1, D_enc]` and patch outputs `[N, rows, cols, D_enc]` (fp32, no gradient).
+    func patchGrid(_ frames: MLXArray) -> (cls: MLXArray, grid: MLXArray) {
+        let x = (frames.asType(.float32) / 255 - Self.mean) / Self.std
+        let raw = encoder(x.asType(encoder.cls.dtype))
+        let out = (trainable ? raw : stopGradient(raw)).asType(.float32)
+        let N = out.dim(0), D = out.dim(2)
+        return (out[0..., 0 ..< 1, 0...], out[0..., (1 + kind.registers)..., 0...].reshaped(N, rows, columns, D))
+    }
+
+    /// CLS + the patch grid pooled to 4 × 4: what the cache stores and the tokens are made from.
+    static func cachedForm(cls: MLXArray, grid: MLXArray) -> MLXArray {
+        let N = grid.dim(0), D = grid.dim(3)
+        return concatenated([cls, pool(grid, to: 4).reshaped(N, 16, D)], axis: 1)
+    }
+
+    /// Each patch's share of the image tokens (the inside view's encoding map, `[rows · cols]`):
+    /// ‖region(patch)‖ times its weight in the pooling (1 / patches in its region). Nil for one
+    /// token, which is the CLS token alone (no regions).
+    func patchShares(_ grid: MLXArray) -> MLXArray? {
+        guard tokens > 1 else { return nil }
+        let gh = grid.dim(1), gw = grid.dim(2), D = grid.dim(3)
+        let u = region(grid.reshaped(gh * gw, D).asType(region.weight.dtype)) - region(MLXArray.zeros([1, D], dtype: region.weight.dtype))
+        let norm = sqrt((u.asType(.float32) * u.asType(.float32)).sum(axis: -1))
+        // a patch's weight in its 4 × 4 region; 4 tokens average 2 × 2 regions each
+        let rw = Self.poolingMatrix(4, side: gh).max(axis: 0), cw = Self.poolingMatrix(4, side: gw).max(axis: 0)
+        let w = (rw.reshaped(gh, 1) * cw.reshaped(1, gw)).reshaped(gh * gw) * (tokens == 4 ? 0.25 : 1)
+        return norm * w
+    }
+
+    /// Region `i` of `r` along a side of `n` cells: cells ⌊i·n/r⌋ ..< ⌊(i+1)·n/r⌋ (even, never empty while n ≥ r).
+    static func regionBounds(_ i: Int, of r: Int, side n: Int) -> Range<Int> { (i * n / r) ..< max(i * n / r + 1, (i + 1) * n / r) }
+
+    /// `[r, n]` averaging weights: row i averages the cells of region i.
+    static func poolingMatrix(_ r: Int, side n: Int) -> MLXArray {
+        var w = [Float](repeating: 0, count: r * n)
+        for i in 0 ..< r { let b = regionBounds(i, of: r, side: n); for j in b where j < n { w[i * n + j] = 1 / Float(b.count) } }
+        return MLXArray(w, [r, n])
+    }
+
+    /// Average-pools a `[N, rows, cols, D]` grid to `[N, r, r, D]`: each output cell averages its
+    /// own region of the grid (any grid size; regions as even as the sides allow).
     static func pool(_ x: MLXArray, to r: Int) -> MLXArray {
-        let N = x.dim(0), g = x.dim(1), D = x.dim(3), c = (g + r - 1) / r
-        var y = x
-        if c * r != g { y = padded(y, widths: [.init((0, 0)), .init((0, c * r - g)), .init((0, c * r - g)), .init((0, 0))]) }
-        return y.reshaped(N, r, c, r, c, D).mean(axes: [2, 4])
+        let N = x.dim(0), gh = x.dim(1), gw = x.dim(2), D = x.dim(3)
+        if gh % r == 0 && gw % r == 0 { return x.reshaped(N, r, gh / r, r, gw / r, D).mean(axes: [2, 4]) }
+        let pr = poolingMatrix(r, side: gh).asType(x.dtype), pc = poolingMatrix(r, side: gw).asType(x.dtype)
+        let rows = matmul(pr, x.reshaped(N, gh, gw * D)).reshaped(N, r, gw, D)                 // [N, r, gw, D]
+        let both = matmul(rows.transposed(0, 1, 3, 2), pc.transposed())                        // [N, r, D, r]
+        return both.transposed(0, 1, 3, 2)
     }
 
     /// Cached features `[N, 17, D_enc]` → image tokens `[N, K, width]`.
-    public func tokens(fromFeatures f: MLXArray) -> MLXArray {
+    public func tokens(fromFeatures features: MLXArray) -> MLXArray {
+        let f = features.asType(region.weight.dtype)   // the adapter's precision, cached or fresh features alike
         let N = f.dim(0), D = f.dim(2)
         let cls = f[0..., 0 ..< 1, 0...]
         let h: MLXArray
@@ -237,8 +286,7 @@ extension ViTEyes {
         out.append(("encoder.patch_embed.weight", try t("embeddings.patch_embeddings.projection.weight").transposed(0, 2, 3, 1)))
         out.append(("encoder.patch_embed.bias", try t("embeddings.patch_embeddings.projection.bias")))
         out.append(("encoder.cls_token", try t("embeddings.cls_token")))
-        let g = frameSize / kind.patchSize
-        out.append(("encoder.pos_embed", Self.resizePositions(try t("embeddings.position_embeddings"), to: g)))
+        out.append(("encoder.pos_embed", Self.resizePositions(try t("embeddings.position_embeddings"), rows: rows, columns: columns)))
         for i in 0 ..< kind.layers {
             let p = "encoder.layer.\(i)."
             let map: [(String, String)] = [
@@ -263,9 +311,11 @@ extension ViTEyes {
     /// `[1, 1 + s·s, D]` → `[1, 1 + g·g, D]`: the patch positions resized with bicubic interpolation
     /// (PyTorch `interpolate(mode: "bicubic", align_corners: false)`, A = -0.75; DINOv2 in
     /// transformers ≥ 4.32 resizes to an exact size like this).
-    static func resizePositions(_ p: MLXArray, to g: Int) -> MLXArray {
+    static func resizePositions(_ p: MLXArray, to g: Int) -> MLXArray { resizePositions(p, rows: g, columns: g) }
+
+    static func resizePositions(_ p: MLXArray, rows gh: Int, columns gw: Int) -> MLXArray {
         let D = p.dim(2), n = p.dim(1) - 1, s = Int(Double(n).squareRoot().rounded())
-        guard s != g else { return p }
+        guard s != gh || s != gw else { return p }
         let src = p[0, 1..., 0...].reshaped(s, s, D).asArray(Float.self)
         func cubic(_ x: Double) -> Double {
             let a = -0.75, t = abs(x)
@@ -281,18 +331,18 @@ extension ViTEyes {
                 return (-1 ... 2).map { k in (min(max(Int(f) + k, 0), inN - 1), cubic(Double(k) - d)) }
             }
         }
-        let ty = taps(g, s), tx = taps(g, s)
-        var out = [Float](repeating: 0, count: g * g * D)
-        for oy in 0 ..< g {
-            for ox in 0 ..< g {
+        let ty = taps(gh, s), tx = taps(gw, s)
+        var out = [Float](repeating: 0, count: gh * gw * D)
+        for oy in 0 ..< gh {
+            for ox in 0 ..< gw {
                 for (iy, wy) in ty[oy] {
                     for (ix, wx) in tx[ox] {
-                        let w = Float(wy * wx), base = (iy * s + ix) * D, ob = (oy * g + ox) * D
+                        let w = Float(wy * wx), base = (iy * s + ix) * D, ob = (oy * gw + ox) * D
                         for d in 0 ..< D { out[ob + d] += w * src[base + d] }
                     }
                 }
             }
         }
-        return concatenated([p[0..., 0 ..< 1, 0...], MLXArray(out, [1, g * g, D])], axis: 1)
+        return concatenated([p[0..., 0 ..< 1, 0...], MLXArray(out, [1, gh * gw, D])], axis: 1)
     }
 }

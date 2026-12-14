@@ -12,6 +12,8 @@ import Foundation
 ///     values.f32     steps (that policy's value estimate for each decision)
 ///     view-<id>.u8   steps × s × s × 3 per extra camera view (token mode; black when missing)
 ///     view-<id>.present.u8  steps (1 = the view had a fresh picture)
+///     plan.f32       plan models: steps × actPerLook × planWidth, the plan rows played after each look
+///                    (each step is one look; its reward adds up over those act steps)
 ///
 /// The input slots (where each input goes in the model) are in the meta and the same for every step.
 public struct RLEpisodeMeta: Codable, Sendable, Hashable {
@@ -28,6 +30,9 @@ public struct RLEpisodeMeta: Codable, Sendable, Hashable {
     public var seconds: Double
     public var timeLimit: Double?
     public var frameSize: Int
+    /// Frame height when not square (nil: `frameSize` × `frameSize`).
+    public var frameHeight: Int?
+    public var resolvedFrameHeight: Int { frameHeight ?? frameSize }
     public var slots: Int
     /// Model slot of each stored input.
     public var inputSlots: [Int32]
@@ -45,6 +50,9 @@ public struct RLEpisodeMeta: Codable, Sendable, Hashable {
     /// Value estimate of the state after the last decision, for an episode cut off (not ended):
     /// the future it still had. nil = unknown (training falls back to the last decision's value).
     public var bootstrapValue: Float?
+    /// Plan models: act steps per look and the plan row width (`plan.f32`); nil = a Classic episode.
+    public var actPerLook: Int?
+    public var planWidth: Int?
 
     public init(index: Int, environmentEpisode: Int, steps: Int, reward: Double, endReason: RLBar.EndReason, terminal: Bool, seconds: Double,
                 timeLimit: Double?, frameSize: Int, slots: Int, inputSlots: [Int32], stepRateHz: Int, usedActionHistory: Bool, policyVersion: Int) {
@@ -59,16 +67,17 @@ public final class RLEpisodeWriter {
     public let directory: URL
     private let frames: FileHandle, actions: FileHandle, rewards: FileHandle, inputs: FileHandle, present: FileHandle
     private let logps: FileHandle, values: FileHandle
+    private var planFile: FileHandle?
     private let slots: Int, inputCount: Int, frameBytes: Int
     public let viewSizes: [String: Int]
     private var viewFiles: [String: (frames: FileHandle, present: FileHandle)] = [:]
     public private(set) var steps = 0
     private var pendingReward: Float?
 
-    public init(directory: URL, frameSize: Int, slots: Int, inputCount: Int, viewSizes: [String: Int] = [:]) throws {
+    public init(directory: URL, frameSize: Int, frameHeight: Int? = nil, slots: Int, inputCount: Int, viewSizes: [String: Int] = [:]) throws {
         self.directory = directory
         self.viewSizes = viewSizes
-        self.slots = slots; self.inputCount = inputCount; frameBytes = frameSize * frameSize * 3
+        self.slots = slots; self.inputCount = inputCount; frameBytes = frameSize * (frameHeight ?? frameSize) * 3
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         func open(_ name: String) throws -> FileHandle {
@@ -85,6 +94,17 @@ public final class RLEpisodeWriter {
     /// One decision: what the model saw, what it chose and the inputs it had, and (when known) the
     /// log-probability of that choice and the value estimate the policy had while playing. Its
     /// reward comes later (`reward(_:)`), once the next frame shows what the decision led to.
+    /// Plan models: the plan rows played after the most recent decision (a look), `actPerLook × planWidth`.
+    public func appendPlanRows(_ rows: [Float]) {
+        if planFile == nil {
+            let url = directory.appendingPathComponent("plan.f32")
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            planFile = try? FileHandle(forWritingTo: url)
+        }
+        guard let h = planFile else { return }
+        write(h, rows)
+    }
+
     public func append(frame: Data, classes: [Int32], values: [Float], present p: [Bool], views: [String: Data] = [:],
                        logProb: Float? = nil, value: Float? = nil) {
         precondition(frame.count == frameBytes && classes.count == slots)
@@ -114,6 +134,7 @@ public final class RLEpisodeWriter {
         if steps > 0 { write(rewards, [pendingReward ?? 0]) }
         pendingReward = nil
         for h in [frames, actions, rewards, inputs, present, logps, values] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try h.close() }
+        try planFile?.close()
         var m = meta
         if !viewSizes.isEmpty { m.viewSizes = viewSizes }
         try JSONEncoder().encode(m).write(to: directory.appendingPathComponent("meta.json"))
@@ -122,6 +143,7 @@ public final class RLEpisodeWriter {
     /// Stops without keeping anything.
     public func discard() {
         for h in [frames, actions, rewards, inputs, present, logps, values] + viewFiles.values.flatMap({ [$0.frames, $0.present] }) { try? h.close() }
+        try? planFile?.close()
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -147,6 +169,8 @@ public struct RLEpisode: Sendable {
     /// every step has them (nil for episodes recorded without them: training recomputes).
     public var behaviorLogProbs: [Float]?
     public var behaviorValues: [Float]?
+    /// Plan models: the rows played after each look, `steps × actPerLook × planWidth` (nil for Classic).
+    public var planRows: [Float]?
 
     public var inputCount: Int { meta.inputSlots.count }
 
@@ -163,7 +187,7 @@ public struct RLEpisode: Sendable {
         inputs = try read("inputs.f32", Float.self)
         present = try Data(contentsOf: directory.appendingPathComponent("present.u8")).map { $0 != 0 }
         let n = meta.steps, k = meta.inputSlots.count
-        guard frames.count == n * meta.frameSize * meta.frameSize * 3, actions.count == n * meta.slots, rewards.count == n,
+        guard frames.count == n * meta.frameSize * meta.resolvedFrameHeight * 3, actions.count == n * meta.slots, rewards.count == n,
               inputs.count == n * k, present.count == n * k else {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "Episode \(directory.lastPathComponent) is incomplete"])
         }
@@ -174,6 +198,7 @@ public struct RLEpisode: Sendable {
         behaviorLogProbs = stats("logp.f32")
         behaviorValues = stats("values.f32")
         if behaviorLogProbs == nil || behaviorValues == nil { behaviorLogProbs = nil; behaviorValues = nil }
+        if let r = meta.actPerLook, let w = meta.planWidth, let p = try? read("plan.f32", Float.self), p.count == n * r * w { planRows = p }
         for (id, s) in meta.viewSizes ?? [:] {
             let f = try Data(contentsOf: directory.appendingPathComponent("view-\(id).u8"), options: .alwaysMapped)
             let p = try Data(contentsOf: directory.appendingPathComponent("view-\(id).present.u8")).map { $0 != 0 }

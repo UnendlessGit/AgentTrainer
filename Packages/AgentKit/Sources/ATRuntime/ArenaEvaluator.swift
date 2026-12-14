@@ -23,15 +23,17 @@ public enum ArenaEvaluator {
         public var relative: Double { expertScore > randomScore ? Double(score - randomScore) / Double(expertScore - randomScore) : 0 }
     }
 
+    /// - goodMoves: ask a good-moves model for good moves, as Run does (`ModelDefinition.learnsGoodMoves`).
     public static func evaluate(model: PolicyModel, mode: ArenaGame.Mode, seconds: Double, seed: UInt64, temperature: Float = 1, useHistory: Bool = true,
-                                pixelSize: Int = 480, embed: ((String) -> [Float]?)? = nil, encoder: InstructionEncoder? = nil,
+                                pixelSize: Int = 480, embed: ((String) -> [Float]?)? = nil, encoder: InstructionEncoder? = nil, goodMoves: Bool = false,
                                 trace: ((Int, TimestepAction, String) -> Void)? = nil) -> Result {
         let rate = model.architecture.stepRateHz, n = Int(seconds * Double(rate))
-        let size = model.architecture.frameSize
+        let size = model.architecture.frameWidth, sizeH = model.architecture.frameHeight
         let game = ArenaGame(mode: mode, seed: seed)
         let stepper = PolicyStepper(model: model)
         stepper.temperature = temperature
         stepper.useActionHistory = useHistory
+        stepper.quality = goodMoves ? 1 : nil
         let resizer = FrameResizer()!
         let pb = ArenaRecorder.makePixelBuffer(width: pixelSize, height: pixelSize)!
         var textCache: [String: [Float]] = [:]
@@ -57,8 +59,8 @@ public enum ArenaEvaluator {
                 if model.architecture.screenText, i % ocrEvery == 0 { feed.setScreenText(ScreenTextReader.read(pb, maxItems: model.architecture.screenTextItems)) }
                 if case .some(let l) = feed.update(budget: 32) { stepper.setLanguage(l) }
             }
-            let frame: MLXArray = resizer.resize(pb, size: size, cursor: absolute ? game.pointer : nil) { buf in
-                MLXArray(Data(buf), [size, size, 3], dtype: .uint8)
+            let frame: MLXArray = resizer.resize(pb, width: size, height: sizeH, cursor: absolute ? game.pointer : nil) { buf in
+                MLXArray(Data(buf), [sizeH, size, 3], dtype: .uint8)
             }!
             var text: [Float]?
             if let ins = game.instruction, let embed {
@@ -104,7 +106,7 @@ extension ArenaEvaluator {
     /// greedy key choice matches the expert, given the true history vs. a blanked history.
     public static func diagnose(model: PolicyModel, mode: ArenaGame.Mode, seconds: Double, seed: UInt64, pixelSize: Int = 480) -> (withHistory: Double, blankHistory: Double, expertKeyRate: Double) {
         guard !model.architecture.usesPlans else { return (0, 0, 0) } // classic slot decoding only
-        let rate = model.architecture.stepRateHz, n = Int(seconds * Double(rate)), size = model.architecture.frameSize
+        let rate = model.architecture.stepRateHz, n = Int(seconds * Double(rate)), size = model.architecture.frameWidth, sizeH = model.architecture.frameHeight
         let game = ArenaGame(mode: mode, seed: seed)
         let a = PolicyStepper(model: model), b = PolicyStepper(model: model)
         a.temperature = 0; b.temperature = 0
@@ -116,7 +118,7 @@ extension ArenaEvaluator {
         var okA = 0, okB = 0, pressed = 0
         for _ in 0 ..< n {
             game.render(into: pb)
-            let frame: MLXArray = resizer.resize(pb, size: size) { MLXArray(Data($0), [size, size, 3], dtype: .uint8) }!
+            let frame: MLXArray = resizer.resize(pb, width: size, height: sizeH) { MLXArray(Data($0), [sizeH, size, 3], dtype: .uint8) }!
             let expert = game.expertAction()
             let ra = a.step(frame: frame, text: nil, previousAction: prev)
             let rb = b.step(frame: frame, text: nil, previousAction: blank)
@@ -139,7 +141,7 @@ extension ArenaEvaluator {
     @discardableResult
     public static func correctionRecording(model: PolicyModel, mode: ArenaGame.Mode, seconds: Double, seed: UInt64,
                                            destination: URL, name: String, encoder: InstructionEncoder? = nil) throws -> (url: URL, expertShare: Double) {
-        let rate = model.architecture.stepRateHz, size = model.architecture.frameSize
+        let rate = model.architecture.stepRateHz, size = model.architecture.frameWidth, sizeH = model.architecture.frameHeight
         let stepper = PolicyStepper(model: model)
         let resizer = FrameResizer()!
         let feed = model.architecture.usesDecoderMemory ? LanguageFeed(architecture: model.architecture, encoder: encoder) : nil
@@ -147,10 +149,18 @@ extension ArenaEvaluator {
         var takeover = 0, expertSteps = 0, total = 0
         var best = Double.infinity, sinceProgress = 0
         var lastInstruction: String?
+        // Plan models look every `actPerLook` act steps (with what was played since the last look) and
+        // play their plan in between, as in Run.
+        let plans = model.architecture.usesPlans, actPerLook = model.architecture.actStepsPerLook
+        let absolute = model.actions.mouseMode == .absolute
+        var plan: [TimestepAction] = [], played: [[Float]] = [], tick = 0
         let url = try ArenaRecorder.generate(mode: mode, seconds: seconds, rateHz: rate, seed: seed, destination: destination, name: name) { game, pb, _ in
             total += 1
             if game.instruction != lastInstruction { best = .infinity; sinceProgress = 0; lastInstruction = game.instruction }
-            let frame: MLXArray = resizer.resize(pb, size: size) { MLXArray(Data($0), [size, size, 3], dtype: .uint8) }!
+            let look = !plans || tick % actPerLook == 0
+            let k = tick % actPerLook
+            tick += 1
+            let frame: MLXArray? = look ? resizer.resize(pb, width: size, height: sizeH, cursor: absolute ? game.pointer : nil) { MLXArray(Data($0), [sizeH, size, 3], dtype: .uint8) }! : nil
             var text: [Float]?
             if let ins = game.instruction, let encoder {
                 if textCache[ins] == nil { textCache[ins] = try? encoder.embed([ins]).first }
@@ -161,6 +171,28 @@ extension ArenaEvaluator {
                 if d < best - 0.01 { best = d; sinceProgress = 0 } else { sinceProgress += 1 }
             }
             if takeover == 0, sinceProgress > Int(1.5 * Double(rate)) || game.nearWall { takeover = 2 * rate; sinceProgress = 0; best = .infinity }
+            if plans {
+                if let frame {
+                    // the model keeps looking while the expert drives, so its memory stays continuous
+                    let summary = played.isEmpty ? nil : model.actions.planSummary(played[...])
+                    // sampled like Run: one draw per key / button for the whole plan
+                    plan = stepper.step(frame: frame, text: text, previousPlan: summary).plan
+                        .map { p in p.actions(space: model.actions, random: (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) }) } ?? []
+                    played = []
+                }
+                var a: TimestepAction
+                let byModel = takeover == 0
+                if byModel {
+                    a = plan.isEmpty ? TimestepAction() : plan[min(k, plan.count - 1)]
+                    if !absolute { a.absX = game.pointer.x; a.absY = game.pointer.y }
+                } else {
+                    takeover -= 1; expertSteps += 1
+                    a = game.expertAction()
+                }
+                played.append(model.actions.planRow(a))
+                return (a, byModel)
+            }
+            guard let frame else { return (TimestepAction(), true) }
             if takeover > 0 {
                 takeover -= 1
                 expertSteps += 1
@@ -169,8 +201,8 @@ extension ArenaEvaluator {
                 return (a, false)
             }
             let r = stepper.step(frame: frame, text: text)
-            var a = r.plan.map { $0.actions(space: model.actions)[0] } ?? model.actions.decode(r.classes)
-            a.absX = game.pointer.x; a.absY = game.pointer.y
+            var a = model.actions.decode(r.classes)
+            if !absolute { a.absX = game.pointer.x; a.absY = game.pointer.y }
             return (a, true)
         }
         return (url, Double(expertSteps) / Double(max(total, 1)))
@@ -203,7 +235,8 @@ public enum ArenaExam {
             if cancelled?() == true { throw CancellationError() }
             let seed = settings.seed &+ UInt64(i)
             let r = ArenaEvaluator.evaluate(model: model, mode: mode, seconds: settings.seconds, seed: seed, temperature: Float(settings.temperature),
-                                            useHistory: settings.useActionHistory, embed: def.usesInstructions ? embed : nil, encoder: encoder)
+                                            useHistory: settings.useActionHistory, embed: def.usesInstructions ? embed : nil, encoder: encoder,
+                                            goodMoves: def.learnsGoodMoves)
             record.episodes.append(ExamEpisode(seed: seed, score: Double(r.score), failures: r.failures, expertScore: Double(r.expertScore),
                                                randomScore: Double(r.randomScore), steps: r.steps, seconds: settings.seconds))
             ms += r.msPerStep

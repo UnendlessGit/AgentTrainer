@@ -91,15 +91,23 @@ public final class FrameResizer: @unchecked Sendable {
     @discardableResult
     public func resize<R>(_ pixelBuffer: CVPixelBuffer, size: Int, cursor: CGPoint? = nil,
                           _ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R? {
+        try resize(pixelBuffer, width: size, height: size, cursor: cursor, body)
+    }
+
+    /// Resizes a BGRA pixel buffer to `width`×`height` RGB8 (any shape: the picture is scaled to
+    /// fill it, squashed if the shapes differ).
+    @discardableResult
+    public func resize<R>(_ pixelBuffer: CVPixelBuffer, width outW: Int, height outH: Int, cursor: CGPoint? = nil,
+                          _ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R? {
         lock.lock(); defer { lock.unlock() }
         let w = CVPixelBufferGetWidth(pixelBuffer), h = CVPixelBufferGetHeight(pixelBuffer)
         guard let cache = textureCache else { return nil }
         var cvTex: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(nil, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex)
         guard let cvTex, let tex = CVMetalTextureGetTexture(cvTex) else { return nil }
-        let p = plan(srcW: w, srcH: h, dstW: size, dstH: size)
+        let p = plan(srcW: w, srcH: h, dstW: outW, dstH: outH)
         guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
-        var hMax = UInt32(p.hMax), vMax = UInt32(p.vMax), dstW = UInt32(size), dstH = UInt32(size), srcH = UInt32(h)
+        var hMax = UInt32(p.hMax), vMax = UInt32(p.vMax), dstW = UInt32(outW), dstH = UInt32(outH), srcH = UInt32(h)
         enc.setComputePipelineState(horizontal)
         enc.setTexture(tex, index: 0)
         enc.setBuffer(p.mid, offset: 0, index: 0)
@@ -107,7 +115,7 @@ public final class FrameResizer: @unchecked Sendable {
         enc.setBuffer(p.hWeights, offset: 0, index: 2)
         enc.setBytes(&hMax, length: 4, index: 3)
         enc.setBytes(&dstW, length: 4, index: 4)
-        enc.dispatchThreads(MTLSize(width: size, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.dispatchThreads(MTLSize(width: outW, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc.setComputePipelineState(vertical)
         enc.setBuffer(p.mid, offset: 0, index: 0)
         enc.setBuffer(p.out, offset: 0, index: 1)
@@ -117,9 +125,9 @@ public final class FrameResizer: @unchecked Sendable {
         enc.setBytes(&dstW, length: 4, index: 5)
         enc.setBytes(&dstH, length: 4, index: 6)
         enc.setBytes(&srcH, length: 4, index: 7)
-        enc.dispatchThreads(MTLSize(width: size, height: size, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         if let c = cursor {
-            var pos = SIMD2<Float>(Float(c.x) * Float(size), Float(c.y) * Float(size))
+            var pos = SIMD2<Float>(Float(c.x) * Float(outW), Float(c.y) * Float(outH))
             enc.setComputePipelineState(marker)
             enc.setBuffer(p.out, offset: 0, index: 0)
             enc.setBytes(&pos, length: 8, index: 1)
@@ -130,18 +138,22 @@ public final class FrameResizer: @unchecked Sendable {
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
-        return try body(UnsafeRawBufferPointer(start: p.out.contents(), count: size * size * 3))
+        return try body(UnsafeRawBufferPointer(start: p.out.contents(), count: outW * outH * 3))
     }
 
     /// Draws the cursor marker into an existing RGB8 image (CPU path for proxies made offline).
     public static func drawCursorMarker(_ rgb: UnsafeMutableRawBufferPointer, size: Int, at c: CGPoint) {
+        drawCursorMarker(rgb, width: size, height: size, at: c)
+    }
+
+    public static func drawCursorMarker(_ rgb: UnsafeMutableRawBufferPointer, width: Int, height: Int, at c: CGPoint) {
         let p = rgb.bindMemory(to: UInt8.self)
-        let cx = Int((c.x * Double(size)).rounded(.down)), cy = Int((c.y * Double(size)).rounded(.down))
+        let cx = Int((c.x * Double(width)).rounded(.down)), cy = Int((c.y * Double(height)).rounded(.down))
         for dy in -4 ... 4 {
             for dx in -4 ... 4 where abs(dx) <= 1 || abs(dy) <= 1 {
                 let x = cx + dx, y = cy + dy
-                guard x >= 0, y >= 0, x < size, y < size, abs(dx) + abs(dy) <= 5 else { continue }
-                let o = (y * size + x) * 3
+                guard x >= 0, y >= 0, x < width, y < height, abs(dx) + abs(dy) <= 5 else { continue }
+                let o = (y * width + x) * 3
                 let edge = abs(dx) == 4 || abs(dy) == 4
                 p[o] = edge ? 0 : 255; p[o + 1] = edge ? 0 : 0; p[o + 2] = edge ? 0 : 255
             }

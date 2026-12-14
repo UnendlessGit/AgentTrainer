@@ -28,6 +28,8 @@ struct RunPreferences: Codable {
     var maskElkbornCorner = false
     /// Models trained in a game: start the game's episodes by pressing its go key.
     var startGameEpisodes = true
+    /// Models from RL Training with "good moves": ask for good moves (off = play as it would unasked).
+    var asksForGoodMoves = true
     /// Exam: in a game with an AgentTrainer data bar, play this many episodes from their start, save
     /// their rewards and endings as an exam result, then stop (0 = off).
     var examEpisodes = 0
@@ -48,6 +50,7 @@ struct RunPreferences: Codable {
         useActionHistory = (try? c.decode(Bool.self, forKey: .useActionHistory)) ?? x.useActionHistory
         maskElkbornCorner = (try? c.decode(Bool.self, forKey: .maskElkbornCorner)) ?? x.maskElkbornCorner
         startGameEpisodes = (try? c.decode(Bool.self, forKey: .startGameEpisodes)) ?? x.startGameEpisodes
+        asksForGoodMoves = (try? c.decode(Bool.self, forKey: .asksForGoodMoves)) ?? x.asksForGoodMoves
         examEpisodes = (try? c.decode(Int.self, forKey: .examEpisodes)) ?? x.examEpisodes
         hud = (try? c.decode(HUDOptions.self, forKey: .hud)) ?? x.hud
     }
@@ -192,6 +195,7 @@ final class RunController {
                                     stepRateHz: def.architecture.stepRateHz, usesActionHistory: o.useActionHistory, goKeyCode: goKey,
                                     assignSlots: { names in names.map { r?.inputNames.firstIndex(of: $0) } },
                                     pressGo: { [weak rt] in rt?.tapKey(goKey) })
+                c.frameHeight = def.architecture.frameHeight
                 c.playsWithoutBar = true
                 c.setAutoStart(prefs.startGameEpisodes || examining)
                 if examining {
@@ -245,7 +249,7 @@ final class RunController {
                 self.hud.model.vision = self.visionImage
                 self.hud.model.views = def.architecture.extraViews.map { v in HUDModel.ViewThumb(id: v.id, name: "\(v.number) \(v.name)", image: self.viewImages[v.id], ageMs: rt.currentStats.viewAgesMs[v.id]) }
                 let a = def.architecture
-                self.hud.model.visionCaption = "\(a.frameSize)×\(a.frameSize) \(a.grayscale ? "gray" : "RGB")"
+                self.hud.model.visionCaption = "\(a.frameWidth)×\(a.frameHeight) \(a.grayscale ? "gray" : "RGB")"
                 self.hud.model.paused = rt.isPaused
                 self.hud.model.correcting = rt.isCorrecting
                 self.hud.model.recordingSince = self.recordingSince
@@ -366,6 +370,7 @@ final class RunController {
         o.dryRun = prefs.dryRun
         o.focusGuard = prefs.focusGuard
         o.useActionHistory = prefs.useActionHistory
+        o.asksForGoodMoves = prefs.asksForGoodMoves
         o.pauseOnHumanInput = settings.stored.pauseOnHumanInput
         o.captureMaxHeight = settings.stored.captureMaxHeight
         o.keepGPUWarm = settings.stored.keepGPUWarm

@@ -43,6 +43,14 @@ do {
         try ArenaCommands.evaluate(rest)
     case "arena-check":
         try ExamCommands.arenaCheck(rest)
+    case "arena-rl":
+        try ArenaRLCommand.run(rest)
+    case "import-video":
+        try VideoCommands.importVideos(rest)
+    case "pseudo-label":
+        try VideoCommands.label(rest)
+    case "proxy-check":
+        try ProxyCheckCommand.run(rest)
     case "exam":
         try ExamCommands.arena(rest)
     case "benchmark":

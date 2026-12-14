@@ -20,20 +20,25 @@ struct Augmenter {
 
     /// The rotation / scale / shift applied to a clip (shifts in pixels), about the picture's centre.
     struct Geometry: Equatable {
-        let angle: Float, scale: Float, tx: Float, ty: Float, size: Int
+        let angle: Float, scale: Float, tx: Float, ty: Float, width: Int, height: Int
+
+        init(angle: Float, scale: Float, tx: Float, ty: Float, width: Int, height: Int) {
+            self.angle = angle; self.scale = scale; self.tx = tx; self.ty = ty; self.width = width; self.height = height
+        }
+        init(angle: Float, scale: Float, tx: Float, ty: Float, size: Int) { self.init(angle: angle, scale: scale, tx: tx, ty: ty, width: size, height: size) }
 
         /// Where a point of the original picture (normalised 0...1, top-left origin) is in the warped
         /// one (the warp samples source = R(−angle)/scale · (out − c) + c − t, so out = scale · R(angle) · (src − c + t) + c).
         func map(_ u: Double, _ v: Double) -> (Double, Double) {
-            let S = Double(size), c = (S - 1) / 2
-            let dx = u * S - 0.5 - c + Double(tx), dy = v * S - 0.5 - c + Double(ty)
+            let W = Double(width), H = Double(height), cx = (W - 1) / 2, cy = (H - 1) / 2
+            let dx = u * W - 0.5 - cx + Double(tx), dy = v * H - 0.5 - cy + Double(ty)
             let ca = cos(Double(angle)) * Double(scale), sa = sin(Double(angle)) * Double(scale)
-            let ox = ca * dx - sa * dy + c, oy = sa * dx + ca * dy + c
-            return (min(1, max(0, (ox + 0.5) / S)), min(1, max(0, (oy + 0.5) / S)))
+            let ox = ca * dx - sa * dy + cx, oy = sa * dx + ca * dy + cy
+            return (min(1, max(0, (ox + 0.5) / W)), min(1, max(0, (oy + 0.5) / H)))
         }
     }
 
-    /// `frames`: `[T, S, S, 3]` uint8 (or float 0-255). Returns the same shape in `dtype`, values 0-255.
+    /// `frames`: `[T, H, W, 3]` uint8 (or float 0-255). Returns the same shape in `dtype`, values 0-255.
     func callAsFunction(_ frames: MLXArray, dtype: DType = .float32) -> MLXArray { augment(frames, dtype: dtype).0 }
 
     /// Like `callAsFunction`, plus the geometry it applied (nil = none), so labels that are
@@ -41,14 +46,14 @@ struct Augmenter {
     func augment(_ frames: MLXArray, dtype: DType = .float32) -> (MLXArray, Geometry?) {
         guard strength > 0, !enabled.isEmpty else { return (frames.asType(dtype), nil) }
         let s = strength
-        let S = frames.dim(1)
+        let H = frames.dim(1), W = frames.dim(2)
 
         // Geometry: small rotation/scale always (P2P spatial, p = 1), horizontal shift p = 0.25.
         var angle: Float = 0, scale: Float = 1, tx: Float = 0, ty: Float = 0
         if enabled.contains(.spatial) { angle = u(-3, 3) * s * .pi / 180; scale = 1 + u(-0.04, 0.04) * s; ty = u(-0.01, 0.01) * s }
         if enabled.contains(.translation), chance(0.25) { tx = u(-0.03, 0.03) * s }
         let geometry = angle != 0 || scale != 1 || tx != 0 || ty != 0
-        let applied = geometry ? Geometry(angle: angle, scale: scale, tx: tx * Float(S), ty: ty * Float(S), size: S) : nil
+        let applied = geometry ? Geometry(angle: angle, scale: scale, tx: tx * Float(W), ty: ty * Float(H), width: W, height: H) : nil
         // Draw the photometric choices up front, so the common case (geometry only) is a single pass.
         let doColor = enabled.contains(.color) && chance(0.25)
         let doPlanck = enabled.contains(.planckian) && chance(0.25)
@@ -59,11 +64,11 @@ struct Augmenter {
 
         var x: MLXArray
         if geometry && frames.dtype == .uint8 {
-            x = Self.warpUInt8(frames, angle: angle, scale: scale, tx: tx * Float(S), ty: ty * Float(S), final: onlyGeometry, dtype: onlyGeometry ? dtype : .float32)
+            x = Self.warpUInt8(frames, angle: angle, scale: scale, tx: tx * Float(W), ty: ty * Float(H), final: onlyGeometry, dtype: onlyGeometry ? dtype : .float32)
             if onlyGeometry { return (x, applied) }
         } else {
             x = frames.asType(.float32)
-            if geometry { x = warp(x, angle: angle, scale: scale, tx: tx * Float(S), ty: ty * Float(S)) }
+            if geometry { x = warp(x, angle: angle, scale: scale, tx: tx * Float(W), ty: ty * Float(H)) }
         }
 
         if doColor || doPlanck {
@@ -141,14 +146,14 @@ struct Augmenter {
         source: """
             uint p = thread_position_in_grid.x;
             uint t = thread_position_in_grid.y;
-            if (p >= uint(S * S)) return;
-            int y = p / S, x = p % S;
-            uint base = t * S * S * 3;
+            if (p >= uint(W * H)) return;
+            int y = p / W, x = p % W;
+            uint base = t * W * H * 3;
             float acc0 = 0, acc1 = 0, acc2 = 0;
             for (int k = -2; k <= 2; k++) {
-                int yy = VERTICAL ? clamp(y + k, 0, S - 1) : y;
-                int xx = VERTICAL ? x : clamp(x + k, 0, S - 1);
-                uint j = base + (yy * S + xx) * 3;
+                int yy = VERTICAL ? clamp(y + k, 0, H - 1) : y;
+                int xx = VERTICAL ? x : clamp(x + k, 0, W - 1);
+                uint j = base + (yy * W + xx) * 3;
                 float wk = w[k + 2];
                 acc0 += src[j] * wk; acc1 += src[j + 1] * wk; acc2 += src[j + 2] * wk;
             }
@@ -160,10 +165,10 @@ struct Augmenter {
         let k = (-2 ... 2).map { exp(-Float($0 * $0) / (2 * sigma * sigma)) }
         let sum = k.reduce(0, +)
         let w = MLXArray(k.map { $0 / sum })
-        let T = x.dim(0), S = x.dim(1)
+        let T = x.dim(0), H = x.dim(1), W = x.dim(2)
         func pass(_ a: MLXArray, vertical: Bool) -> MLXArray {
-            blurKernel([a, w], template: [("S", S), ("VERTICAL", vertical)], grid: (S * S, T, 1), threadGroup: (256, 1, 1),
-                       outputShapes: [[T, S, S, 3]], outputDTypes: [.float32])[0]
+            blurKernel([a, w], template: [("W", W), ("H", H), ("VERTICAL", vertical)], grid: (W * H, T, 1), threadGroup: (256, 1, 1),
+                       outputShapes: [[T, H, W, 3]], outputDTypes: [.float32])[0]
         }
         return pass(pass(x, vertical: false), vertical: true)
     }
@@ -176,18 +181,18 @@ struct Augmenter {
         source: """
             uint p = thread_position_in_grid.x;
             uint t = thread_position_in_grid.y;
-            if (p >= uint(S * S)) return;
+            if (p >= uint(W * H)) return;
             float ca = params[0], sa = params[1], tx = params[2], ty = params[3];
-            float c = float(S - 1) / 2.0f;
-            float yy = float(p / S) - c, xx = float(p % S) - c;
-            float sx = clamp(xx * ca - yy * sa + c - tx, 0.0f, float(S - 1));
-            float sy = clamp(xx * sa + yy * ca + c - ty, 0.0f, float(S - 1));
+            float cx = float(W - 1) / 2.0f, cy = float(H - 1) / 2.0f;
+            float yy = float(p / W) - cy, xx = float(p % W) - cx;
+            float sx = clamp(xx * ca - yy * sa + cx - tx, 0.0f, float(W - 1));
+            float sy = clamp(xx * sa + yy * ca + cy - ty, 0.0f, float(H - 1));
             float x0 = floor(sx), y0 = floor(sy);
-            float x1 = min(x0 + 1.0f, float(S - 1)), y1 = min(y0 + 1.0f, float(S - 1));
+            float x1 = min(x0 + 1.0f, float(W - 1)), y1 = min(y0 + 1.0f, float(H - 1));
             float wx = sx - x0, wy = sy - y0;
-            uint base = t * S * S * 3;
-            uint i00 = base + (uint(y0) * S + uint(x0)) * 3, i01 = base + (uint(y0) * S + uint(x1)) * 3;
-            uint i10 = base + (uint(y1) * S + uint(x0)) * 3, i11 = base + (uint(y1) * S + uint(x1)) * 3;
+            uint base = t * W * H * 3;
+            uint i00 = base + (uint(y0) * W + uint(x0)) * 3, i01 = base + (uint(y0) * W + uint(x1)) * 3;
+            uint i10 = base + (uint(y1) * W + uint(x0)) * 3, i11 = base + (uint(y1) * W + uint(x1)) * 3;
             for (int ch = 0; ch < 3; ch++) {
                 float top = float(src[i00 + ch]) * (1.0f - wx) + float(src[i01 + ch]) * wx;
                 float bottom = float(src[i10 + ch]) * (1.0f - wx) + float(src[i11 + ch]) * wx;
@@ -198,30 +203,29 @@ struct Augmenter {
             """)
 
     static func warpUInt8(_ frames: MLXArray, angle: Float, scale: Float, tx: Float, ty: Float, final: Bool, dtype: DType) -> MLXArray {
-        let T = frames.dim(0), S = frames.dim(1)
+        let T = frames.dim(0), H = frames.dim(1), W = frames.dim(2)
         let params = MLXArray([cos(-angle) / scale, sin(-angle) / scale, tx, ty])
-        return warpKernel([frames, params], template: [("S", S), ("FINAL", final), ("OUT_T", dtype)],
-                          grid: (S * S, T, 1), threadGroup: (256, 1, 1),
-                          outputShapes: [[T, S, S, 3]], outputDTypes: [dtype])[0]
+        return warpKernel([frames, params], template: [("W", W), ("H", H), ("FINAL", final), ("OUT_T", dtype)],
+                          grid: (W * H, T, 1), threadGroup: (256, 1, 1),
+                          outputShapes: [[T, H, W, 3]], outputDTypes: [dtype])[0]
     }
 
     /// Bilinear warp about the image center with edge clamping.
     func warp(_ x: MLXArray, angle: Float, scale: Float, tx: Float, ty: Float) -> MLXArray {
-        let T = x.dim(0), S = x.dim(1)
-        let c = Float(S - 1) / 2
-        let idx = MLXArray(0 ..< S).asType(.float32)
-        let yy = broadcast(idx.expandedDimensions(axis: 1), to: [S, S]) - c
-        let xx = broadcast(idx.expandedDimensions(axis: 0), to: [S, S]) - c
+        let T = x.dim(0), H = x.dim(1), W = x.dim(2)
+        let cx = Float(W - 1) / 2, cy = Float(H - 1) / 2
+        let yy = broadcast(MLXArray(0 ..< H).asType(.float32).expandedDimensions(axis: 1), to: [H, W]) - cy
+        let xx = broadcast(MLXArray(0 ..< W).asType(.float32).expandedDimensions(axis: 0), to: [H, W]) - cx
         let ca = cos(-angle) / scale, sa = sin(-angle) / scale
-        let sx = clip(xx * ca - yy * sa + c - tx, min: 0, max: Float(S - 1))
-        let sy = clip(xx * sa + yy * ca + c - ty, min: 0, max: Float(S - 1))
+        let sx = clip(xx * ca - yy * sa + cx - tx, min: 0, max: Float(W - 1))
+        let sy = clip(xx * sa + yy * ca + cy - ty, min: 0, max: Float(H - 1))
         let x0 = floor(sx), y0 = floor(sy)
-        let x1 = minimum(x0 + 1, MLXArray(Float(S - 1))), y1 = minimum(y0 + 1, MLXArray(Float(S - 1)))
+        let x1 = minimum(x0 + 1, MLXArray(Float(W - 1))), y1 = minimum(y0 + 1, MLXArray(Float(H - 1)))
         let wx = (sx - x0).expandedDimensions(axis: -1), wy = (sy - y0).expandedDimensions(axis: -1)
-        let flat = x.reshaped(T, S * S, 3)
+        let flat = x.reshaped(T, H * W, 3)
         func gather(_ yi: MLXArray, _ xi: MLXArray) -> MLXArray {
-            let i = (yi * Float(S) + xi).asType(.int32).reshaped(-1)
-            return flat.take(i, axis: 1).reshaped(T, S, S, 3)
+            let i = (yi * Float(W) + xi).asType(.int32).reshaped(-1)
+            return flat.take(i, axis: 1).reshaped(T, H, W, 3)
         }
         let top = gather(y0, x0) * (1 - wx) + gather(y0, x1) * wx
         let bottom = gather(y1, x0) * (1 - wx) + gather(y1, x1) * wx

@@ -11,6 +11,9 @@ public struct TrainingRequest: Codable, Sendable {
     /// Checkpoint folder name to resume from (nil = latest if any, else initialization).
     public var resumeFrom: String?
     public var memoryLimitGB: Double
+    /// A new model's starting point when it is another model (its package; see `ModelDefinition.startFrom`).
+    public var startFromModel: URL?
+    public var startFromCheckpoint: String?
     public init(modelURL: URL, trainRecordings: [URL], validationRecordings: [URL], cacheRoot: URL, pretrainedRoot: URL,
                 resumeFrom: String? = nil, memoryLimitGB: Double = 24) {
         self.modelURL = modelURL; self.trainRecordings = trainRecordings; self.validationRecordings = validationRecordings

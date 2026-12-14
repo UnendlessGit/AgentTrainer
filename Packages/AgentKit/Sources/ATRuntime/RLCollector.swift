@@ -56,6 +56,10 @@ public final class RLCollector: @unchecked Sendable {
 
     public let directory: URL?
     public let frameSize: Int
+    /// Frame height (equal to `frameSize` for square frames).
+    public var frameHeight: Int
+    /// Plan models: each recorded step is a look, followed by this many act steps (nil = Classic).
+    public var planLayout: (actPerLook: Int, planWidth: Int)?
     public let slotCount: Int
     public let stepRateHz: Int
     public let usesActionHistory: Bool
@@ -127,7 +131,7 @@ public final class RLCollector: @unchecked Sendable {
     /// - directory: where episodes are written (nil: play only, e.g. plain Run).
     public init(directory: URL?, frameSize: Int, slotCount: Int, stepRateHz: Int, usesActionHistory: Bool,
                 goKeyCode: UInt16 = ElkbornProtocol.goKeyCode, assignSlots: @escaping ([String]) -> [Int?], pressGo: @escaping () -> Void) {
-        self.directory = directory; self.frameSize = frameSize; self.slotCount = slotCount; self.stepRateHz = stepRateHz
+        self.directory = directory; self.frameSize = frameSize; self.frameHeight = frameSize; self.slotCount = slotCount; self.stepRateHz = stepRateHz
         self.usesActionHistory = usesActionHistory; self.goKeyCode = goKeyCode; self.assignSlots = assignSlots; self.pressGo = pressGo
     }
 
@@ -207,7 +211,8 @@ public final class RLCollector: @unchecked Sendable {
                 scored = fresh && controllable ? (Int(f.episode), Date(), 0) : nil
                 if let dir = directory, ready, controllable, fresh, skipEpisode != Int(f.episode) {
                     let name = String(format: "ep-%06d-%@", kept + 1, UUID().uuidString.prefix(6) as CVarArg)
-                    writer = try? RLEpisodeWriter(directory: dir.appendingPathComponent(name), frameSize: frameSize, slots: slotCount, inputCount: slots.count, viewSizes: viewSizes)
+                    writer = try? RLEpisodeWriter(directory: dir.appendingPathComponent(name), frameSize: frameSize, frameHeight: frameHeight == frameSize ? nil : frameHeight,
+                                                  slots: slotCount, inputCount: slots.count, viewSizes: viewSizes)
                 }
                 status.phase = .playing
                 status.recording = writer != nil
@@ -275,6 +280,18 @@ public final class RLCollector: @unchecked Sendable {
         w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent, views: views, logProb: logProb, value: value)
     }
 
+    /// Plan models, at each look: what the model saw and the plan rows it will play until the next
+    /// look (`actPerLook × planWidth`; good-moves training imitates them given their label).
+    public func recordLook(frame rgb: Data, classes: [Int32], rows: [Float], views: [String: Data] = [:], value: Float? = nil) {
+        guard let w = writer else { return }
+        if truncatePending {
+            finish(reason: .timeout, terminal: false, finalReward: lastCumulative, bootstrap: value)
+            return
+        }
+        w.append(frame: rgb, classes: classes, values: pendingValues, present: pendingPresent, views: views, value: value)
+        w.appendPlanRows(rows)
+    }
+
     /// Ends play: an episode in progress is thrown away (it didn't finish).
     public func stop() {
         if writer != nil { discard("Stopped during an episode") }
@@ -324,6 +341,8 @@ public final class RLCollector: @unchecked Sendable {
                                  slots: slotCount, inputSlots: slots, stepRateHz: stepRateHz, usedActionHistory: usesActionHistory, policyVersion: version)
         meta.constraints = constraints
         meta.bootstrapValue = terminal ? nil : bootstrap
+        if frameHeight != frameSize { meta.frameHeight = frameHeight }
+        if let p = planLayout { meta.actPerLook = p.actPerLook; meta.planWidth = p.planWidth }
         do {
             try w.finish(meta)
             onEpisode?(meta, w.directory)

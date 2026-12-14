@@ -219,21 +219,22 @@ final class ConvTokenizer: Module {
     /// Image tokens per frame.
     let tokenCount: Int
 
-    init(frameSize: Int, width: Int, stochasticDepth: Float, tokens: Int = 1, kind: ImageTokenizerKind = .patches) {
-        precondition(frameSize % EfficientNetStem.stride == 0, "frame size must be a multiple of 16")
+    init(frameSize: Int, frameHeight: Int? = nil, width: Int, stochasticDepth: Float, tokens: Int = 1, kind: ImageTokenizerKind = .patches) {
+        let frameHeight = frameHeight ?? frameSize
+        precondition(frameSize % EfficientNetStem.stride == 0 && frameHeight % EfficientNetStem.stride == 0, "frame sides must be multiples of 16")
         self.frameSize = frameSize
         self.width = width
         // patches need a square number of tokens (g × g regions)
         let g = Int(Double(max(1, tokens)).squareRoot().rounded())
         tokenCount = kind == .patches ? g * g : max(1, tokens)
-        let s = frameSize / EfficientNetStem.stride
+        let cols = frameSize / EfficientNetStem.stride, rows = frameHeight / EfficientNetStem.stride
         _stem.wrappedValue = EfficientNetStem(stochasticDepth: stochasticDepth)
         if tokenCount > 1, kind == .attention {
-            _resampler.wrappedValue = TokenResampler(channels: EfficientNetStem.outputChannels, cells: s * s, tokens: tokenCount, width: width)
+            _resampler.wrappedValue = TokenResampler(channels: EfficientNetStem.outputChannels, cells: rows * cols, tokens: tokenCount, width: width)
         } else if tokenCount > 1 {
-            _patches.wrappedValue = PatchTokenizer(channels: EfficientNetStem.outputChannels, side: s, tokens: tokenCount, width: width)
+            _patches.wrappedValue = PatchTokenizer(channels: EfficientNetStem.outputChannels, rows: rows, columns: cols, tokens: tokenCount, width: width)
         } else {
-            _proj.wrappedValue = Linear(EfficientNetStem.outputChannels * s * s, width)
+            _proj.wrappedValue = Linear(EfficientNetStem.outputChannels * rows * cols, width)
         }
         _norm.wrappedValue = LayerNorm(dimensions: width, eps: 1e-5)
     }

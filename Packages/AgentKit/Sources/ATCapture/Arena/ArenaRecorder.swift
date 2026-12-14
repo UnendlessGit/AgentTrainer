@@ -13,6 +13,24 @@ public enum ArenaRecorder {
         return pb
     }
 
+    /// A copy of `pb` (from the encoder's pool when it has one).
+    static func copy(_ pb: CVPixelBuffer, pool: CVPixelBufferPool?) -> CVPixelBuffer? {
+        var out: CVPixelBuffer?
+        if let pool { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) }
+        // the pool's buffers must match exactly (format and size), else a plain copy of our own
+        if let o = out, CVPixelBufferGetPixelFormatType(o) != CVPixelBufferGetPixelFormatType(pb)
+            || CVPixelBufferGetWidth(o) != CVPixelBufferGetWidth(pb) || CVPixelBufferGetHeight(o) != CVPixelBufferGetHeight(pb) { out = nil }
+        if out == nil { out = makePixelBuffer(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb)) }
+        guard let dst = out else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(dst, []); CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let s = CVPixelBufferGetBaseAddress(pb), let d = CVPixelBufferGetBaseAddress(dst) else { return nil }
+        let rows = CVPixelBufferGetHeight(pb), sb = CVPixelBufferGetBytesPerRow(pb), db = CVPixelBufferGetBytesPerRow(dst)
+        let n = min(sb, db)
+        for y in 0 ..< rows { memcpy(d + y * db, s + y * sb, n) }
+        return dst
+    }
+
     /// Decides each step's action. Returns the action and whether a model (not the expert/person) chose it.
     public typealias Policy = (_ game: ArenaGame, _ frame: CVPixelBuffer, _ step: Int) -> (action: TimestepAction, byModel: Bool)
 
@@ -48,7 +66,10 @@ public enum ArenaRecorder {
             game.render(into: pb)
             resizer.resize(pb, size: proxySize) { proxy.append($0) }
             while !vin.isReadyForMoreMediaData { usleep(1000) }
-            adaptor.append(pb, withPresentationTime: CMTime(value: t, timescale: 1_000_000_000))
+            // The encoder reads its buffers later: hand it a copy, or the next renders show up in this
+            // frame (the video ran ~5 frames ahead of frames.bin and the proxy).
+            guard let copy = Self.copy(pb, pool: adaptor.pixelBufferPool) else { throw ProxyFileError.io("pixel buffer") }
+            adaptor.append(copy, withPresentationTime: CMTime(value: t, timescale: 1_000_000_000))
             frames.append(BinaryRecords.encode(FrameRecord(index: UInt32(k), flags: 1, timeNs: t, hostNs: UInt64(t))))
             if k == rateHz { thumb = image(pb) }
 

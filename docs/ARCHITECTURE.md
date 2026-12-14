@@ -54,18 +54,40 @@ Streaming parity holds for every combination (`LayoutOptionsTests`).
   positions on the patch tokens, 4 register tokens). `ViTEncoder` matches PyTorch: DINOv2 small
   1.4·10⁻⁵ mean difference (position embeddings resized with PyTorch's bicubic), DINOv2 base
   1.6·10⁻⁵, DINOv3 small 8·10⁻⁷ (`atctl vit-parity` against Transformers / timm).
-- **Frozen.** The encoder never trains and is never saved with checkpoints; `loadWeights` loads it
-  from the Pretrained folder (`PolicyModel.pretrainedRoot`). Its output is pooled to 17 vectors per
-  frame (CLS + a 4 × 4 grid of averaged patches); a small trainable adapter (`ViTEyes`) makes the
-  image tokens: K = 1 the CLS token, K = 4 or 16 regions each with the CLS token added, plus a
-  position per token, LayerNorm.
+- **Frozen** (default, "Fast"). The encoder never trains and is never saved with checkpoints;
+  `loadWeights` loads it once from the Pretrained folder (`PolicyModel.pretrainedRoot`). Its output is
+  pooled to 17 vectors per frame (CLS + a 4 × 4 grid of patch regions, region i covering cells
+  ⌊i·n/4⌋ ..< ⌊(i+1)·n/4⌋ along each side, so any grid size works); a small trainable adapter
+  (`ViTEyes`) makes the image tokens: K = 1 the CLS token, K = 4 or 16 regions each with the CLS token
+  added, plus a position per token, LayerNorm. The frozen encoder stays fp32 everywhere (cache,
+  training, Run: `keepsFP32` and `convert(to:)` skip `eyes.encoder.*`), so Run sees exactly the
+  features training learned from.
+- **Fine-tuned** (`eyesTraining = .fineTune`, "Best"): no cache; the encoder learns at
+  `eyesLearningRateScale` (default 0.1×) of the rate (a per-parameter rate in `FusedAdamW`). Every
+  frame is encoded each step but only `visionGradientFrames` random ones carry gradients (scaled
+  n/k, as for the stem), so memory stays bounded. Fine-tuned encoders are saved in checkpoints.
 - **Feature cache** (`FeatureCache`): every proxy frame of a recording is encoded once into
   `Cache/features/<encoder>-<size>/<recording id>.atfeat` (fp16; ~13 KB a frame for the small
   encoders). Training and validation read it instead of decoding and encoding frames, so no picture
   augmentation for these models. Run and exams encode live. Settings › Storage shows the cache's size
   and clears it (features and frames resized for training; rebuilt when needed; recordings untouched).
-- Not yet: fine-tuning the encoder, aspect-correct (non-square) frames, inside-view heatmaps for ViT
-  eyes (memory and state work), and extra camera views use the Pixel2Play stem.
+  Models whose frames change per clip (absolute-pointer marker, tiled views) encode their frames as
+  they train instead.
+- **Inside view**: heatmaps over the encoder's whole patch grid (`ViTEyes.patchGrid`). The re-run
+  rebuilds the tokens from the grid and the CLS output (held fixed), so decision, per-action and
+  occlusion maps work as for the stem; the encoding map is each patch's share of the region tokens
+  (`patchShares`). One-token (CLS-only) models have no encoding map.
+- Extra camera views still use the Pixel2Play stem.
+
+### Picture shape (`PolicyArchitecture.frameAspect`)
+
+Square (Pixel2Play: the screen squashed) or 16:9. `frameSize` is the width; 16:9 heights are whole
+patches of the eyes (`frameHeight(width:)`: 192 → 112, DINOv2 224 → 126, DINOv3 224 → 128). Every
+stage works on W × H: the GPU resizer and cursor marker, proxies (`proxy-<W>x<H>.atproxy`, made into
+the Cache, never into recordings), the augmentation kernels and `Geometry` (pointer labels follow
+the warp), datasets, all tokenizers (grid rows × columns), both encoders' position tables (bicubic
+DINOv2, rotary DINOv3), RL episodes (`frameHeight` in their meta), Run, arena, replay, mind map,
+tiled views (along the bottom of a wide picture) and the inside view (`Insight.columns`).
 
 ### Hands: plans (`PolicyArchitecture.hands = .plans`)
 
@@ -73,9 +95,12 @@ Streaming parity holds for every combination (`LayoutOptionsTests`).
   `lookRateHz` how often the model runs (a whole fraction of the act rate, `lookRate`). Memory
   (`contextSteps`) counts looks. Classic models look at every act step, so nothing changes for them.
 - **Head.** `PlanHead` turns a_out into `planSteps` act steps (default 0.25 s, always at least until
-  the next look): a shared MLP told the step by a learned offset; per step, a held logit for every
-  key and pointer event (bias −4: ~2% held at start, since keys are up most of the time) and the
-  mouse (x, y) through tanh. Relative mouse uses a signed log scale (`ActionSpaceConfig.mouseToUnit`:
+  the next look): a small decoder like Classic's (a_out projected, one learned position token per
+  step, the model's decoder layers, causal), then per step a held logit for every key and pointer
+  event and the mouse (x, y) through tanh. The mouse rows of the output layer start at zero (the
+  mouse exactly still) and training starts each held bias at that key's share of the training
+  steps: with random mouse rows, keyboard-only games spent the first updates quietening the mouse
+  and the model learned to ignore the picture. Relative mouse uses a signed log scale (`ActionSpaceConfig.mouseToUnit`:
   asinh(d/8)/asinh(62.5), ±500 units → ±1); absolute pointer maps 0...1 to −1...1. No bins.
 - **Past actions** are one token per look: `Linear(planWidth → D)` of what happened since the last
   look (`planSummary`: keys and buttons held at the end or pressed in between, mouse added up), or
@@ -96,8 +121,26 @@ Streaming parity holds for every combination (`LayoutOptionsTests`).
   steps at the act rate): key and click F1, press timing, mouse error and jerk, causality (Bernoulli
   KL with time-shifted frames), visual and history reliance. Metrics carry `plan = true`; "best"
   uses the plan loss + ½ history reliance.
-- **Not yet for plans:** RL Training, the mind map, screen text and typing, and the inside view's
-  decision / per-action maps (its encoding map, memory and state work). Inference is synchronous
+- **Past actions** in training: look t's past-action token holds what Run plays from that look
+  (its first `actStepsPerLook` rows), which the next look reads, exactly as Run's "since the last
+  look" summary.
+- **Mouse path** (`mouseHead`): Smooth (regression) or **Flow** (`FlowMouseHead`): a ~0.2M
+  flow-matching head draws the H × 2 path from noise in 8 Euler steps, conditioned on the decision
+  state. Knowledge insulation (pi0.5): it learns from `stopGradient(a_out)` while the smooth
+  regression keeps teaching the trunk about the mouse. Run draws with noise × temperature;
+  validation uses zero noise. A test shows it keeps two opposite moves apart where regression
+  averages them.
+- **Labellers** (`labelDelaySeconds`): a plan model whose targets are the actions `labelDelaySteps`
+  before each look. Seeing a moment of what followed makes it an inverse-dynamics model; it never
+  plays. `PseudoLabeller` runs it over an imported video (`VideoImporter`: re-wrapped, frame times,
+  `meta.videoOnly`) and writes `pseudo-events.bin` + `meta.pseudoLabels`; training and exams read
+  them (`RecordingIO.readTrainingEvents`) and skip unlabelled videos.
+- **RL Training** learns plan models with good moves (one RL step per look; see below); the **mind
+  map** steps a plan model at its looks.
+- **Inside view for plans:** intents (each key's and button's held probability, the mouse's
+  direction, confidence) and the decision map (gradient of the first act step's chosen held state)
+  come from the plan's first act step; encoding map, memory and state as for Classic.
+- **Not yet for plans:** PPO, screen text and typing, and the per-action maps and occlusion test. Inference is synchronous
   (a look takes less than an act step on this Mac), so real-time-chunking prefixes aren't needed yet.
 
 ### Streaming inference
@@ -131,6 +174,20 @@ Frames carry ScreenCaptureKit's display time; input events carry their CGEvent t
 - **Absolute pointer labels** move with the augmentation's rotation, scale and shift, so a click stays on what it was on.
 - **Corrections**: the moments between pressing the correction shortcut and your first input (at most 0.5 s) are left out of the loss; the pointer is captured the way the model's training recordings had it (also in Run).
 
+### Starting points
+
+`ModelDefinition.startFrom` (another model, optional checkpoint): when a model with no checkpoints
+starts training, `transferWeights` copies every weight with the same name and shape and rebuilds
+per-key rows (action heads and embeddings, plan outputs, plan summary input) by key name, so W stays
+W across games with different key lists; everything else starts fresh. Models › Overview shows what
+differs in shape and offers "Use its shape". `atctl train --start-from other.atmodel`.
+
+### Corrections
+
+`TrainingHyperparameters.correctionRepeats`: correction recordings (Run's correction shortcut,
+arena corrections) are cut into clips that many times per pass, each at another phase (RaC: short,
+aimed at the model's mistakes). Arena corrections drive plan models with their look/play loop.
+
 ### RL Training (PPO)
 
 - While it plays, the runtime stores with every decision the log-probability of the sampled action (under the constrained policy) and the value head's estimate; PPO uses these as the behaviour policy and the old values instead of recomputing them. Episodes cut off by the length cap keep the value of the state they stopped in (bootstrap); running out of a game's time limit is a real end when the time left is one of the model's inputs.
@@ -138,6 +195,21 @@ Frames carry ScreenCaptureKit's display time; input events carry their CGEvent t
 - GAE: the discount and the credit horizon (λ) are both half-lives in seconds, converted at the model's rate.
 - The PPO step (forward + backward) is one compiled graph; gradient clipping uses the norm of everything one step updates (both optimizers).
 - `rl-best` keeps the weights that played the best batch, judged by mean reward minus its standard error.
+
+### RL Training: good moves (RECAP / CFGRL style)
+
+`RLHyperparameters.method = .goodMoves`. Each update learns from every episode of this model's RL
+sessions up to `episodeMemoryMinutes` of play (off-policy): RL Training keeps a good-moves model's
+episodes after each update and session (Cache/rl-sessions/<model id>-<time>), pruned to that much
+play, newest kept. The value head (run without a label)
+scores every decision; GAE advantages rank them and the best `goodShare` are labelled good, the rest
+bad. The model then imitates every decision given its label (−log π(a | s, label), plus the pull
+toward the starting model); `labelDropout` of the clips are trained without a label, and only those
+train the value head, so it never sees the label. The label is a zero-initialised embedding
+(`rl_quality`, rows: unknown/good/bad, unknown fixed at zero) added to the thinking token, so
+existing models are unchanged until trained. Run (and RL Training's own play) ask for "good"
+(`RuntimeOptions.asksForGoodMoves`, a Run toggle). `atctl arena-rl` runs either method end to end
+in the Test Arena (score = reward, failures = penalty).
 
 ### Training speed (same math, measured on the Compact 60M model, 10 s × 30 Hz clips, batch 3)
 

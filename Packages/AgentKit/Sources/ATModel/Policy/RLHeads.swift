@@ -11,8 +11,10 @@ public struct ObservationInputs {
     public var slots: MLXArray    // [..., K] int32
     /// Which of the K entries are real (padding and missing inputs are false).
     public var present: MLXArray  // [..., K] bool
-    public init(values: MLXArray, slots: MLXArray, present: MLXArray) {
-        self.values = values; self.slots = slots; self.present = present
+    /// Good-moves training: each step's label, `[...]` int32 (0 unknown, 1 good, 2 bad); nil = unknown.
+    public var quality: MLXArray?
+    public init(values: MLXArray, slots: MLXArray, present: MLXArray, quality: MLXArray? = nil) {
+        self.values = values; self.slots = slots; self.present = present; self.quality = quality
     }
 }
 
@@ -92,5 +94,6 @@ extension PolicyModel {
     public func freezeReinforcementParts() {
         rlObs?.freeze()
         rlValue?.freeze()
+        rlQuality?.freeze()   // behaviour training mustn't wear the good-moves label down (weight decay)
     }
 }
