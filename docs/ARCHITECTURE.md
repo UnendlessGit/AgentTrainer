@@ -72,6 +72,34 @@ What changed, each checked against the original path:
 - **Embedding gradients in fp32.** Found while checking the compiled step: in bf16, the action-embedding gradients (thousands of contributions scatter-added into a few rows) differed by up to 18% between identical runs. The compute copy now keeps these four tables in fp32 (agreement 4·10⁻⁸). This is a precision fix, not a speed change.
 - Verification: in fp32, new vs original gradients differ by 1.2·10⁻⁷ overall; in bf16 both paths are equally far from an fp32 reference (0.50% overall). P2P parity (8·10⁻⁵) and streaming parity are unchanged; unit tests cover each rewrite. Larger batches gave no extra throughput (the GPU is saturated), so automatic batch size is unchanged.
 
+## Exams
+
+Offline loss doesn't predict how a model plays (Pixel2Play and Cortex both found this), so models are
+compared with **exams**, stored per model in `<model>.atmodel/exams.jsonl` (`ExamRecord`, append-only)
+and shown as leaderboards in Models › Exams (`atctl leaderboard`).
+
+- **Test Arena** (`ArenaExam`): N fixed-length episodes on fixed seeds (`seed + i`, the same games for
+  every model), each with the scripted expert's and random input's score on the same seed; headline =
+  share of the expert (0% random, 100% expert) ± standard error, plus failures (crashes, falls, wrong
+  targets). Drive (top-down car, chase camera, north-up minimap, 24 checkpoints per lap, leaving the
+  road is a crash) and Jump were added for this. Jump (rules v2): hold D to run, Shift to sprint,
+  Space jumps higher the longer it is held; gaps (wide ones need a sprint), walls up to near the
+  highest jump, low beams that must not be jumped into, and narrow gaps under a beam that need a
+  small hop. Its expert plans each jump by simulating the game. A game's `rulesVersion` is part of
+  the exam kind, so results under different rules never share a leaderboard. The expert's jitter
+  has its own random stream, so a seed gives the same game whoever plays it.
+- **Games** (Run › Exam): in a game with an AgentTrainer data bar, `RLCollector.onEpisodeResult`
+  reports every episode seen from its start and played without a takeover (saved for training or not);
+  after N episodes Run saves reward, ending and length per episode and stops.
+- **Recordings** (`RecordingExam`): held-out Library recordings scored with training's validator.
+  Which ones: `TrainingSplit.examRecordings`, which redoes training's split over the model's folders
+  (so none were trained on), or takes the folder's default 10% for folders the model never trained on.
+  Recordings are only read (resized frames go to the Cache folder; screen-text models are refused
+  because reading text writes an index into the recording). Metrics added to `ValidationMetrics`
+  (also logged by training): total loss, P2P's causality score (KL of the policy with real vs
+  time-shifted frames), press onset error and missed presses (matched within 250 ms), hold-length
+  error, mouse error in points/s and jerk relative to the human.
+
 ## Language
 
 - **Instructions**: EmbeddingGemma text token (P2P), instruction dropout, timed segments edited in the Library or written by Auto Label (P2P used Gemini with a goal-level prompt; AgentTrainer adapts that prompt for any vision model in Splash, LM Studio, Ollama or another OpenAI-compatible server, sending each clip as timed frames plus an exact input log, and following per-folder notes kept in `.autolabel-notes.md`).

@@ -18,6 +18,12 @@ public final class ArenaGame: @unchecked Sendable {
         case clickButton
         /// Type the word the instruction gives, then press Return (literal typing).
         case typeWord
+        /// Drive a car around a track (W/S throttle and brake, A/D steer), chase camera and a
+        /// minimap; checkpoints score, leaving the road is a crash.
+        case drive
+        /// Side-scroller: hold D to run (Shift sprints), Space to jump (hold longer for a higher
+        /// jump) over gaps and walls, and don't jump into low beams; falls and bumps are failures.
+        case jump
         public var id: String { rawValue }
         public var title: String {
             switch self {
@@ -26,10 +32,34 @@ public final class ArenaGame: @unchecked Sendable {
             case .colorChase: "Go to the named color (instructions)"
             case .clickButton: "Click the named button (pointer + text)"
             case .typeWord: "Type the given word (typing)"
+            case .drive: "Drive (keyboard, momentum, minimap)"
+            case .jump: "Jump (keyboard, timing and height)"
             }
         }
         public var usesInstructions: Bool { self == .colorChase || self == .clickButton || self == .typeWord }
-        public var keys: [String] { ["w", "a", "s", "d"] }
+        /// Keys the game reads (random play presses these).
+        public var keys: [String] { self == .jump ? ["a", "d", "space", "shift"] : ["w", "a", "s", "d"] }
+        /// Bumped whenever a game's rules change, so exam results from different rules never mix.
+        public var rulesVersion: Int { self == .jump ? 2 : 1 }
+        /// What a failure is in this game (nil: none can happen).
+        public var failureName: String? {
+            switch self {
+            case .chase, .aim: nil
+            case .colorChase, .clickButton: "wrong target"
+            case .typeWord: "wrong word"
+            case .drive: "crash"
+            case .jump: "fall or bump"
+            }
+        }
+        public var failurePlural: String? {
+            switch self {
+            case .chase, .aim: nil
+            case .colorChase, .clickButton: "wrong targets"
+            case .typeWord: "wrong words"
+            case .drive: "crashes"
+            case .jump: "falls and bumps"
+            }
+        }
     }
 
     public static let colors: [(name: String, rgb: (CGFloat, CGFloat, CGFloat))] = [
@@ -40,9 +70,14 @@ public final class ArenaGame: @unchecked Sendable {
 
     public let mode: Mode
     public private(set) var score = 0
+    /// Crashes, falls, wrong targets (see `Mode.failureName`).
+    public private(set) var failures = 0
     public private(set) var steps = 0
     public private(set) var instruction: String?
     var rng: SplitMix64
+    /// The scripted expert's own randomness (its human-like jitter), separate from the game's, so
+    /// the game unfolds the same way on a seed whoever plays it.
+    var expertRng: SplitMix64
     // chase / colorChase
     var player = CGPoint(x: 0.5, y: 0.5)
     var targets: [(pos: CGPoint, color: Int)] = []
@@ -61,14 +96,21 @@ public final class ArenaGame: @unchecked Sendable {
     var lastKeys = Set<String>()
     var typeCooldown = 0
     var lastButtonDown = false
+    // drive / jump
+    var drive: DriveState?
+    var jump: JumpState?
 
     public init(mode: Mode, seed: UInt64) {
         self.mode = mode
         rng = SplitMix64(seed)
+        expertRng = SplitMix64(seed ^ 0x5EED_E5E7)
+        if mode == .drive { drive = DriveState(rng: &rng) }
+        if mode == .jump { jump = JumpState(rng: SplitMix64(rng.next()), expertRng: SplitMix64(seed ^ 0x0A11_CE5)) }
         reset()
     }
 
     func r() -> CGFloat { CGFloat(Double(rng.next() % 1_000_000) / 1_000_000) }
+    func er() -> CGFloat { CGFloat(Double(expertRng.next() % 1_000_000) / 1_000_000) }
 
     func reset() {
         switch mode {
@@ -97,6 +139,8 @@ public final class ArenaGame: @unchecked Sendable {
             word = Self.typingWords[Int(rng.next() % UInt64(Self.typingWords.count))]
             typed = ""
             instruction = "type \"\(word)\""
+        case .drive, .jump:
+            break
         }
     }
 
@@ -113,6 +157,8 @@ public final class ArenaGame: @unchecked Sendable {
         case .aim: return hypot(aimTarget.x - view.x, aimTarget.y - view.y)
         case .clickButton: return hypot(buttons[goal].rect.midX - pointer.x, buttons[goal].rect.midY - pointer.y)
         case .typeWord: return Double(word.count - typed.count)
+        case .drive: return drive.map { d in abs(d.track.delta(d.s, d.track.checkpointS(d.next))) }
+        case .jump: return jump.map { j in j.next < j.obstacles.count ? max(0, j.obstacles[j.next].x - j.x) : 0 }
         }
     }
 
@@ -124,6 +170,11 @@ public final class ArenaGame: @unchecked Sendable {
         case .aim: String(format: "aim error (%.3f, %.3f)", aimTarget.x - view.x, aimTarget.y - view.y)
         case .clickButton: String(format: "pointer (%.2f, %.2f) goal %@", pointer.x, pointer.y, "\(buttons[goal].rect)")
         case .typeWord: "typed '\(typed)' of '\(word)'"
+        case .drive: drive.map { String(format: "s %.2f speed %.2f next checkpoint %d", $0.s, $0.speed, $0.next) } ?? ""
+        case .jump: jump.map { j in
+            let o = j.next < j.obstacles.count ? j.obstacles[j.next] : nil
+            return String(format: "x %.2f y %.2f next obstacle %d", j.x, j.y, j.next) + (o.map { String(format: " (%@ at %.2f, width %.2f, height %.2f%@)", "\($0.kind)", $0.x, $0.width, $0.height, $0.beam.map { String(format: ", beam %.2f", $0) } ?? "") } ?? "")
+        } ?? ""
         }
     }
 
@@ -145,7 +196,7 @@ public final class ArenaGame: @unchecked Sendable {
             player.x = min(0.97, max(0.03, player.x + v.dx / n * speed))
             player.y = min(0.97, max(0.07, player.y + v.dy / n * speed))
             for (i, t) in targets.enumerated() where hypot(t.pos.x - player.x, t.pos.y - player.y) < 0.06 {
-                if mode == .chase || i == goal { score += 1 } else { score -= 1 }
+                if mode == .chase || i == goal { score += 1 } else { score -= 1; failures += 1 }
                 reset()
                 break
             }
@@ -164,6 +215,7 @@ public final class ArenaGame: @unchecked Sendable {
             if down && !lastButtonDown {
                 if let i = buttons.firstIndex(where: { $0.rect.contains(pointer) }) {
                     score += i == goal ? 1 : -1
+                    if i != goal { failures += 1 }
                     reset()
                 }
             }
@@ -173,6 +225,7 @@ public final class ArenaGame: @unchecked Sendable {
             for k in a.keys.subtracting(lastKeys).sorted() {
                 if k == "return" {
                     score += typed == word ? 1 : (typed.isEmpty ? 0 : -1)
+                    if typed != word, !typed.isEmpty { failures += 1 }
                     reset()
                 } else if k == "delete" {
                     if !typed.isEmpty { typed.removeLast() }
@@ -181,6 +234,14 @@ public final class ArenaGame: @unchecked Sendable {
                 }
             }
             lastKeys = a.keys
+        case .drive:
+            let r = drive!.step(a.keys, dt: dt)
+            if r.checkpoint { score += 1 }
+            if r.crashed { failures += 1 }
+        case .jump:
+            let r = jump!.step(a.keys, dt: dt)
+            score += r.cleared
+            if r.fell { failures += 1 }
         }
     }
 
@@ -198,11 +259,11 @@ public final class ArenaGame: @unchecked Sendable {
             if dy > 0.02 { keys.insert("s") } else if dy < -0.02 { keys.insert("w") }
             // Humans don't change keys every frame: hold the current choice briefly.
             if expertMemory.hold > 0 && !expertMemory.keys.isEmpty { expertMemory.hold -= 1; keys = expertMemory.keys }
-            else if keys != expertMemory.keys { expertMemory = (keys, Int(rng.next() % 3)) }
+            else if keys != expertMemory.keys { expertMemory = (keys, Int(expertRng.next() % 3)) }
             a.keys = keys
         case .aim:
             let ex = aimTarget.x - view.x, ey = aimTarget.y - view.y
-            let gain = 0.5 + Double(r()) * 0.3
+            let gain = 0.5 + Double(er()) * 0.3
             a.dx = max(-90, min(90, ex / 0.0015 * gain))
             a.dy = max(-60, min(60, ey / 0.0015 * gain))
             if abs(a.dx) < 1.5 { a.dx = 0 }
@@ -212,17 +273,21 @@ public final class ArenaGame: @unchecked Sendable {
             let target = buttons[goal].rect
             let tx = target.midX, ty = target.midY
             let d = hypot(tx - pointer.x, ty - pointer.y)
-            let k = min(1, 0.35 + Double(r()) * 0.15)
+            let k = min(1, 0.35 + Double(er()) * 0.15)
             a.absX = d < 0.01 ? tx : pointer.x + (tx - pointer.x) * k
             a.absY = d < 0.01 ? ty : pointer.y + (ty - pointer.y) * k
             if target.insetBy(dx: 0.02, dy: 0.02).contains(pointer) && !lastButtonDown { a.pointer = [.left] }
         case .typeWord:
             // Press the next letter for one step, release for at least one, like a quick typist.
             if typeCooldown > 0 { typeCooldown -= 1; a.keys = []; break }
-            if !lastKeys.isEmpty { a.keys = []; typeCooldown = Int(rng.next() % 2); break }
+            if !lastKeys.isEmpty { a.keys = []; typeCooldown = Int(expertRng.next() % 2); break }
             if typed == word { a.keys = ["return"] }
             else if word.hasPrefix(typed) { a.keys = [String(word[word.index(word.startIndex, offsetBy: typed.count)])] }
             else { a.keys = ["delete"] }
+        case .drive:
+            a.keys = drive!.expertKeys(jitter: Double(er()))
+        case .jump:
+            a.keys = jump!.expertKeys()
         }
         if mode != .clickButton { a.absX = pointer.x; a.absY = pointer.y }
         return a
@@ -296,6 +361,10 @@ public final class ArenaGame: @unchecked Sendable {
             let caretX = field.midX + CGFloat(typed.count) * field.height * 0.15
             ctx.setFillColor(CGColor(gray: 1, alpha: 0.8))
             ctx.fill(CGRect(x: caretX, y: field.minY + field.height * 0.2, width: 2, height: field.height * 0.6))
+        case .drive:
+            drive?.render(ctx, width: W, height: H)
+        case .jump:
+            jump?.render(ctx, width: W, height: H)
         }
         ctx.restoreGState()
     }

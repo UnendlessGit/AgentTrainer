@@ -65,6 +65,8 @@ struct ArenaView: View {
         case .colorChase: "Two squares; the instruction says which color to reach. Tests instruction following."
         case .clickButton: "Click the button the instruction names. Tests reading on-screen text and pointer control (App control models)."
         case .typeWord: "Type the word in the instruction and press Return. Tests literal typing (App control models)."
+        case .drive: "Drive around a track with W (throttle), S (brake), A and D (steer). A chase camera and a minimap like a racing game; checkpoints score, leaving the road is a crash."
+        case .jump: "Hold D to run and Shift to sprint; Space jumps, higher the longer you hold it. Clear gaps (wide ones need a sprint) and walls, don't jump into low beams, and hop small gaps under a beam. Falls and bumps are failures."
         }
     }
 

@@ -61,6 +61,16 @@ struct RunView: View {
                                 Row(title: "Start game episodes", detail: "For models from RL Training: press the game's go key (F8) when it waits for the next episode.")
                             }
                             .toggleStyle(.oled)
+                            Row(title: "Exam", detail: run.prefs.examEpisodes == 0
+                                ? "Off. In a game with AgentTrainer's data bar, the model can play a set number of episodes and save their rewards as an exam (Models › Exams)."
+                                : run.exam.map { "Episode \($0.episodes.count + 1) of \($0.settings.episodes) · mean reward \(String(format: "%.2f", $0.meanScore))" }
+                                    ?? "Plays \(run.prefs.examEpisodes) episodes from their start (pressing the go key), saves the result, then stops.") {
+                                Picker("", selection: $run.prefs.examEpisodes) {
+                                    Text("Off").tag(0)
+                                    ForEach([3, 5, 10, 20, 50], id: \.self) { Text("\($0) episodes").tag($0) }
+                                }
+                                .labelsHidden().fixedSize().disabled(run.isRunning)
+                            }
                             Toggle("Black out Elkborn's replay corner", isOn: $run.prefs.maskElkbornCorner).toggleStyle(.oled)
                                 .help("For models trained on Elkborn replays: those recordings have the timecode corner (bottom left) blacked out, so the model should see it blacked out when it plays too.")
                             Toggle("Dry run · show actions, send nothing", isOn: $run.prefs.dryRun).toggleStyle(.oled)

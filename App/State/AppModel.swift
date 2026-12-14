@@ -48,6 +48,8 @@ final class AppModel {
     let windows = WindowSelection()
     /// Models' mind maps (inside view).
     let mindMaps: MindMapController
+    /// Exams and leaderboards.
+    let exams: ExamController
     var tab: AppTab = .recordings
     var selectedModelID: UUID?
     /// Training tab: Behaviour Training (from recordings) or RL Training (from a game's rewards).
@@ -75,9 +77,13 @@ final class AppModel {
         training = TrainingController(settings: s, models: models, library: library)
         runner = RunController(settings: s, models: models)
         mindMaps = MindMapController(settings: s, models: models, training: training)
+        exams = ExamController(settings: s, models: models, library: library)
         reinforce = ReinforceController(settings: s, models: models, runner: runner)
         recorder.windows = windows
         runner.windows = windows
+        runner.exams = exams
+        // Arena exams start out playing the way Run does.
+        exams.arenaSettings.useActionHistory = runner.prefs.useActionHistory
         runner.blockedReason = { [weak reinforce] in
             reinforce?.isActive == true ? "RL Training is using this window. Stop it first (Training tab)." : nil
         }

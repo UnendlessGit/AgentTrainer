@@ -12,10 +12,10 @@ instruction understanding (EmbeddingGemma) and automatic labelling (a vision-lan
 |---|---|
 | **Recordings** | Pick a window or display, resolution and frame rate, which inputs to capture, the Library folder to save into and an optional task description. A HUD (hidden from capture) shows the keys, buttons, mouse movement and scrolling being recorded. |
 | **Library** | Real folders on disk: create, rename, delete, drag recordings between folders. Inspector with video, an input-activity timeline, timed instructions (manual or written by the local AI) and ranges to leave out of training. |
-| **AI Models** | Presets (Pixel2Play 150M/300M pretrained, App control, Compact 60M, Medium 22M, Small 10M, Tiny 5M) and every setting: network size, vision input, decision rate and memory length, instructions / screen text / typing, the keys and mouse actions the model may use, training hyperparameters, plus an on-device speed benchmark. |
+| **AI Models** | Presets (Pixel2Play 150M/300M pretrained, App control, Compact 60M, Medium 22M, Small 10M, Tiny 5M) and every setting: network size, vision input, decision rate and memory length, instructions / screen text / typing, the keys and mouse actions the model may use, training hyperparameters, plus an on-device speed benchmark. **Exams**: score a checkpoint the same way every time (Test Arena games, games with a data bar, held-out recordings) and see how it ranks against your other models. |
 | **Training** | Choose recordings, start / pause / resume / stop, live loss and validation charts, GPU use, memory, thermals, ETA, checkpoints (resume from any, choose which one Run uses), optional best-model saving and early stopping. |
 | **Run** | Choose a model and a target, allow or block keyboard / typing / mouse movement / buttons / scrolling (without touching the model), give an instruction, watch FPS and latency. Touching the keyboard or mouse takes over; your corrections can be recorded for further training. |
-| **Test Arena** | Built-in mini-games with a scripted expert to verify the whole pipeline: generate demonstrations, play them yourself, evaluate a model closed-loop, measure input/frame sync. |
+| **Test Arena** | Built-in mini-games (chase, aim, drive with a minimap, jump, colors, buttons, typing) with a scripted expert to verify the whole pipeline: generate demonstrations, play them yourself, evaluate a model closed-loop, measure input/frame sync. |
 | **Settings** | Storage locations, global shortcuts, GPU memory limit, downloads, permissions. |
 
 ## The model
@@ -54,6 +54,10 @@ AT_LEGACY_CHECK=1 atctl train ...             # new vs original training path, s
 atctl arena-gen --mode chase --minutes 10 --out <dir>
 atctl train --model m.atmodel --data <dir> --create gameP2P150 --steps 600
 atctl arena-eval --model m.atmodel --mode chase [--diagnose]
+atctl arena-check --mode drive                # scripted expert vs random on the exam seeds
+atctl exam --model m.atmodel --mode drive --episodes 10 --write
+atctl benchmark --model m.atmodel --folder Freerunning --write   # offline exam, recordings only read
+atctl leaderboard
 ```
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for licenses of the model architecture, weights and libraries.

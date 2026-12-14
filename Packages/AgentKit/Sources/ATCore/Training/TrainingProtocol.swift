@@ -42,6 +42,23 @@ public struct ValidationMetrics: Codable, Hashable, Sendable {
     /// Loss increase when the past actions are hidden: how much the model leans on copying itself.
     public var historyReliance: Double?
     public var clips: Int
+    // Added with exams (optional so older logs still decode):
+    /// Total held-out loss (the training objective without the z-loss).
+    public var loss: Double?
+    /// Pixel2Play's causality score: how much the action distribution changes (KL, summed over the
+    /// action slots, mean per step) when the frames are swapped for frames from another moment. Near 0
+    /// means the model barely looks at the screen.
+    public var causality: Double?
+    /// Key and button timing (greedy predictions vs what you did): mean |offset| of matched press
+    /// onsets in milliseconds (matched within 250 ms), the share of your presses with no predicted
+    /// press within 250 ms, and the mean |error| of how long matched presses are held (ms).
+    public var onsetErrorMs: Double?
+    public var missedPresses: Double?
+    public var holdErrorMs: Double?
+    /// Mouse (relative mode): mean |expected − true| movement in points per second, and how jerky the
+    /// predicted path is compared with yours (1 = as smooth as you, above 1 = jerkier).
+    public var mouseErrorPointsPerSecond: Double?
+    public var mouseJerkRatio: Double?
     public init(step: Int, nll: [Double], perplexity: Double, rce: [Double], keyF1: Double, clickF1: Double, mouseDirectionAccuracy: Double,
                 mouseCorrelation: Double, visualReliance: Double, languageReliance: Double?, historyReliance: Double? = nil, clips: Int) {
         self.step = step; self.nll = nll; self.perplexity = perplexity; self.rce = rce; self.keyF1 = keyF1; self.clickF1 = clickF1

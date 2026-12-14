@@ -148,7 +148,7 @@ struct NewModelSheet: View {
 
 // MARK: Editor
 
-enum ModelSection: String, CaseIterable { case general = "General", data = "Data", network = "Network", visionLanguage = "Vision & language", actions = "Actions", training = "Behaviour Training", rl = "RL Training" }
+enum ModelSection: String, CaseIterable { case general = "General", data = "Data", network = "Network", visionLanguage = "Vision & language", actions = "Actions", training = "Behaviour Training", rl = "RL Training", exams = "Exams" }
 
 struct ModelEditor: View {
     let app: AppModel
@@ -183,6 +183,7 @@ struct ModelEditor: View {
                     case .actions: actionsSection
                     case .training: TrainingPanels(training: $def.training)
                     case .rl: RLTrainingSection(app: app, entry: entry, def: $def)
+                    case .exams: ExamsSection(app: app, entry: app.models.entry(entry.id) ?? entry)
                     }
                 }
                 .id(app.modelSection)

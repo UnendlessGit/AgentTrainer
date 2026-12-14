@@ -69,6 +69,17 @@ public final class RLCollector: @unchecked Sendable {
     public var onEpisode: ((RLEpisodeMeta, URL) -> Void)?
     /// An episode that was thrown away, and why.
     public var onDiscard: ((String) -> Void)?
+    /// How an episode went, for exams: every episode seen from its start and played to its end
+    /// without the person taking over, whether or not it is saved for training.
+    public struct EpisodeResult: Sendable, Hashable {
+        public var environmentEpisode: Int
+        public var reward: Double
+        public var endReason: RLBar.EndReason
+        public var seconds: Double
+        public var steps: Int
+    }
+    /// Called on the runtime's loop thread when such an episode ends.
+    public var onEpisodeResult: ((EpisodeResult) -> Void)?
     /// Plain Run: with no data bar on screen the model just plays (on vision alone).
     public var playsWithoutBar = false
     /// Extra camera views stored with each episode (token mode: id → size). Set before play starts.
@@ -110,6 +121,8 @@ public final class RLCollector: @unchecked Sendable {
     /// The episode is cut off at this decision (time cap): `record` finishes it with that
     /// decision's value estimate as the future it still had, instead of adding the decision.
     private var truncatePending = false
+    /// The episode being scored for `onEpisodeResult` (nil: not seen from its start, or interrupted).
+    private var scored: (episode: Int, started: Date, steps: Int)?
 
     /// - directory: where episodes are written (nil: play only, e.g. plain Run).
     public init(directory: URL?, frameSize: Int, slotCount: Int, stepRateHz: Int, usesActionHistory: Bool,
@@ -151,6 +164,7 @@ public final class RLCollector: @unchecked Sendable {
             // A frame or two without the bar (a hitch): keep playing with what we knew.
             if writer != nil || status.phase == .playing {
                 if Double(misses) > Double(stepRateHz) * 2 {
+                    scored = nil
                     discard("The data bar disappeared during the episode")
                     status.phase = .searching
                     return Tick(act: false, observation: nil, masks: maskList, newEpisode: false)
@@ -190,6 +204,7 @@ public final class RLCollector: @unchecked Sendable {
                 // add small rewards from their very first frame, so the reward isn't a reliable sign.
                 let fresh = sawBetween && (f.timeLimit == nil || (f.timeLeft ?? 0) >= (f.timeLimit ?? 0) - 2)
                 sawBetween = false
+                scored = fresh && controllable ? (Int(f.episode), Date(), 0) : nil
                 if let dir = directory, ready, controllable, fresh, skipEpisode != Int(f.episode) {
                     let name = String(format: "ep-%06d-%@", kept + 1, UUID().uuidString.prefix(6) as CVarArg)
                     writer = try? RLEpisodeWriter(directory: dir.appendingPathComponent(name), frameSize: frameSize, slots: slotCount, inputCount: slots.count, viewSizes: viewSizes)
@@ -205,6 +220,8 @@ public final class RLCollector: @unchecked Sendable {
             lastCumulative = f.reward
             status.reward = Double(f.reward)
             writer?.reward(delta)
+            if !controllable { scored = nil }
+            scored?.steps += 1
             if !controllable, writer != nil {
                 skipEpisode = Int(f.episode)
                 discard("You took over (or the game wasn't in front), so this episode isn't used for training")
@@ -218,6 +235,12 @@ public final class RLCollector: @unchecked Sendable {
 
         case .ended, .waiting:
             sawBetween = true
+            if let sc = scored, sc.episode == Int(f.episode) {
+                scored = nil
+                let reason: RLBar.EndReason = f.state == .ended || f.endReason != .none ? f.endReason : .timeout
+                onEpisodeResult?(EpisodeResult(environmentEpisode: sc.episode, reward: Double(f.reward), endReason: reason,
+                                               seconds: Date().timeIntervalSince(sc.started), steps: sc.steps))
+            }
             if writer != nil, episode == Int(f.episode) {
                 // Time running out is a real end when the model sees the time left (an input): there
                 // is no future to estimate. Without that input it looks like a cut-off.

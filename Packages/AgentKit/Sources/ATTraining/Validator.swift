@@ -2,6 +2,8 @@ import ATCore
 import ATModel
 import Foundation
 import MLX
+import MLXNN
+import MLXRandom
 
 /// Held-out evaluation focused on what predicts real play, not just loss.
 final class Validator {
@@ -21,12 +23,17 @@ final class Validator {
     }
 
     static func labelFrequencies(_ recs: [PreparedRecording], space: ActionSpaceConfig) -> [[Double]] {
+        labelFrequencies(recs.map { ($0.classes, $0.lossMask) }, space: space)
+    }
+
+    /// Label frequencies from per-step classes and loss masks (one pair per recording).
+    static func labelFrequencies(_ recs: [(classes: [[Int32]], mask: [Bool])], space: ActionSpaceConfig) -> [[Double]] {
         let ks = space.keySlots, ps = space.pointerSlots
         var counts = [[Double]](repeating: [], count: 4)
         counts[0] = Array(repeating: 1, count: space.keyClasses); counts[1] = Array(repeating: 1, count: space.pointerClasses)
         counts[2] = Array(repeating: 1, count: space.xClasses); counts[3] = Array(repeating: 1, count: space.yClasses)
         for r in recs {
-            for (c, m) in zip(r.classes, r.lossMask) where m {
+            for (c, m) in zip(r.classes, r.mask) where m {
                 for s in 0 ..< ks { counts[0][Int(c[s])] += 1 }
                 for s in ks ..< ks + ps { counts[1][Int(c[s])] += 1 }
                 counts[2][Int(c[ks + ps])] += 1
@@ -41,12 +48,16 @@ final class Validator {
         let wasTraining = model.training
         model.train(false)
         defer { if wasTraining { model.setTraining() } }
-        let ks = space.keySlots, ps = space.pointerSlots, S = space.slotCount
+        let ks = space.keySlots, ps = space.pointerSlots, ps_ = space.pointerSlots, S = space.slotCount
         var ceSum = [Double](repeating: 0, count: 4), baseSum = [Double](repeating: 0, count: 4)
         var shuffledCE = 0.0, normalCE = 0.0, blindCE = 0.0, textCE = 0.0, noTextCE = 0.0, textSteps = 0
         var nSteps = 0
         var keyStats = OnsetStats(), clickStats = OnsetStats()
         var mx: [(Double, Double)] = []
+        let rate = Double(model.architecture.stepRateHz)
+        var timing = PressTiming(window: max(1, Int((0.25 * rate).rounded())))
+        var causalSum = 0.0
+        var mouseErr = 0.0, mouseErrN = 0, jerkPred = 0.0, jerkTrue = 0.0
         let xCenters = binCenters(space.mouseXEdges), yCenters = binCenters(space.mouseYEdges)
 
         for ref in clips {
@@ -66,7 +77,10 @@ final class Validator {
             let parts = PolicyLoss.compute(logits, actions: acts, mask: mask, space: space, zWeight: 0)
             // Visual reliance: same clip with frames rolled half a clip in time.
             let rolled = concatenated([img[0..., (T / 2)..., 0..., 0...], img[0..., 0 ..< (T / 2), 0..., 0...]], axis: 1)
-            let shuffled = PolicyLoss.compute(model(frames: frames, actionsIn: acts, text: text, textPresent: present, language: lang, imageTokens: rolled, views: vin), actions: acts, mask: mask, space: space, zWeight: 0)
+            let shuffledLogits = model(frames: frames, actionsIn: acts, text: text, textPresent: present, language: lang, imageTokens: rolled, views: vin)
+            let shuffled = PolicyLoss.compute(shuffledLogits, actions: acts, mask: mask, space: space, zWeight: 0)
+            // Causality (Pixel2Play): KL(policy with the real frames ‖ with frames from another moment), summed over slots.
+            let kl = Self.klPerStep(logits, shuffledLogits)
             let blind = PolicyLoss.compute(model(frames: frames, actionsIn: acts, text: text, textPresent: present, historyKeep: MLXArray.zeros([1, T], dtype: .bool), language: lang, imageTokens: img, views: vin),
                                            actions: acts, mask: mask, space: space, zWeight: 0)
             var textParts: PolicyLoss.Parts?
@@ -79,12 +93,15 @@ final class Validator {
             }
             let keyPred = argMax(logits.keys, axis: -1), ptrPred = argMax(logits.pointer, axis: -1)
             let xProb = softmax(logits.x.asType(.float32), axis: -1), yProb = softmax(logits.y.asType(.float32), axis: -1)
-            eval(parts.total, shuffled.total, blind.total, keyPred, ptrPred, xProb, yProb)
+            let xSample = categorical(logits.x.asType(.float32)), ySample = categorical(logits.y.asType(.float32))
+            eval(parts.total, shuffled.total, blind.total, keyPred, ptrPred, xProb, yProb, kl, xSample, ySample)
             if let tp = textParts { eval(tp.total) }
 
             let m = clip.mask.filter { $0 }.count
             guard m > 0 else { continue }
             nSteps += m
+            let klv = kl.asArray(Float.self)
+            for t in 0 ..< T where clip.mask[t] { causalSum += Double(klv[t]) }
             for h in 0 ..< 4 { ceSum[h] += Double(parts.perHead[h].item(Float.self)) * Double(m) }
             normalCE += Double(parts.total.item(Float.self)) * Double(m)
             shuffledCE += Double(shuffled.total.item(Float.self)) * Double(m)
@@ -122,6 +139,32 @@ final class Validator {
             }
             keyStats.add(pred: predKeys, truth: trueKeys, mask: clip.mask)
             clickStats.add(pred: predPtr, truth: truePtr, mask: clip.mask)
+            // Timing of presses (keys, and buttons as their own classes).
+            timing.add(pred: zip(predKeys, predPtr).map { k, p in k.union(p.map { $0 + 10_000 }) },
+                       truth: zip(trueKeys, truePtr).map { k, p in k.union(p.map { $0 + 10_000 }) }, mask: clip.mask)
+            // Mouse path: expected movement vs yours (points per second), and how jerky sampled movement is.
+            if space.mouseMode == .relative, space.movesMouse {
+                let xs = xSample.asArray(Int32.self), ys = ySample.asArray(Int32.self)
+                var pe: [(Double, Double)] = [], ps: [(Double, Double)] = [], tr: [(Double, Double)] = []
+                for t in 0 ..< T {
+                    let ex = zip(xp[t * space.xClasses ..< (t + 1) * space.xClasses], xCenters).map { Double($0) * $1 }.reduce(0, +)
+                    let ey = zip(yp[t * space.yClasses ..< (t + 1) * space.yClasses], yCenters).map { Double($0) * $1 }.reduce(0, +)
+                    pe.append((ex, ey))
+                    ps.append((xCenters[Int(xs[t])], yCenters[Int(ys[t])]))
+                    tr.append((xCenters[Int(clip.classes[t * S + ks + ps_])], yCenters[Int(clip.classes[t * S + ks + ps_ + 1])]))
+                }
+                let toPoints = rate / max(space.mouseUnitScale, 1e-6)
+                for t in 0 ..< T where clip.mask[t] {
+                    mouseErr += (abs(pe[t].0 - tr[t].0) + abs(pe[t].1 - tr[t].1)) / 2 * toPoints
+                    mouseErrN += 1
+                    if t >= 1, t + 1 < T, clip.mask[t - 1], clip.mask[t + 1] {
+                        func j(_ a: [(Double, Double)]) -> Double {
+                            abs(a[t + 1].0 - 2 * a[t].0 + a[t - 1].0) + abs(a[t + 1].1 - 2 * a[t].1 + a[t - 1].1)
+                        }
+                        jerkPred += j(ps); jerkTrue += j(tr)
+                    }
+                }
+            }
         }
         guard nSteps > 0 else { return nil }
         let nll = ceSum.map { $0 / Double(nSteps) }
@@ -130,11 +173,29 @@ final class Validator {
         let ppl = exp(zip(nll, classes).map { $0 * ActionSpaceConfig.lossScale(classes: $1) }.reduce(0, +))
         let rce = zip(nll, base).map { b in b.1 > 0 ? max(-100, 100 * (b.1 - b.0) / b.1) : 0 }
         let dirAcc = mx.isEmpty ? 0 : Double(mx.filter { ($0.0 > 0) == ($0.1 > 0) }.count) / Double(mx.count)
-        return ValidationMetrics(step: step, nll: nll, perplexity: ppl, rce: rce, keyF1: keyStats.f1, clickF1: clickStats.f1,
+        let metrics = ValidationMetrics(step: step, nll: nll, perplexity: ppl, rce: rce, keyF1: keyStats.f1, clickF1: clickStats.f1,
                                  mouseDirectionAccuracy: dirAcc, mouseCorrelation: pearson(mx),
                                  visualReliance: (shuffledCE - normalCE) / Double(nSteps),
                                  languageReliance: textSteps > 0 ? (noTextCE - textCE) / Double(textSteps) : nil,
                                  historyReliance: (blindCE - normalCE) / Double(nSteps), clips: clips.count)
+        var out = metrics
+        out.loss = normalCE / Double(nSteps)
+        out.causality = causalSum / Double(nSteps)
+        out.onsetErrorMs = timing.meanOffset.map { $0 * 1000 / rate }
+        out.missedPresses = timing.missedShare
+        out.holdErrorMs = timing.meanHoldError.map { $0 * 1000 / rate }
+        out.mouseErrorPointsPerSecond = mouseErrN > 0 ? mouseErr / Double(mouseErrN) : nil
+        out.mouseJerkRatio = jerkTrue > 0 ? jerkPred / jerkTrue : nil
+        return out
+    }
+
+    /// Σ over slots of KL(softmax(a) ‖ softmax(b)) per step: `[T]` for a batch of one clip.
+    static func klPerStep(_ a: PolicyLogits, _ b: PolicyLogits) -> MLXArray {
+        func kl(_ x: MLXArray, _ y: MLXArray) -> MLXArray {
+            let lp = logSoftmax(x.asType(.float32), axis: -1), lq = logSoftmax(y.asType(.float32), axis: -1)
+            return (exp(lp) * (lp - lq)).sum(axis: -1).sum(axis: -1) // [B, T]
+        }
+        return (kl(a.keys, b.keys) + kl(a.pointer, b.pointer) + kl(a.x, b.x) + kl(a.y, b.y)).reshaped(-1)
     }
 
     func binCenters(_ edges: [Double]) -> [Double] {
@@ -177,4 +238,46 @@ struct OnsetStats {
         let p = tp + fp > 0 ? Double(tp) / Double(tp + fp) : 0, r = tp + fn > 0 ? Double(tp) / Double(tp + fn) : 0
         return p + r > 0 ? 2 * p * r / (p + r) : 0
     }
+}
+
+/// Timing of presses (greedy predictions vs truth): each true press onset is matched to the nearest
+/// predicted onset of the same class within `window` steps; matched pairs give the onset offset and
+/// the difference in how long the press is held.
+struct PressTiming {
+    let window: Int
+    var offsetSum = 0.0, holdSum = 0.0, matched = 0, presses = 0
+
+    /// Runs of each class: (class, onset step, length in steps).
+    static func runs(_ s: [Set<Int32>]) -> [(Int32, Int, Int)] {
+        var out: [(Int32, Int, Int)] = []
+        for t in s.indices {
+            for c in s[t] where t == 0 || !s[t - 1].contains(c) {
+                var e = t
+                while e + 1 < s.count, s[e + 1].contains(c) { e += 1 }
+                out.append((c, t, e - t + 1))
+            }
+        }
+        return out
+    }
+
+    mutating func add(pred: [Set<Int32>], truth: [Set<Int32>], mask: [Bool]) {
+        let p = Self.runs(pred), g = Self.runs(truth)
+        var used = Set<Int>()
+        for (c, t, len) in g where mask[t] {
+            presses += 1
+            var best: (Int, Int)?
+            for (j, r) in p.enumerated() where !used.contains(j) && r.0 == c && abs(r.1 - t) <= window {
+                if best == nil || abs(r.1 - t) < best!.1 { best = (j, abs(r.1 - t)) }
+            }
+            guard let (j, off) = best else { continue }
+            used.insert(j)
+            matched += 1
+            offsetSum += Double(off)
+            holdSum += Double(abs(p[j].2 - len))
+        }
+    }
+
+    var meanOffset: Double? { matched > 0 ? offsetSum / Double(matched) : nil }
+    var meanHoldError: Double? { matched > 0 ? holdSum / Double(matched) : nil }
+    var missedShare: Double? { presses > 0 ? Double(presses - matched) / Double(presses) : nil }
 }

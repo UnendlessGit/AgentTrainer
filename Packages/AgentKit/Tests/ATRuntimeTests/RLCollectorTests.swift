@@ -147,4 +147,32 @@ final class RLCollectorTests: XCTestCase {
         for _ in 0 ..< 6 { _ = c.handle(frame(.playing, episode: 4, reward: 3, left: 5), frameSize: size, controllable: true) }
         XCTAssertFalse(c.currentStatus.recording)
     }
+
+    func testEpisodeResultsForExamsWithoutSavingEpisodes() {
+        let c = RLCollector(directory: nil, frameSize: 8, slotCount: 3, stepRateHz: 20, usesActionHistory: false,
+                            assignSlots: { $0.map { _ in nil } }, pressGo: {})
+        var results: [RLCollector.EpisodeResult] = []
+        c.onEpisodeResult = { results.append($0) }
+        let size = CGSize(width: 1000, height: 1000)
+        for _ in 0 ..< 6 { _ = c.handle(frame(.waiting, episode: 0, reward: 0), frameSize: size, controllable: true) }
+        // episode 1: seen from its start, ends in failure
+        for k in 0 ..< 4 { _ = c.handle(frame(.playing, episode: 1, reward: Float(k), left: 10 - Double(k)), frameSize: size, controllable: true) }
+        _ = c.handle(frame(.ended, episode: 1, reward: -2, reason: .failure), frameSize: size, controllable: true)
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(results[0].reward, -2)
+        XCTAssertEqual(results[0].endReason, .failure)
+        XCTAssertEqual(results[0].steps, 3)
+        // episode 2: the person takes over half-way: not scored
+        for _ in 0 ..< 2 { _ = c.handle(frame(.waiting, episode: 1, reward: 0), frameSize: size, controllable: true) }
+        _ = c.handle(frame(.playing, episode: 2, reward: 0), frameSize: size, controllable: true)
+        _ = c.handle(frame(.playing, episode: 2, reward: 1, left: 9), frameSize: size, controllable: false)
+        _ = c.handle(frame(.ended, episode: 2, reward: 5, reason: .success), frameSize: size, controllable: true)
+        XCTAssertEqual(results.count, 1)
+        // episode 3: success
+        for _ in 0 ..< 2 { _ = c.handle(frame(.waiting, episode: 2, reward: 0), frameSize: size, controllable: true) }
+        _ = c.handle(frame(.playing, episode: 3, reward: 0), frameSize: size, controllable: true)
+        _ = c.handle(frame(.waiting, episode: 3, reward: 7, reason: .success), frameSize: size, controllable: true)
+        XCTAssertEqual(results.map(\.endReason), [.failure, .success])
+        XCTAssertEqual(results.last?.reward, 7)
+    }
 }

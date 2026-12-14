@@ -197,22 +197,9 @@ final class TrainingController {
     }
 
     /// Same deterministic split as the engine's command-line path: by recording, never by frame.
+    /// (Shared with the exams, which score exactly what training held out.)
     static func split(_ urls: [URL], fraction: Double, seed: Int) -> (train: [URL], validation: [URL]) {
-        guard fraction > 0, urls.count >= 2 else { return (urls, []) }
-        let sorted = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        var h = Hasher()
-        h.combine(seed)
-        let n = max(1, Int((Double(urls.count) * fraction).rounded()))
-        // Stable choice: rank by a hash of the file name.
-        let ranked = sorted.sorted { stableHash($0.lastPathComponent, seed) < stableHash($1.lastPathComponent, seed) }
-        let val = Set(ranked.prefix(n))
-        return (sorted.filter { !val.contains($0) }, sorted.filter { val.contains($0) })
-    }
-
-    static func stableHash(_ s: String, _ seed: Int) -> UInt64 {
-        var h: UInt64 = 1_469_598_103_934_665_603 &+ UInt64(bitPattern: Int64(seed))
-        for b in s.utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
-        return h
+        TrainingSplit.split(urls, fraction: fraction, seed: seed)
     }
 }
 

@@ -41,6 +41,14 @@ do {
         try ArenaCommands.corrections(rest)
     case "arena-eval":
         try ArenaCommands.evaluate(rest)
+    case "arena-check":
+        try ExamCommands.arenaCheck(rest)
+    case "exam":
+        try ExamCommands.arena(rest)
+    case "benchmark":
+        try ExamCommands.recordings(rest)
+    case "leaderboard":
+        try ExamCommands.leaderboard(rest)
     case "embed":
         try EmbedCommand.run(rest)
     case "label":
@@ -74,6 +82,12 @@ do {
     default:
         print("""
         atctl smoke                                   MLX sanity check
+        atctl arena-check --mode drive|jump|…         scripted expert vs random on the exam seeds
+        atctl exam --model m.atmodel --mode drive [--episodes 10] [--seconds 60] [--write]
+                                                      closed-loop Test Arena exam
+        atctl benchmark --model m.atmodel --folder <Library folder> [--folder …] [--clips 64] [--write]
+                                                      offline exam on held-out recordings (read only)
+        atctl leaderboard                             every saved exam, best first
         atctl parity <ckpt> <reference.safetensors>   compare the MLX port with P2P's PyTorch output
         atctl bench [--layers N] [--ckpt path] [--seconds S] [--hz R] [--steps N] [--bf16]
                                                       streaming inference latency

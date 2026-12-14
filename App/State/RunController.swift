@@ -28,6 +28,9 @@ struct RunPreferences: Codable {
     var maskElkbornCorner = false
     /// Models trained in a game: start the game's episodes by pressing its go key.
     var startGameEpisodes = true
+    /// Exam: in a game with an AgentTrainer data bar, play this many episodes from their start, save
+    /// their rewards and endings as an exam result, then stop (0 = off).
+    var examEpisodes = 0
     var hud = HUDOptions()
 
     init() {}
@@ -45,6 +48,7 @@ struct RunPreferences: Codable {
         useActionHistory = (try? c.decode(Bool.self, forKey: .useActionHistory)) ?? x.useActionHistory
         maskElkbornCorner = (try? c.decode(Bool.self, forKey: .maskElkbornCorner)) ?? x.maskElkbornCorner
         startGameEpisodes = (try? c.decode(Bool.self, forKey: .startGameEpisodes)) ?? x.startGameEpisodes
+        examEpisodes = (try? c.decode(Int.self, forKey: .examEpisodes)) ?? x.examEpisodes
         hud = (try? c.decode(HUDOptions.self, forKey: .hud)) ?? x.hud
     }
 }
@@ -54,6 +58,11 @@ final class RunController {
     private let settings: AppSettings
     private let models: ModelStore
     var selectedModelID: UUID?
+    /// Where game exam results are saved (set by AppModel).
+    var exams: ExamController?
+    /// The game exam of this run (nil: no exam), and its model.
+    private(set) var exam: ExamRecord?
+    private var examModelURL: URL?
     /// The windows Record, Run and RL Training share (set by AppModel right after creation).
     var windows: WindowSelection!
     var targets: [CaptureTarget] { windows.targets }
@@ -173,14 +182,31 @@ final class RunController {
             if prefs.hud.inside.enabled { o.insight = insightSettings(modelURL: entry.url) }
             let rt = try AgentRuntime(model: model, definition: def, target: target, options: o)
             // A model trained in a game reads the game's data bar: its inputs, and the bar blacked out.
-            if let r = def.reinforcement {
+            // An exam reads the bar for any model (episodes, rewards, endings).
+            let examining = prefs.examEpisodes > 0
+            exam = nil
+            if def.reinforcement != nil || examining {
+                let r = def.reinforcement
                 let goKey = ElkbornProtocol.goKeyCode
                 let c = RLCollector(directory: nil, frameSize: def.architecture.frameSize, slotCount: def.actions.slotCount,
                                     stepRateHz: def.architecture.stepRateHz, usesActionHistory: o.useActionHistory, goKeyCode: goKey,
-                                    assignSlots: { names in names.map { r.inputNames.firstIndex(of: $0) } },
+                                    assignSlots: { names in names.map { r?.inputNames.firstIndex(of: $0) } },
                                     pressGo: { [weak rt] in rt?.tapKey(goKey) })
                 c.playsWithoutBar = true
-                c.setAutoStart(prefs.startGameEpisodes)
+                c.setAutoStart(prefs.startGameEpisodes || examining)
+                if examining {
+                    var s = ExamSettings()
+                    s.episodes = prefs.examEpisodes
+                    s.temperature = prefs.temperature
+                    s.useActionHistory = o.useActionHistory
+                    let name = target.info.title.flatMap { $0.isEmpty ? nil : $0 } ?? target.info.appName ?? "Game"
+                    exam = ExamRecord(modelID: def.id, modelName: def.name, checkpoint: ckpt,
+                                      checkpointStep: ModelPackage.checkpointState(entry.url, name: ckpt)?.step, kind: .game(name: name), settings: s)
+                    examModelURL = entry.url
+                    c.onEpisodeResult = { [weak self] res in
+                        DispatchQueue.main.async { MainActor.assumeIsolated { self?.examEpisode(res) } }
+                    }
+                }
                 rt.rl = c
             }
             rt.onVision = { [weak self] img in DispatchQueue.main.async { MainActor.assumeIsolated { self?.visionImage = img } } }
@@ -240,8 +266,28 @@ final class RunController {
         }
     }
 
+    /// A game exam episode finished: add it, and save and stop once all are played.
+    private func examEpisode(_ r: RLCollector.EpisodeResult) {
+        guard var e = exam, isRunning else { return }
+        e.episodes.append(ExamEpisode(score: r.reward, failures: r.endReason == .failure ? 1 : 0, steps: r.steps, seconds: r.seconds,
+                                      endReason: r.endReason.label.isEmpty ? nil : r.endReason.label))
+        e.msPerStep = stats.modelMs
+        exam = e
+        if e.episodes.count >= e.settings.episodes { stop() }
+    }
+
+    /// Saves the game exam (if any episode finished), noting when it was stopped early.
+    private func finishExam() {
+        guard var e = exam, let url = examModelURL else { return }
+        exam = nil
+        guard !e.episodes.isEmpty else { return }
+        if e.episodes.count < e.settings.episodes { e.note = "Stopped after \(e.episodes.count) of \(e.settings.episodes) episodes" }
+        exams?.save(e, model: url)
+    }
+
     func stop() {
         guard isRunning else { return }
+        finishExam()
         runtime?.stop()
         runtime?.waitUntilStopped()
         timer?.invalidate()

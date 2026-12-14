@@ -14,8 +14,11 @@ public enum ArenaEvaluator {
         public var randomScore: Int
         public var steps: Int
         public var msPerStep: Double
+        public var failures = 0
+        public var expertFailures = 0
         public var description: String {
             String(format: "model %d · expert %d · random %d over %d steps (%.1f ms/step)", score, expertScore, randomScore, steps, msPerStep)
+                + (failures + expertFailures > 0 ? " · failures \(failures) (expert \(expertFailures))" : "")
         }
         public var relative: Double { expertScore > randomScore ? Double(score - randomScore) / Double(expertScore - randomScore) : 0 }
     }
@@ -65,13 +68,14 @@ public enum ArenaEvaluator {
         var rng = SplitMix64(seed &+ 99)
         for _ in 0 ..< n {
             var a = TimestepAction()
-            a.keys = Set(["w", "a", "s", "d"].filter { _ in rng.next() % 3 == 0 })
+            a.keys = Set(mode.keys.filter { _ in rng.next() % 3 == 0 })
             a.dx = Double(Int(rng.next() % 61) - 30); a.dy = Double(Int(rng.next() % 41) - 20)
             a.absX = Double(rng.next() % 1000) / 1000; a.absY = Double(rng.next() % 1000) / 1000
             if rng.next() % 6 == 0 { a.pointer = [.left] }
             random.step(a, dt: 1 / Double(rate))
         }
-        return Result(score: game.score, expertScore: expert.score, randomScore: random.score, steps: n, msPerStep: elapsed / Double(n) * 1000)
+        return Result(score: game.score, expertScore: expert.score, randomScore: random.score, steps: n, msPerStep: elapsed / Double(n) * 1000,
+                      failures: game.failures, expertFailures: expert.failures)
     }
 }
 
@@ -148,5 +152,42 @@ extension ArenaEvaluator {
             return (a, true)
         }
         return (url, Double(expertSteps) / Double(max(total, 1)))
+    }
+}
+
+
+/// Closed-loop exams in the Test Arena: N fixed-length episodes on fixed seeds (every model meets
+/// the same games), each compared with the scripted expert and random input on the same seed.
+public enum ArenaExam {
+    /// Runs the exam and returns its record (not saved; see `ExamLog.append`).
+    /// - progress: (episodes done, episodes in all) after each episode.
+    /// - cancelled: checked between episodes.
+    public static func run(modelURL: URL, checkpoint: String? = nil, mode: ArenaGame.Mode, settings: ExamSettings,
+                           encoder: InstructionEncoder? = nil, progress: ((Int, Int) -> Void)? = nil,
+                           cancelled: (() -> Bool)? = nil) throws -> ExamRecord {
+        let (model, def, ckpt) = try ModelLoader.load(modelURL, checkpoint: checkpoint)
+        var record = ExamRecord(modelID: def.id, modelName: def.name, checkpoint: ckpt,
+                                checkpointStep: ModelPackage.checkpointState(modelURL, name: ckpt)?.step,
+                                kind: .arena(mode: mode.rawValue, version: mode.rulesVersion), settings: settings)
+        var text: [String: [Float]] = [:]
+        let embed: (String) -> [Float]? = { t in
+            if let e = text[t] { return e }
+            let e = try? encoder?.embed([t]).first
+            text[t] = e
+            return e
+        }
+        var ms = 0.0
+        for i in 0 ..< max(1, settings.episodes) {
+            if cancelled?() == true { throw CancellationError() }
+            let seed = settings.seed &+ UInt64(i)
+            let r = ArenaEvaluator.evaluate(model: model, mode: mode, seconds: settings.seconds, seed: seed, temperature: Float(settings.temperature),
+                                            useHistory: settings.useActionHistory, embed: def.usesInstructions ? embed : nil, encoder: encoder)
+            record.episodes.append(ExamEpisode(seed: seed, score: Double(r.score), failures: r.failures, expertScore: Double(r.expertScore),
+                                               randomScore: Double(r.randomScore), steps: r.steps, seconds: settings.seconds))
+            ms += r.msPerStep
+            progress?(i + 1, settings.episodes)
+        }
+        record.msPerStep = ms / Double(max(1, record.episodes.count))
+        return record
     }
 }
