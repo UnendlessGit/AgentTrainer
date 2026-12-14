@@ -16,7 +16,8 @@ public enum WeightIOError: Error, LocalizedError {
 extension PolicyModel {
     /// Writes all parameters (and BatchNorm statistics) as safetensors.
     public func saveWeights(to url: URL, metadata: [String: String] = [:]) throws {
-        let flat = Dictionary(uniqueKeysWithValues: parameters().flattened())
+        // a frozen pretrained encoder comes from the Pretrained folder, not from checkpoints
+        let flat = Dictionary(uniqueKeysWithValues: parameters().flattened().filter { !$0.0.hasPrefix("eyes.encoder.") })
         try save(arrays: flat, metadata: metadata, url: url)
     }
 
@@ -36,7 +37,7 @@ extension PolicyModel {
             guard let w = loaded[k] else {
                 // Reinforcement-learning parts are added the first time a model trains in a game.
                 // So are extra camera views, whenever one is added.
-                if optional.contains(k) || k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") || k.hasPrefix("aux_") { continue }
+                if optional.contains(k) || k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") || k.hasPrefix("aux_") || k.hasPrefix("eyes.encoder.") { continue }
                 throw WeightIOError.mismatch("missing \(k)")
             }
             if isReset(k) { continue }
@@ -48,5 +49,6 @@ extension PolicyModel {
         if let bad = probes.first(where: { !$0.1.item(Float.self).isFinite }) { throw WeightIOError.notFinite(bad.0) }
         update(parameters: ModuleParameters.unflattened(current.keys.compactMap { k in loaded[k].flatMap { $0.shape == current[k]!.shape && !isReset(k) ? (k, $0.asType(current[k]!.dtype)) : nil } }))
         eval(self)
+        if eyes != nil, !loaded.keys.contains(where: { $0.hasPrefix("eyes.encoder.") }) { try loadEyes() }
     }
 }

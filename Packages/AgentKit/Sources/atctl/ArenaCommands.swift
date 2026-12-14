@@ -51,6 +51,15 @@ enum ArenaCommands {
             if let r = o.value("--rate").flatMap(Int.init) { def.architecture.stepRateHz = r }
             if let seed = o.value("--seed").flatMap(Int.init) { def.training.seed = seed }
             if let k = o.value("--tokenizer").flatMap(ImageTokenizerKind.init(rawValue:)) { def.architecture.imageTokenizer = k }
+            // Phase 2: --hands plans --look-rate N --plan-seconds S
+            if let h = o.value("--hands").flatMap(Hands.init(rawValue:)) { def.architecture.hands = h }
+            if let l = o.value("--look-rate").flatMap(Int.init) { def.architecture.lookRateHz = l }
+            if let p = o.value("--plan-seconds").flatMap(Double.init) { def.architecture.planSeconds = p }
+            // Phase 3: --encoder dinov2Small|dinov2Base|dinov3Small [--frame-size N]
+            if let e = o.value("--encoder").flatMap(VisionEncoderKind.init(rawValue:)) {
+                def.architecture.encoder = e == .p2pStem ? nil : e
+                def.architecture.frameSize = o.value("--frame-size").flatMap(Int.init) ?? (e.frameSizes.contains(224) ? 224 : e.frameSizes[0])
+            }
             try? FileManager.default.removeItem(at: modelURL)
             try ModelPackage.write(def, to: modelURL)
         } else if let steps = o.value("--steps").flatMap(Int.init) {

@@ -1,3 +1,4 @@
+import ATCore
 import Foundation
 
 /// The on-device language model AgentTrainer downloads (the instruction encoder), and where it lives.
@@ -16,6 +17,12 @@ public enum LanguageModels {
         id: "embeddinggemma", title: "Instruction model (EmbeddingGemma 300M)", repo: "mlx-community/embeddinggemma-300m-bf16",
         license: "Gemma Terms of Use", approximateBytes: 660_000_000,
         files: ["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "modules.json"])
+
+    /// Pretrained vision encoders for the models' eyes (`VisionEncoderKind`), by encoder.
+    public static let visionEncoders: [VisionEncoderKind: HubModel] = Dictionary(uniqueKeysWithValues: VisionEncoderKind.allCases.compactMap { k in
+        k.repository.map { (k, HubModel(id: "eyes-\(k.rawValue)", title: "\(k.label) (eyes)", repo: $0, license: k.license,
+                                         approximateBytes: k.downloadBytes, files: ["config.json", "model.safetensors"])) }
+    })
 
     public static func directory(_ m: HubModel, pretrainedRoot: URL) -> URL {
         pretrainedRoot.appendingPathComponent("hub").appendingPathComponent(m.repo.replacingOccurrences(of: "/", with: "--"))

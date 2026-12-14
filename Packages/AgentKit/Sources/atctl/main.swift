@@ -49,6 +49,10 @@ do {
         try ExamCommands.recordings(rest)
     case "leaderboard":
         try ExamCommands.leaderboard(rest)
+    case "vit-parity":
+        try ViTCommands.parity(rest)
+    case "vit-bench":
+        try ViTCommands.bench(rest)
     case "embed":
         try EmbedCommand.run(rest)
     case "label":

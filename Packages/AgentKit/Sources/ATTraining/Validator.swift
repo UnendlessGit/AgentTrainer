@@ -63,7 +63,8 @@ final class Validator {
         for ref in clips {
             guard let clip = try? loader.load(ref) else { continue }
             let T = dataset.length, Sz = dataset.frameSize
-            let frames = MLXArray(clip.frames, [1, T, Sz, Sz, 3], dtype: .uint8)
+            let cached = !clip.features.isEmpty
+            let frames = cached ? MLXArray.zeros([1, T, 1, 1, 3], dtype: .uint8) : MLXArray(clip.frames, [1, T, Sz, Sz, 3], dtype: .uint8)
             let acts = MLXArray(clip.classes, [1, T, S])
             let mask = MLXArray(clip.mask, [1, T])
             let (text, present) = embed(clip)
@@ -72,7 +73,8 @@ final class Validator {
             // deterministic, and rolling frames in time just rolls their tokens).
             let vin = views(clip)
             let shown = model.architecture.views.map { ViewTiling.compose(main: frames, views: $0, inputs: vin) } ?? frames
-            let img = model.clipImageTokens(shown)
+            let img = cached ? Trainer.framesOrTokens(model, MLXArray(clip.features, [1, T, ViTEyes.cachedTokens, clip.features.count / (T * ViTEyes.cachedTokens * 2)], dtype: .float16), cached: true).1!
+                : model.clipImageTokens(shown)
             let logits = model(frames: frames, actionsIn: acts, text: text, textPresent: present, language: lang, imageTokens: img, views: vin)
             let parts = PolicyLoss.compute(logits, actions: acts, mask: mask, space: space, zWeight: 0)
             // Visual reliance: same clip with frames rolled half a clip in time.

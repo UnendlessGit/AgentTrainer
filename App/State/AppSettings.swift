@@ -80,6 +80,8 @@ struct HUDOptions: Codable, Hashable {
     var visionSize = VisionSize.medium
     /// The model's inside view (Run).
     var inside = InsideOptions()
+    /// Plan models: the piano roll of what the model plans next (Run).
+    var plan = true
 
     enum VisionSize: String, Codable, CaseIterable {
         case small, medium, large
@@ -101,6 +103,7 @@ struct HUDOptions: Codable, Hashable {
         corner = (try? c.decode(HUDCorner.self, forKey: .corner)) ?? x.corner
         visionSize = (try? c.decode(VisionSize.self, forKey: .visionSize)) ?? x.visionSize
         inside = (try? c.decode(InsideOptions.self, forKey: .inside)) ?? x.inside
+        plan = (try? c.decode(Bool.self, forKey: .plan)) ?? x.plan
     }
 }
 

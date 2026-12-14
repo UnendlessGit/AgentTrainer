@@ -288,6 +288,24 @@ Phase 1 targets.
 4. Idle filtering.
 5. Resampler (K = 1/4/16) for the conv stem.
 
+*Phase 1 status (2026-12-14): built and committed.* Measured on 60 one-minute Test Arena episodes
+per game (60 min of demos), Tiny model, 1000 steps, 10 exam games of 60 s, share of the expert:
+
+| setting | Jump | Drive | mean |
+|---|---|---|---|
+| Classic | 27%, 85% | 91%, 92% | ~74% |
+| Past actions off | 71%, 63% | 81%, 108% | ~81% |
+| Summary | 61% | 92% | ~77% |
+| Off + 4 patch tokens | 86% | 85% | ~86% |
+| Off + key changes ×3 | 37% | 73% | ~55% |
+| Off + extra goal 0.1 | 73% | – | |
+
+With 8 min of demos the same settings scored 11–46% (Classic varied the most between runs).
+Lessons: results vary a lot between training runs, so compare averages over seeds; with more data,
+more image detail pays off; key-change weighting and fading repeats hurt; Attention tokens learned
+slowly (14%) next to Patches. **Defaults for new size presets: past actions Off, 4 Patches tokens**
+(Pixel2Play presets keep Classic); learning focus and extra goal stay off.
+
 **Phase 2: Hands**
 1. Held-state chunk head with press/release differencing; continuous mouse regression.
 2. Configurable act rate and look rate, receding-horizon executor in AgentRuntime; training-time RTC

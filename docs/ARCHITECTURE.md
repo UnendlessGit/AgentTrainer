@@ -46,6 +46,60 @@ Parity: on fixed inputs the MLX port matches P2P's PyTorch logits to 7·10⁻⁵
 
 Streaming parity holds for every combination (`LayoutOptionsTests`).
 
+### Eyes: pretrained encoders (`PolicyArchitecture.encoder`)
+
+- **Encoders** (Models › Vision & language › Eyes; downloads in Settings › Downloads): the
+  Pixel2Play stem (default, trained with the model), DINOv2 small/base (facebook/dinov2-*, Apache 2.0,
+  patch 14) or DINOv3 small (timm/vit_small_patch16_dinov3.lvd1689m, DINOv3 License, patch 16, rotary
+  positions on the patch tokens, 4 register tokens). `ViTEncoder` matches PyTorch: DINOv2 small
+  1.4·10⁻⁵ mean difference (position embeddings resized with PyTorch's bicubic), DINOv2 base
+  1.6·10⁻⁵, DINOv3 small 8·10⁻⁷ (`atctl vit-parity` against Transformers / timm).
+- **Frozen.** The encoder never trains and is never saved with checkpoints; `loadWeights` loads it
+  from the Pretrained folder (`PolicyModel.pretrainedRoot`). Its output is pooled to 17 vectors per
+  frame (CLS + a 4 × 4 grid of averaged patches); a small trainable adapter (`ViTEyes`) makes the
+  image tokens: K = 1 the CLS token, K = 4 or 16 regions each with the CLS token added, plus a
+  position per token, LayerNorm.
+- **Feature cache** (`FeatureCache`): every proxy frame of a recording is encoded once into
+  `Cache/features/<encoder>-<size>/<recording id>.atfeat` (fp16; ~13 KB a frame for the small
+  encoders). Training and validation read it instead of decoding and encoding frames, so no picture
+  augmentation for these models. Run and exams encode live. Settings › Storage shows the cache's size
+  and clears it (features and frames resized for training; rebuilt when needed; recordings untouched).
+- Not yet: fine-tuning the encoder, aspect-correct (non-square) frames, inside-view heatmaps for ViT
+  eyes (memory and state work), and extra camera views use the Pixel2Play stem.
+
+### Hands: plans (`PolicyArchitecture.hands = .plans`)
+
+- **Rates.** `stepRateHz` is the act rate (actions sent per second, any value up to 60);
+  `lookRateHz` how often the model runs (a whole fraction of the act rate, `lookRate`). Memory
+  (`contextSteps`) counts looks. Classic models look at every act step, so nothing changes for them.
+- **Head.** `PlanHead` turns a_out into `planSteps` act steps (default 0.25 s, always at least until
+  the next look): a shared MLP told the step by a learned offset; per step, a held logit for every
+  key and pointer event (bias −4: ~2% held at start, since keys are up most of the time) and the
+  mouse (x, y) through tanh. Relative mouse uses a signed log scale (`ActionSpaceConfig.mouseToUnit`:
+  asinh(d/8)/asinh(62.5), ±500 units → ±1); absolute pointer maps 0...1 to −1...1. No bins.
+- **Past actions** are one token per look: `Linear(planWidth → D)` of what happened since the last
+  look (`planSummary`: keys and buttons held at the end or pressed in between, mouse added up), or
+  none (Off). The learned "unknown" token stands in under action-history dropout.
+- **Loss** (`PlanLoss`): binary cross-entropy summed over keys and pointer events + 2 × smooth L1
+  (β 0.05) on the mouse, a masked mean over the plan's act steps.
+- **Data.** Recordings are prepared at the act rate (`PreparedRecording.planRows`); a clip is
+  `contextSteps` looks, one frame every `actStepsPerLook` act steps, each with the next `planSteps`
+  rows as targets and the summary of the previous interval as history (`ClipLoader.loadPlan`).
+  Clips start on a look.
+- **Run / exams / replay.** The stepper returns a `PlanOutput` per look; `PlanOutput.actions` samples
+  it with one random number per key or button for the whole plan (held where its probability is
+  above it), so a key is held through a run of likely steps instead of flickering, capped at the
+  model's simultaneous keys and pointer events. The runtime plays the plan act step by act step and
+  looks again every `actStepsPerLook` steps (no averaging of overlapping plans). The HUD's piano roll
+  (`PlanPreview`) shows the plan.
+- **Validation** (`PlanValidator`) scores what Run executes (each look's first `actStepsPerLook`
+  steps at the act rate): key and click F1, press timing, mouse error and jerk, causality (Bernoulli
+  KL with time-shifted frames), visual and history reliance. Metrics carry `plan = true`; "best"
+  uses the plan loss + ½ history reliance.
+- **Not yet for plans:** RL Training, the mind map, screen text and typing, and the inside view's
+  decision / per-action maps (its encoding map, memory and state work). Inference is synchronous
+  (a look takes less than an act step on this Mac), so real-time-chunking prefixes aren't needed yet.
+
 ### Streaming inference
 
 `PolicyStepper` runs **one** 12-token backbone pass per timestep: the previous step's action tokens plus this frame's `[text, image, thinking, a_out]` (equivalent to P2P's two passes because nothing sees same-step actions except other action tokens). The KV cache is a ring of `memory × rate` timesteps (10 s × 30 Hz = 300 steps = 3600 tokens), keys stored with RoPE applied and periodically re-based so positions never lose precision. Streaming matches the full forward to 2·10⁻⁶ across window slides. The 8-step decoder sampling loop is compiled. P2P-150M (183M params) with a full 10 s window: **13 ms / step (~76 FPS) on an M3 Max**.

@@ -110,6 +110,10 @@ final class ReinforceController {
     func start(model entry: ModelEntry) async {
         guard phase == .idle else { return }
         errorMessage = nil
+        if entry.definition.architecture.usesPlans {
+            errorMessage = "RL Training works with Classic hands for now. \(entry.definition.name) plans its actions (Models › Actions › Hands)."
+            return
+        }
         if runner.isRunning { errorMessage = "Stop the AI in the Run tab first: RL Training plays in the same window."; return }
         if runner.targets.isEmpty { await runner.refreshTargets() }
         guard runner.selectedTarget != nil else { errorMessage = "Choose the game's window or display in the Run tab first."; return }

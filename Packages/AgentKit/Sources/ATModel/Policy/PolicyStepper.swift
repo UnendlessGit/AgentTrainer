@@ -18,6 +18,41 @@ public struct StepResult: Sendable {
     public var logProb: Float? = nil
     /// The value head's estimate for this step (models with RL parts, when `computesValue`).
     public var value: Float? = nil
+    /// Plan models: the plan for the next act steps (classes are empty).
+    public var plan: PlanOutput? = nil
+}
+
+/// A plan from a plan model: per act step, the probability each key and pointer event is held
+/// (already at the sampling temperature) and the mouse in -1...1.
+public struct PlanOutput: Sendable {
+    public let steps: Int
+    public let heldCount: Int
+    /// `steps × heldCount`, row-major.
+    public let held: [Float]
+    /// `steps × 2` (x, y), row-major.
+    public let mouse: [Float]
+    public func probability(step: Int, _ i: Int) -> Float { held[step * heldCount + i] }
+
+    /// Executable actions, one per act step. Each key and pointer event draws one random number for
+    /// the whole plan (held where its probability is above it), so a key stays held through a run
+    /// of likely steps instead of flickering. At most the model's simultaneous keys and pointer
+    /// events are held at once (the likeliest). `random`: one value in 0..<1 per held channel
+    /// (nil = 0.5 everywhere: the most likely plan).
+    public func actions(space: ActionSpaceConfig, random: [Float]? = nil) -> [TimestepAction] {
+        let nk = space.keys.count
+        return (0 ..< steps).map { h in
+            var on = (0 ..< heldCount).map { i in probability(step: h, i) > (random?[i] ?? 0.5) }
+            func cap(_ range: Range<Int>, _ limit: Int) {
+                let chosen = range.filter { on[$0] }
+                guard chosen.count > limit else { return }
+                let keep = Set(chosen.sorted { probability(step: h, $0) > probability(step: h, $1) }.prefix(limit))
+                for i in chosen where !keep.contains(i) { on[i] = false }
+            }
+            cap(0 ..< nk, space.keySlots)
+            cap(nk ..< heldCount, space.pointerSlots)
+            return space.planAction(held: on, mouseX: Double(mouse[2 * h]), mouseY: Double(mouse[2 * h + 1]))
+        }
+    }
 }
 
 /// Streams a `PolicyModel` one timestep at a time with a fixed-size KV cache that holds the last
@@ -54,6 +89,8 @@ public final class PolicyStepper {
     private(set) var stepIndex = 0
     private var positionShift = 0
     private var previous: MLXArray
+    /// Plans: what happened since the last look (`[1, planWidth]`), the past-action summary.
+    private var previousPlan: MLXArray
     private var language: LanguageInputs?
     private var textCacheKey: [Float]?
     private var textToken: MLXArray?
@@ -212,6 +249,7 @@ public final class PolicyStepper {
         slotPos = Array(repeating: 0, count: cap)
         slotValid = Array(repeating: false, count: slotPos.count)
         previous = MLXArray.zeros([1, model.actions.slotCount], dtype: .int32)
+        previousPlan = MLXArray.zeros([1, model.actions.planWidth])
         blockStep = Array(repeating: -1, count: blocks)
         lastChosen = MLXArray.zeros([1, model.actions.slotCount], dtype: .int32)
     }
@@ -224,6 +262,7 @@ public final class PolicyStepper {
         stepIndex = 0
         positionShift = 0
         previous = MLXArray.zeros([1, model.actions.slotCount], dtype: .int32)
+        previousPlan = MLXArray.zeros([1, model.actions.planWidth])
     }
 
     public var stepsTaken: Int { stepIndex }
@@ -239,7 +278,9 @@ public final class PolicyStepper {
     /// - forced: teacher-forced classes for this step's decoder (parity tests / replay evaluation).
     /// - observation: the environment's inputs for this step (`[K]` values, slots and presence), for
     ///   models trained in a game; nil = none.
-    public func step(frame: MLXArray, text: [Float]?, previousAction: [Int32]? = nil, forced: [Int32]? = nil,
+    /// - previousPlan: plan models: what happened since the last look (`ActionSpaceConfig.planSummary`
+    ///   of the executed act steps); nil keeps the last one.
+    public func step(frame: MLXArray, text: [Float]?, previousAction: [Int32]? = nil, previousPlan: [Float]? = nil, forced: [Int32]? = nil,
                      thinkingExtra: MLXArray? = nil, returnLogits: Bool = false, imageToken: MLXArray? = nil,
                      observation: ObservationInputs? = nil, views: [String: MLXArray]? = nil, insight request: InsightRequest? = nil) -> StepResult {
         rebaseIfNeeded()
@@ -261,12 +302,16 @@ public final class PolicyStepper {
 
         // Tokens: actions(t-1) (none when past actions are off) then [text, image(s), thinking, a_out](t).
         let H = layout.slots, K = m.architecture.imageTokenCount
-        let act = m.historyTokens(m.actionEmbeddings(previous), keep: useActionHistory ? nil : MLXArray([false]))
+        let plans = m.architecture.usesPlans
+        if let p = previousPlan { self.previousPlan = MLXArray(p).reshaped(1, m.actions.planWidth) }
+        let act = plans
+            ? m.planHistoryTokens(self.previousPlan, keep: useActionHistory ? nil : MLXArray([false]))
+            : m.historyTokens(m.actionEmbeddings(previous), keep: useActionHistory ? nil : MLXArray([false]))
         let txt = textTokenFor(text)
         // The inside view's heatmaps need the stem's feature grid: build the token from it.
         var features: MLXArray?
         let img: MLXArray
-        if imageToken == nil, request?.needsFeatures == true {
+        if imageToken == nil, request?.needsFeatures == true, m.eyes == nil {
             let (f, t) = featuresAndToken(frame)
             features = f
             img = t.reshaped(1, K, D)
@@ -307,6 +352,24 @@ public final class PolicyStepper {
         }
         let aOutState = x[0..., tps - 1, 0...] // a_out is the last token of the pass
         lastAOutState = aOutState
+
+        // Plans: the next act steps from a_out, no slot-by-slot decoding.
+        if plans, let head = m.planHead {
+            let nH = m.actions.planHeldCount
+            let raw = head(aOutState.reshaped(1, D)).reshaped(head.steps, head.outputs).asType(.float32)
+            let held = sigmoid(raw[0..., 0 ..< nH] / max(Float(temperature), 1e-4)), mouse = tanh(raw[0..., nH...])
+            let v = valueEstimate(aOutState)
+            eval([held, mouse] + (v.map { [$0] } ?? []), keys, values)
+            var result = StepResult(classes: [], logits: nil)
+            result.plan = PlanOutput(steps: head.steps, heldCount: nH, held: held.asArray(Float.self), mouse: mouse.asArray(Float.self))
+            result.value = v?.item(Float.self)
+            if let request {
+                result.insight = insight(request, inputs: blockTokens, offset: offset, mask: mask, first: first, features: features, queries: queries,
+                                         aOutState: aOutState, lang: langTokens, chosen: Array(repeating: 0, count: S), frame: frame)
+            }
+            stepIndex += 1
+            return result
+        }
 
         // Autoregressive decoding: one decoder pass per slot (recomputing the ≤9-token prefix is
         // as cheap as caching because the decoder is weight-bandwidth bound).

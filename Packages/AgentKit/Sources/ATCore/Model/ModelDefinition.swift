@@ -191,6 +191,18 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
         }
     }
 
+    /// New blank models start from what played best in the revamp's exams (docs/model-revamp-plan.md,
+    /// Phase 1, 2026-12-14): no past-action tokens (best average over Jump and Drive, the most
+    /// consistent between training runs, 4 tokens per step instead of 12) and 4 patch image tokens.
+    /// Every setting stays editable; pretrained Pixel2Play presets keep their classic layout.
+    static func revampDefaults(_ a: PolicyArchitecture) -> PolicyArchitecture {
+        var a = a
+        a.pastActions = .off
+        a.imageTokens = 4
+        a.imageTokenizer = .patches
+        return a
+    }
+
     public static func make(_ preset: Preset, name: String) -> ModelDefinition {
         switch preset {
         case .gameP2P150:
@@ -203,11 +215,11 @@ public struct ModelDefinition: Codable, Hashable, Sendable, Identifiable {
             return ModelDefinition(name: name, initialization: .p2p150M, architecture: a, actions: .appDefault, training: .fineTune)
         case .compact:
             var t = TrainingHyperparameters(); t.totalSteps = 8000
-            return ModelDefinition(name: name, initialization: .blank, architecture: .compact60M, actions: .gameDefault, training: t)
+            return ModelDefinition(name: name, initialization: .blank, architecture: Self.revampDefaults(.compact60M), actions: .gameDefault, training: t)
         case .medium, .small, .tiny:
             var t = TrainingHyperparameters(); t.totalSteps = 8000
             let a: PolicyArchitecture = preset == .medium ? .medium22M : preset == .small ? .small10M : .tiny5M
-            return ModelDefinition(name: name, initialization: .blank, architecture: a, actions: .gameDefault, training: t)
+            return ModelDefinition(name: name, initialization: .blank, architecture: Self.revampDefaults(a), actions: .gameDefault, training: t)
         }
     }
 }

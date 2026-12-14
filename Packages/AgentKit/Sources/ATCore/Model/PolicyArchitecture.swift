@@ -1,5 +1,49 @@
 import Foundation
 
+/// The model's eyes: the vision encoder that turns a frame into features.
+public enum VisionEncoderKind: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Pixel2Play's EfficientNet stem, trained with the model.
+    case p2pStem
+    /// DINOv2 ViT-S/14 (facebook/dinov2-small, Apache 2.0), frozen.
+    case dinov2Small
+    /// DINOv2 ViT-B/14 (facebook/dinov2-base, Apache 2.0), frozen.
+    case dinov2Base
+    /// DINOv3 ViT-S/16 (timm/vit_small_patch16_dinov3.lvd1689m, DINOv3 License), frozen.
+    case dinov3Small
+
+    public var label: String {
+        switch self { case .p2pStem: "Pixel2Play stem" case .dinov2Small: "DINOv2 small" case .dinov2Base: "DINOv2 base" case .dinov3Small: "DINOv3 small" }
+    }
+    public var isViT: Bool { self != .p2pStem }
+    /// Hugging Face repository and the folder it is kept in under Pretrained/hub.
+    public var repository: String? {
+        switch self { case .p2pStem: nil case .dinov2Small: "facebook/dinov2-small" case .dinov2Base: "facebook/dinov2-base"
+        case .dinov3Small: "timm/vit_small_patch16_dinov3.lvd1689m" }
+    }
+    public var hubFolder: String? { repository.map { $0.replacingOccurrences(of: "/", with: "--") } }
+    public var patchSize: Int { self == .dinov2Small || self == .dinov2Base ? 14 : 16 }
+    public var width: Int { switch self { case .p2pStem: 112 case .dinov2Small, .dinov3Small: 384 case .dinov2Base: 768 } }
+    public var layers: Int { switch self { case .p2pStem: 0 case .dinov2Small, .dinov2Base, .dinov3Small: 12 } }
+    public var heads: Int { switch self { case .p2pStem: 0 case .dinov2Small, .dinov3Small: 6 case .dinov2Base: 12 } }
+    /// DINOv3: rotary positions, register tokens, no query/key/value bias.
+    public var isDINOv3: Bool { self == .dinov3Small }
+    public var registers: Int { isDINOv3 ? 4 : 0 }
+    /// Frame sizes this encoder takes (squares; multiples of the patch size).
+    public var frameSizes: [Int] { switch self { case .p2pStem: [192, 256] case .dinov3Small: [192, 224, 256] default: [168, 224, 280] } }
+    public var downloadBytes: Int64 { switch self { case .p2pStem: 0 case .dinov2Small: 88_249_960 case .dinov2Base: 346_345_912 case .dinov3Small: 86_362_376 } }
+    public var license: String { switch self { case .p2pStem: "MIT" case .dinov3Small: "DINOv3 License" default: "Apache 2.0" } }
+}
+
+/// How a model turns what it sees into input.
+public enum Hands: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Pixel2Play: one action per step, decoded slot by slot (keys, buttons, mouse bins).
+    case classic
+    /// Plans: each time the model looks it plans the next fraction of a second at the act rate,
+    /// held or not for every key and button, and continuous mouse movement.
+    case plans
+    public var label: String { self == .classic ? "Classic" : "Plans" }
+}
+
 /// How a model with several image tokens makes them from the vision features.
 public enum ImageTokenizerKind: String, Codable, CaseIterable, Hashable, Sendable {
     /// The feature grid cut into g × g regions, each flattened through one shared layer.
@@ -60,17 +104,46 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
     public var imageTokens: Int? = nil
     /// How several image tokens are made (nil = patches).
     public var imageTokenizer: ImageTokenizerKind? = nil
+    /// Classic one-action-per-step decoding or plans (nil = classic).
+    public var hands: Hands? = nil
+    /// The vision encoder (nil = Pixel2Play's EfficientNet stem). Pretrained ViTs run frozen: their
+    /// features are cached once per recording for training.
+    public var encoder: VisionEncoderKind? = nil
+    /// Plans: how often the model looks at a new frame (frames per second). A whole fraction of the
+    /// act rate (`stepRateHz`); nil = the act rate.
+    public var lookRateHz: Int? = nil
+    /// Plans: how far ahead each plan reaches, in seconds (nil = 0.25).
+    public var planSeconds: Double? = nil
 
     public init() {}
 
-    public var contextSteps: Int { max(2, Int((memorySeconds * Double(stepRateHz)).rounded())) }
+    /// Model steps in memory: memory seconds at the look rate (the act rate for classic hands).
+    public var contextSteps: Int { max(2, Int((memorySeconds * Double(lookRate)).rounded())) }
+    public var resolvedHands: Hands { hands ?? .classic }
+    public var usesPlans: Bool { resolvedHands == .plans }
+    /// How often the model runs: the look rate for plans (a whole fraction of the act rate), else the act rate.
+    public var lookRate: Int {
+        guard usesPlans else { return stepRateHz }
+        let want = max(1, min(stepRateHz, lookRateHz ?? stepRateHz))
+        return Self.lookRates(act: stepRateHz).last { $0 <= want } ?? stepRateHz
+    }
+    /// Act steps between two looks.
+    public var actStepsPerLook: Int { max(1, stepRateHz / lookRate) }
+    /// Act steps each plan covers (at least until the next look).
+    public var planSteps: Int { max(actStepsPerLook, Int(((planSeconds ?? 0.25) * Double(stepRateHz)).rounded())) }
+    /// Look rates that divide an act rate evenly, slowest first.
+    public static func lookRates(act: Int) -> [Int] { (1 ... max(1, act)).filter { act % $0 == 0 } }
     public var resolvedPastActions: PastActions { pastActions ?? .classic }
     public var imageTokenCount: Int { max(1, imageTokens ?? 1) }
     public var usesResampler: Bool { imageTokenCount > 1 }
     public var resolvedImageTokenizer: ImageTokenizerKind { imageTokenizer ?? .patches }
+    public var resolvedEncoder: VisionEncoderKind { encoder ?? .p2pStem }
+    public var usesViT: Bool { resolvedEncoder.isViT }
     /// Past-action tokens per step for a model with `slots` action slots.
     public func historyTokens(slots: Int) -> Int {
-        switch resolvedPastActions { case .classic: slots; case .summary: 1; case .off: 0 }
+        // Plans see past actions as one summary of what happened since the last look (or nothing).
+        if usesPlans { return resolvedPastActions == .off ? 0 : 1 }
+        switch resolvedPastActions { case .classic: return slots; case .summary: return 1; case .off: return 0 }
     }
     /// Image-type tokens per step after the text token and the first image token (the layout's
     /// "thinking" count): more image tokens, thinking tokens and camera-view tokens.
@@ -94,7 +167,8 @@ public struct PolicyArchitecture: Codable, Hashable, Sendable {
         let several = resolvedImageTokenizer == .attention
             ? 112 * d + cells * d + imageTokenCount * d + 4 * d * d + 4 * d * d
             : 112 * r * r * d + imageTokenCount * d
-        let stem = 850_000 + 2 * d + (usesResampler ? several : 112 * cells * d)
+        let stem = usesViT ? 2 * resolvedEncoder.width * d + imageTokenCount * d + 2 * d
+            : 850_000 + 2 * d + (usesResampler ? several : 112 * cells * d)
         let tables = (actions.keyClasses + actions.pointerClasses + actions.xClasses + actions.yClasses) * d * 2
         let tokens = d * (4 + thinkingTokens + actions.slotCount) + 768 * d + d * d + (actions.slotCount + 1) * d
         let viewTokens = (views?.mode == .tokens ? extraViews : []).reduce(0) { $0 + 112 * ($1.size / 16) * ($1.size / 16) * d + 4 * d }

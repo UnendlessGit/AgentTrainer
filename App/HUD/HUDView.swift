@@ -1,5 +1,6 @@
 import ATCapture
 import ATCore
+import ATRuntime
 import SwiftUI
 
 /// The overlay shown while recording (your input) and while running (the model's output).
@@ -72,6 +73,7 @@ struct HUDView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if isRun, model.options.vision || model.options.inside.enabled { visionRow }
+            if isRun, model.options.plan, let plan = model.plan { PianoRoll(plan: plan, scale: s) }
             HStack(alignment: .bottom, spacing: 16 * s) {
                 if isRun, model.options.vision, !model.views.isEmpty { ViewThumbs(views: model.views, scale: s) }
                 if model.options.keyboard {
@@ -355,5 +357,48 @@ struct TrimBadge: View {
         .padding(.horizontal, 10 * s).padding(.vertical, 5 * s)
         .background(Theme.warning.opacity(0.14), in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.warning.opacity(0.4)))
+    }
+}
+
+/// Plan models: what the model is about to do. One row per likely key or button over the plan's act
+/// steps (filled where it will be held, faint where it was possible), the steps played before the
+/// next look marked off from the lookahead, and the planned mouse movement as a line.
+struct PianoRoll: View {
+    let plan: PlanPreview
+    let scale: CGFloat
+    var body: some View {
+        let s = scale, cell = 9 * s, steps = plan.rows.first?.held.count ?? plan.mouse.count
+        VStack(alignment: .leading, spacing: 3 * s) {
+            Text("NEXT \(String(format: "%.2f", Double(steps) / Double(max(plan.rate, 1)))) S").font(.system(size: 9 * s, weight: .semibold)).tracking(1).foregroundStyle(Theme.muted)
+            ForEach(Array(plan.rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 4 * s) {
+                    Text(row.label).font(.system(size: 9.5 * s, weight: .medium, design: .monospaced)).foregroundStyle(Theme.text2)
+                        .frame(width: 44 * s, alignment: .trailing).lineLimit(1)
+                    HStack(spacing: 1.5 * s) {
+                        ForEach(0 ..< row.held.count, id: \.self) { h in
+                            RoundedRectangle(cornerRadius: 2 * s, style: .continuous)
+                                .fill(row.held[h] ? Theme.ai.opacity(h < plan.played ? 1 : 0.55) : Color.white.opacity(Double(row.probability[h]) * 0.35))
+                                .frame(width: cell, height: cell)
+                        }
+                    }
+                }
+            }
+            if plan.mouse.contains(where: { $0.dx != 0 || $0.dy != 0 }) {
+                Canvas { ctx, size in
+                    let peak = max(1, plan.mouse.map { max(abs($0.dx), abs($0.dy)) }.max() ?? 1)
+                    var path = Path()
+                    for (i, v) in plan.mouse.enumerated() {
+                        let x = size.width * CGFloat(i) / CGFloat(max(1, plan.mouse.count - 1))
+                        let y = size.height / 2 - CGFloat(v.dx / peak) * size.height / 2
+                        if i == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
+                    }
+                    ctx.stroke(path, with: .color(Theme.ai), lineWidth: 1.5 * s)
+                }
+                .frame(width: CGFloat(steps) * (cell + 1.5 * s), height: 18 * s)
+                .padding(.leading, 48 * s)
+            }
+        }
+        .padding(8 * s)
+        .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8 * s, style: .continuous))
     }
 }

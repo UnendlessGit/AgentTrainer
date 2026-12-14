@@ -210,6 +210,8 @@ final class RunController {
                 rt.rl = c
             }
             rt.onVision = { [weak self] img in DispatchQueue.main.async { MainActor.assumeIsolated { self?.visionImage = img } } }
+            hud.model.plan = nil
+            rt.onPlan = { [weak self] p in DispatchQueue.main.async { MainActor.assumeIsolated { self?.hud.model.plan = p } } }
             viewImages = [:]
             rt.onViews = { [weak self] imgs in DispatchQueue.main.async { MainActor.assumeIsolated { self?.viewImages = imgs } } }
             runningModelURL = entry.url

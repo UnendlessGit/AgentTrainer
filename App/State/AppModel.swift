@@ -1,4 +1,5 @@
 import ATCore
+import ATModel
 import Foundation
 import Observation
 
@@ -68,6 +69,7 @@ final class AppModel {
         let s = AppSettings()
         settings = s
         try? s.paths.ensureExists()
+        PolicyModel.pretrainedRoot = s.paths.pretrainedRoot
         library = LibraryStore(root: s.paths.libraryRoot)
         models = ModelStore(root: s.paths.modelsRoot)
         downloads = DownloadCenter(paths: s.paths)
@@ -128,6 +130,7 @@ final class AppModel {
     func applyStorageRoots() {
         let p = settings.paths
         try? p.ensureExists()
+        PolicyModel.pretrainedRoot = p.pretrainedRoot
         library.setRoot(p.libraryRoot)
         library.stripOldMarks()
         models.setRoot(p.modelsRoot)

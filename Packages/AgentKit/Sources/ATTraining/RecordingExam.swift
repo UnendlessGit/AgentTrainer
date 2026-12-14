@@ -54,11 +54,22 @@ public enum RecordingExam {
         var set = TrainingDataset(recordings: recs, length: length, frameSize: a.frameSize, slots: def.actions.slotCount,
                                   absoluteCursor: def.actions.mouseMode == .absolute)
         set.views = a.extraViews
+        if a.usesPlans { set.actPerLook = a.actStepsPerLook; set.planSteps = a.planSteps; set.space = def.actions }
         let freq = Validator.labelFrequencies(frequencyTimelines(frequencyRecordings, def: def), space: def.actions)
         let validator = Validator(dataset: set, space: def.actions, frequencies: freq, maxClips: max(1, settings.maxClips))
+        let planValidator = a.usesPlans ? PlanValidator(dataset: set, space: def.actions, maxClips: max(1, settings.maxClips)) : nil
         log("Scoring \(validator.clips.count) clips of \(Int(a.memorySeconds)) s")
         let dim = a.textEmbeddingDim
-        let metrics = validator.run(
+        let embedOne: (ClipData) -> (MLXArray, MLXArray) = { c in
+            let present = MLXArray(c.text.map { $0 >= 0 && table != nil }, [1, length])
+            guard let table else { return (MLXArray.zeros([1, length, dim]), present) }
+            let rows = MLXArray(c.text.map { $0 >= 0 ? $0 : Int32(table.dim(0) - 1) })
+            return (table.take(rows, axis: 0).reshaped(1, length, dim), present)
+        }
+        let stepNumber = ModelPackage.checkpointState(modelURL, name: ckpt)?.step ?? def.trainedSteps
+        let metrics = planValidator.map { v in
+            v.run(model: model, embed: embedOne, views: { c in [c].viewInputs(a.extraViews, length: length).map { $0.inputs(from: $0.arrays) } }, step: stepNumber)
+        } ?? validator.run(
             model: model,
             embed: { c in
                 let present = MLXArray(c.text.map { $0 >= 0 && table != nil }, [1, length])

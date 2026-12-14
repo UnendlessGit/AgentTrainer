@@ -123,6 +123,15 @@ public final class PolicyModel: Module {
     /// Training-only extra goal: predict the previous action from the a_out state (inverse dynamics).
     /// Only built when training uses it; Run and RL never create it (saved weights are ignored).
     @ModuleInfo(key: "aux_idm") public var auxPrevious: AuxActionHead?
+    // Plans (hands = plans): the plan head, and past actions as one summary token per look.
+    @ModuleInfo(key: "plan_head") public var planHead: PlanHead?
+    /// Pretrained ViT eyes (nil: the EfficientNet stem in `vision`). Their encoder is frozen and
+    /// never saved with checkpoints; it comes from the Pretrained folder (`loadEyes`).
+    @ModuleInfo(key: "eyes") public var eyes: ViTEyes?
+    /// Where pretrained encoders are found (set by the app and the training engine).
+    nonisolated(unsafe) public static var pretrainedRoot = AppPaths.standard.pretrainedRoot
+    @ModuleInfo(key: "plan_history") public var planHistory: Linear?
+    @ParameterInfo(key: "plan_unknown") var planUnknown: MLXArray?
 
     /// Recompute activations in backward (needed to fit 10 s clips in memory).
     public var gradientCheckpointing = false
@@ -153,6 +162,14 @@ public final class PolicyModel: Module {
         _vision.wrappedValue = ConvTokenizer(frameSize: a.frameSize, width: d, stochasticDepth: Float(a.stochasticDepth), tokens: a.imageTokenCount,
                                              kind: a.resolvedImageTokenizer)
         if auxiliary { _auxPrevious.wrappedValue = AuxActionHead(width: d, actions: actions) }
+        if a.usesViT { _eyes.wrappedValue = ViTEyes(kind: a.resolvedEncoder, frameSize: a.frameSize, tokens: a.imageTokenCount, width: d) }
+        if a.usesPlans {
+            _planHead.wrappedValue = PlanHead(width: d, steps: a.planSteps, outputs: actions.planWidth, held: actions.planHeldCount)
+            if a.historyTokens(slots: actions.slotCount) > 0 {
+                _planHistory.wrappedValue = Linear(actions.planWidth, d)
+                _planUnknown.wrappedValue = MLXArray.zeros([1, d])
+            }
+        }
         _backbone.wrappedValue = (0 ..< a.layers).map { _ in
             TransformerLayer(width: d, heads: a.heads, kvHeads: a.resolvedKVHeads, dropout: dropout, sinks: 0)
         }
@@ -164,7 +181,8 @@ public final class PolicyModel: Module {
         _actionOut.wrappedValue = MLXRandom.normal([1, d]) * 0.05
         _actionPos.wrappedValue = MLXRandom.normal([actions.slotCount, d]) * 0.05
         _actionUnknown.wrappedValue = MLXArray.zeros([actions.slotCount, d])
-        _decoder.wrappedValue = ActionDecoder(width: d, layers: a.decoderLayers, heads: a.decoderHeads,
+        // Plan models don't decode slot by slot: their classic decoder is left empty.
+        _decoder.wrappedValue = ActionDecoder(width: d, layers: a.usesPlans ? 0 : a.decoderLayers, heads: a.decoderHeads,
                                               sinks: a.decoderSinks, slots: actions.slotCount, dropout: dropout, memory: a.usesDecoderMemory)
         if a.screenText {
             _screenItemProj.wrappedValue = Linear(a.textEmbeddingDim + 5, d)
@@ -221,6 +239,7 @@ public final class PolicyModel: Module {
     /// frames are that many clips of equal length; gradient frames are spread evenly over them.
     func imageTokens(_ frames: MLXArray, groups: Int = 1) -> MLXArray {
         let n = frames.dim(0)
+        if let eyes { return eyes.tokens(fromFeatures: eyes.features(frames)) + imgPos }
         guard training, visionGradientFrames > 0, n > visionGradientFrames else {
             return vision.tokens(flat: stemChunked(normalize(frames)).reshaped(n, -1)) + imgPos
         }
@@ -470,6 +489,43 @@ public final class PolicyModel: Module {
                  imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> (logits: PolicyLogits, aOut: MLXArray) {
         let B = frames.dim(0), T = frames.dim(1), D = width, S = actions.slotCount
         let lang = languageTokens(language, leading: [B, T])
+        let actEmb = actionEmbeddings(actionsIn)
+        let aOutStates = encodeSteps(frames: frames, text: text, textPresent: textPresent, thinkingExtra: thinkingExtra, lang: lang,
+                                     pastTokens: historyTokens(actEmb, keep: historyKeep), imageTokens: precomputed, observations: observations, views: views)
+        let h = decoder.run(aOut: aOutStates.reshaped(B * T, D), inputs: actEmb.reshaped(B * T, S, D),
+                            memory: lang?.memory.reshaped(B * T, -1, D), memoryMask: lang?.mask.reshaped(B * T, -1))
+        let out = h[0..., 0 ..< S, 0...].reshaped(B, T, S, D)
+        return (logits(fromDecoder: out), aOutStates)
+    }
+
+    /// Plans: the teacher-forced forward pass for a plan model. `history`: `[B, T, planWidth]`, what
+    /// happened since the previous look (ignored when past actions are off). Returns the plan
+    /// outputs `[B, T, planSteps, planWidth]` (held logits, then the mouse before tanh) and a_out.
+    public func planForward(frames: MLXArray, history: MLXArray?, text: MLXArray, textPresent: MLXArray, historyKeep: MLXArray? = nil,
+                            imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> (plan: MLXArray, aOut: MLXArray) {
+        let aOutStates = encodeSteps(frames: frames, text: text, textPresent: textPresent, thinkingExtra: nil, lang: nil,
+                                     pastTokens: planHistoryTokens(history, keep: historyKeep), imageTokens: precomputed, observations: observations, views: views)
+        return (planHead!(aOutStates), aOutStates)
+    }
+
+    /// Plans: the summary token of what happened since the last look (`[L..., planWidth]` →
+    /// `[L..., 1, D]`), the "unknown" token where `keep` is false; nil when past actions are off.
+    public func planHistoryTokens(_ h: MLXArray?, keep: MLXArray?) -> MLXArray? {
+        guard let proj = planHistory, let unknown = planUnknown, let h else { return nil }
+        var tok = proj(h.asType(computeDType)).expandedDimensions(axis: -2)
+        if let keep {
+            let lead = Array(h.shape.dropLast())
+            tok = which(keep.reshaped(lead + [1, 1]), tok, broadcast(unknown.asType(tok.dtype), to: tok.shape))
+        }
+        return tok
+    }
+
+    /// Text, image(s), thinking (+ views), a_out and past-action tokens for every step → the
+    /// backbone → the a_out states `[B, T, D]`.
+    func encodeSteps(frames: MLXArray, text: MLXArray, textPresent: MLXArray, thinkingExtra: MLXArray?,
+                     lang: (summary: MLXArray?, memory: MLXArray, mask: MLXArray)?, pastTokens: MLXArray?,
+                     imageTokens precomputed: MLXArray?, observations: ObservationInputs?, views: ViewInputs?) -> MLXArray {
+        let B = frames.dim(0), T = frames.dim(1), D = width
         var extras = [MLXArray]()
         if let t = thinkingExtra { extras.append(t) }
         if let s = lang?.summary { extras.append(s) }
@@ -487,9 +543,8 @@ public final class PolicyModel: Module {
         // Extra camera views sit right after the thinking tokens (image-type tokens).
         if let v = clipViewTokens(views, batch: B, steps: T) { think = concatenated([think, v.asType(think.dtype)], axis: 2) }
         let aOut = broadcast(actionOut.expandedDimensions(axes: [0, 1]), to: [B, T, 1, D])
-        let actEmb = actionEmbeddings(actionsIn)
         var parts = [txt, img.asType(txt.dtype), think, aOut]
-        if let act = historyTokens(actEmb, keep: historyKeep) { parts.append(act) }
+        if let act = pastTokens { parts.append(act.asType(txt.dtype)) }
         var x = concatenated(parts, axis: 2).reshaped(B, T * layout.tokensPerStep, D)
         if recordsDebug { debugTrace["seq_in"] = x }
         if gradientCheckpointing && training && layerCheckpoints.count != backbone.count {
@@ -508,10 +563,7 @@ public final class PolicyModel: Module {
         if recordsDebug { debugTrace["seq_out"] = x }
         let aOutStates = x.reshaped(B, T, layout.tokensPerStep, D)[0..., 0..., layout.aOutIndex, 0...]
         if recordsDebug { lastAOutStates = aOutStates }
-        let h = decoder.run(aOut: aOutStates.reshaped(B * T, D), inputs: actEmb.reshaped(B * T, S, D),
-                            memory: lang?.memory.reshaped(B * T, -1, D), memoryMask: lang?.mask.reshaped(B * T, -1))
-        let out = h[0..., 0 ..< S, 0...].reshaped(B, T, S, D)
-        return (logits(fromDecoder: out), aOutStates)
+        return aOutStates
     }
 }
 
@@ -547,4 +599,47 @@ public final class AuxActionHead: Module {
 
     /// `[..., D]` → logits `[..., keyClasses + pointerClasses + xClasses + yClasses]`.
     public func callAsFunction(_ x: MLXArray) -> MLXArray { out(silu(hidden(x))) }
+}
+
+/// Plans: the next `steps` act steps from an a_out state. Each step shares the same small MLP, told
+/// which step it is by a learned offset; out come held logits for every key and pointer event, then
+/// the mouse (x, y) before tanh.
+public final class PlanHead: Module {
+    @ModuleInfo var hidden: Linear
+    @ParameterInfo(key: "step_pos") var stepPos: MLXArray
+    @ModuleInfo var out: Linear
+    public let steps: Int, outputs: Int
+
+    init(width: Int, steps: Int, outputs: Int, held: Int) {
+        self.steps = steps; self.outputs = outputs
+        _hidden.wrappedValue = Linear(width, 2 * width)
+        _stepPos.wrappedValue = MLXRandom.normal([steps, 2 * width]) * 0.02
+        let o = Linear(2 * width, outputs)
+        // Most keys are up most of the time: start every key and button at ~2% held, the mouse still.
+        let bias = (0 ..< outputs).map { $0 < held ? Float(-4) : 0 }
+        o.update(parameters: ModuleParameters.unflattened(["bias": MLXArray(bias)]))
+        _out.wrappedValue = o
+    }
+
+    /// `[..., D]` → `[..., steps, outputs]`.
+    public func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let h = hidden(x).expandedDimensions(axis: -2) + stepPos.asType(x.dtype)
+        return out(silu(h))
+    }
+}
+
+extension PolicyModel {
+    /// Image tokens `[N, K, D]` from cached ViT features `[N, 17, D_enc]` (training from the cache).
+    public func featureTokens(_ f: MLXArray) -> MLXArray { eyes!.tokens(fromFeatures: f.asType(computeDType)) + imgPos }
+
+    /// Loads the pretrained encoder of ViT eyes (no-op otherwise).
+    public func loadEyes(pretrainedRoot root: URL = PolicyModel.pretrainedRoot) throws {
+        guard let eyes, let folder = eyes.kind.hubFolder else { return }
+        let url = root.appendingPathComponent("hub").appendingPathComponent(folder).appendingPathComponent("model.safetensors")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw WeightIOError.mismatch("\(eyes.kind.label) isn't downloaded (Settings › Downloads)")
+        }
+        try eyes.loadPretrained(url)
+        eyes.encoder.freeze()
+    }
 }

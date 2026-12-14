@@ -59,6 +59,9 @@ public struct ValidationMetrics: Codable, Hashable, Sendable {
     /// predicted path is compared with yours (1 = as smooth as you, above 1 = jerkier).
     public var mouseErrorPointsPerSecond: Double?
     public var mouseJerkRatio: Double?
+    /// Scored as a plan model (nll = keys, pointer events, mouse x, mouse y of the plan loss; no
+    /// perplexity or chance baseline).
+    public var plan: Bool?
     public init(step: Int, nll: [Double], perplexity: Double, rce: [Double], keyF1: Double, clickF1: Double, mouseDirectionAccuracy: Double,
                 mouseCorrelation: Double, visualReliance: Double, languageReliance: Double?, historyReliance: Double? = nil, clips: Int) {
         self.step = step; self.nll = nll; self.perplexity = perplexity; self.rce = rce; self.keyF1 = keyF1; self.clickF1 = clickF1

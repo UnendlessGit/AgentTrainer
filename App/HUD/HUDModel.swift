@@ -29,6 +29,8 @@ final class HUDModel {
     var views: [ViewThumb] = []
     /// The model's inside view (nil = off or nothing yet).
     var inside: InsideState?
+    /// Plan models: the newest plan (piano roll).
+    var plan: PlanPreview?
     /// The model's mind map (for the live dot).
     var mindMap: MindMap?
     /// Decisions per second (memory strip times).

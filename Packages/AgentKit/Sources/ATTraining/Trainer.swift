@@ -95,6 +95,12 @@ public final class Trainer: @unchecked Sendable {
         }
         // Extra camera views: training sometimes leaves one out of a clip (a view can drop in Run).
         trainSet.views = a.extraViews; valSet.views = a.extraViews
+        // Plan models: recordings at the act rate, one frame per look, plans as targets.
+        let plans = a.usesPlans
+        if plans {
+            for d in [trainSet, valSet] { d.actPerLook = a.actStepsPerLook; d.planSteps = a.planSteps; d.space = def.actions }
+            log("Plans: looks \(a.lookRate)×/s, acts \(a.stepRateHz)×/s, each plan \(a.planSteps) act steps")
+        }
         trainSet.viewDropout = a.extraViews.isEmpty ? 0 : 0.15
         if !a.extraViews.isEmpty {
             let have = trainRecs.map { r in a.extraViews.filter { r.views[$0.id] != nil }.count }
@@ -115,7 +121,9 @@ public final class Trainer: @unchecked Sendable {
         // Model: fp32 master weights for the optimizer, a compute copy (bf16) for forward/backward.
         emit(.phase(.preparing, "Loading weights"))
         let rl = def.reinforcement != nil
+        PolicyModel.pretrainedRoot = request.pretrainedRoot
         let master = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl, auxiliary: hp.inverseDynamicsWeight > 0)
+        if master.eyes != nil { try master.loadEyes() }   // a checkpoint below reloads them too
         let computeType: DType = hp.bf16 ? .bfloat16 : .float32
         let opt = FusedAdamW(learningRate: Float(hp.learningRate), betas: (Float(hp.beta1), Float(hp.beta2)), eps: 1e-8,
                              weightDecay: Float(hp.weightDecay), computeType: computeType)
@@ -165,6 +173,18 @@ public final class Trainer: @unchecked Sendable {
         // Recordings have no environment inputs or rewards: leave the reinforcement parts as they are.
         if rl { compute.freezeReinforcementParts(); master.freezeReinforcementParts() }
         compute.visionGradientFrames = min(32, length)
+        // Frozen pretrained eyes: never trained (neither copy), and every recording encoded once into the cache.
+        let cachedEyes = a.usesViT
+        var featureShape = (tokens: 0, width: 0)
+        if cachedEyes, let eyes = master.eyes {
+            master.eyes?.freezeEncoder(); compute.eyes?.freezeEncoder()
+            emit(.phase(.preparing, "Encoding recordings with \(eyes.kind.label)"))
+            for r in trainRecs + valRecs {
+                r.featureURL = try FeatureCache.ensure(proxy: r.proxyURL, recordingID: r.meta.id, name: r.meta.name, eyes: eyes, cacheRoot: request.cacheRoot, log: log)
+            }
+            featureShape = (ViTEyes.cachedTokens, eyes.kind.width)
+            trainSet.features = featureShape; valSet.features = featureShape
+        }
         eval(master, compute)
 
         // Run captures the pointer the way these recordings did.
@@ -178,9 +198,12 @@ public final class Trainer: @unchecked Sendable {
             try ModelPackage.write(def, to: request.modelURL)
         }
 
-        let validator = valRecs.isEmpty ? nil : Validator(dataset: valSet, space: def.actions,
+        let planValidator = valRecs.isEmpty || !plans ? nil : PlanValidator(dataset: valSet, space: def.actions)
+        let validator = valRecs.isEmpty || plans ? nil : Validator(dataset: valSet, space: def.actions,
                                                           frequencies: Validator.labelFrequencies(trainRecs, space: def.actions))
-        let augmenter = Augmenter(hp.augmentations, strength: hp.augmentationStrength)
+        // Plan models with an absolute pointer: their targets don't move with the picture, so no spatial augmentation.
+        let augmenter = Augmenter(plans && def.actions.mouseMode == .absolute ? hp.augmentations.filter { $0 != .spatial && $0 != .translation } : hp.augmentations,
+                                  strength: hp.augmentationStrength)
         let space = def.actions
         let embedDim = a.textEmbeddingDim
 
@@ -222,6 +245,15 @@ public final class Trainer: @unchecked Sendable {
         let viewIDs = a.extraViews.map(\.id)
         let idmWeight = Float(hp.inverseDynamicsWeight), pastOff = a.resolvedPastActions == .off
         let vgPlain = valueAndGrad(model: compute) { (m: PolicyModel, b: [MLXArray]) -> [MLXArray] in
+            // Frozen pretrained eyes: b[0] holds cached features [B, T, tokens, width]; the adapter makes the image tokens.
+            let (frames, img) = Self.framesOrTokens(m, b[0], cached: cachedEyes)
+            if plans {
+                // inputs: frames, targets, mask, text, present, keep, history, [view frames, presence]×views
+                let views = viewIDs.isEmpty ? nil : ViewInputsArrays(ids: viewIDs, arrays: []).inputs(from: Array(b[7...]))
+                let out = m.planForward(frames: frames, history: b[6], text: b[3], textPresent: b[4], historyKeep: b[5], imageTokens: img, views: views).plan
+                let p = PlanLoss.compute(out, targets: b[1], mask: b[2], space: space)
+                return [p.total] + p.perHead
+            }
             var lang: LanguageInputs?
             if hasLanguage {
                 lang = LanguageInputs(screenEmbeddings: b[6].size > 0 ? b[6] : nil, screenBoxes: b[7].size > 0 ? b[7] : nil,
@@ -229,7 +261,7 @@ public final class Trainer: @unchecked Sendable {
             }
             let v0 = hasLanguage ? 10 : 6
             let views = viewIDs.isEmpty ? nil : ViewInputsArrays(ids: viewIDs, arrays: []).inputs(from: Array(b[v0...]))
-            let (logits, aOut) = m.forward(frames: b[0], actionsIn: b[1], text: b[3], textPresent: b[4], historyKeep: b[5], language: lang, views: views)
+            let (logits, aOut) = m.forward(frames: frames, actionsIn: b[1], text: b[3], textPresent: b[4], historyKeep: b[5], language: lang, imageTokens: img, views: views)
             let p = PolicyLoss.compute(logits, actions: b[1], mask: b[2], space: space, zWeight: Float(hp.zLossWeight))
             guard let head = m.auxPrevious, idmWeight > 0 else { return [p.total] + p.perHead }
             // Extra goal: the action just taken, from what the frames show (where it was hidden).
@@ -269,7 +301,7 @@ public final class Trainer: @unchecked Sendable {
         let bestDir = request.modelURL.appendingPathComponent(ModelPackage.checkpoints).appendingPathComponent(Self.bestName)
         if resuming, let st = Self.state(of: bestDir), let v = st.validationLoss {
             bestValidation = v; bestStep = st.step
-        } else if !resuming && validator == nil {
+        } else if !resuming && validator == nil && planValidator == nil {
             // a new run without held-out recordings never writes a "best": don't leave an old one in use
             try? FileManager.default.removeItem(at: bestDir)
         }
@@ -298,12 +330,45 @@ public final class Trainer: @unchecked Sendable {
                 for _ in 0 ..< batch { clips.append(try loader.next()) }
                 mark("1 wait for data")
                 let S = a.frameSize, T = length
+                if plans {
+                    let H = a.planSteps, A = space.planWidth
+                    let frames = cachedEyes ? MLXArray(clips.reduce(Data()) { $0 + $1.features }, [clips.count, T, featureShape.tokens, featureShape.width], dtype: .float16)
+                        : stacked(clips.map { augmenter.augment(MLXArray($0.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType).0 })
+                    let (text, present) = textArrays(clips, dropout: true)
+                    let keep = MLXArray(clips.flatMap { _ in Self.historyKeepMask(length: T, dropout: hp.historyDropout) }, [clips.count, T])
+                    var inputs = [frames, MLXArray(clips.flatMap(\.planTargets), [clips.count, T, H, A]), MLXArray(clips.flatMap(\.planMask), [clips.count, T, H]),
+                                  text, present, keep, MLXArray(clips.flatMap(\.planHistory), [clips.count, T, A])]
+                    if let v = clips.viewInputs(a.extraViews, length: T) { inputs += v.arrays }
+                    let (values, grads) = vg(compute, inputs)
+                    try mlxErrors.check()
+                    if accumulation == 1 {
+                        accumulated = grads
+                    } else {
+                        let g32 = grads.mapValues { $0.asType(.float32) }
+                        accumulated = accumulated.map { acc in ModuleParameters.unflattened(zip(acc.flattened(), g32.flattened()).map { ($0.0.0, $0.0.1 + $0.1.1) }) } ?? g32
+                    }
+                    if accumulation > 1 {
+                        eval(values, accumulated!)
+                        try mlxErrors.check()
+                        for (i, v) in values.enumerated() { losses[i] += Double(v.item(Float.self)) / Double(accumulation) }
+                    } else {
+                        pendingValues = values
+                    }
+                    continue
+                }
                 var classes: [Int32] = []
-                let frames = stacked(clips.map { c -> MLXArray in
-                    let (f, geometry) = augmenter.augment(MLXArray(c.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType)
-                    classes += geometry.map { Self.warpPointer(c.classes, $0, space: space) } ?? c.classes
-                    return f
-                })
+                let frames: MLXArray
+                if cachedEyes {
+                    // cached features: no picture augmentation (the encoder's features are fixed)
+                    frames = MLXArray(clips.reduce(Data()) { $0 + $1.features }, [clips.count, T, featureShape.tokens, featureShape.width], dtype: .float16)
+                    classes = clips.flatMap(\.classes)
+                } else {
+                    frames = stacked(clips.map { c -> MLXArray in
+                        let (f, geometry) = augmenter.augment(MLXArray(c.frames, [T, S, S, 3], dtype: .uint8), dtype: computeType)
+                        classes += geometry.map { Self.warpPointer(c.classes, $0, space: space) } ?? c.classes
+                        return f
+                    })
+                }
                 let acts = MLXArray(classes, [clips.count, T, space.slotCount])
                 // Learning focus: per-step weights where set (0 where a step doesn't count), else the mask.
                 let mask = hp.weightsSteps ? MLXArray(clips.flatMap(\.weights), [clips.count, T]) : MLXArray(clips.flatMap(\.mask), [clips.count, T])
@@ -316,12 +381,12 @@ public final class Trainer: @unchecked Sendable {
                 }
                 if let v = clips.viewInputs(a.extraViews, length: T) { inputs += v.arrays }
                 if profile { eval(inputs); mark("2 upload + augment") }
-                if profile && profSteps == 3 {
+                if profile && profSteps == 3 && !cachedEyes {
                     let f = inputs[0]
                     tp = Date(); eval(compute.profileStem(f)); mark("x stem forward, all frames")
                     tp = Date(); eval(compute(frames: f, actionsIn: inputs[1], text: inputs[3], textPresent: inputs[4], historyKeep: inputs[5]).keys); mark("x full forward only")
                 }
-                if ProcessInfo.processInfo.environment["AT_LEGACY_CHECK"] != nil, step == startStep {
+                if ProcessInfo.processInfo.environment["AT_LEGACY_CHECK"] != nil, step == startStep, !cachedEyes {
                     // New training path vs the original one on the same batch and random state.
                     MLXRandom.seed(7); let (v1, g1) = vg(compute, inputs); eval(v1, g1)
                     PolicyModel.useLegacyPaths(true)
@@ -452,9 +517,13 @@ public final class Trainer: @unchecked Sendable {
                 Self.append(logHandle, TrainingLogLine(progress: p))
             }
 
-            if let v = validator, step % hp.validateEverySteps == 0 || step == hp.totalSteps {
+            if validator != nil || planValidator != nil, step % hp.validateEverySteps == 0 || step == hp.totalSteps {
                 emit(.phase(.validating, "Validating"))
-                if let m = v.run(model: compute, embed: { c in textArrays([c], dropout: false) }, language: { c in languageInputs([c]) }, views: { c in [c].viewInputs(a.extraViews, length: length).map { $0.inputs(from: $0.arrays) } }, step: baseSteps + step) {
+                let embedOne: (ClipData) -> (MLXArray, MLXArray) = { c in textArrays([c], dropout: false) }
+                let viewsOne: (ClipData) -> ViewInputs? = { c in [c].viewInputs(a.extraViews, length: length).map { $0.inputs(from: $0.arrays) } }
+                let metrics = planValidator?.run(model: compute, embed: embedOne, views: viewsOne, step: baseSteps + step)
+                    ?? validator?.run(model: compute, embed: embedOne, language: { c in languageInputs([c]) }, views: viewsOne, step: baseSteps + step)
+                if let m = metrics {
                     emit(.validation(m))
                     Self.append(logHandle, TrainingLogLine(validation: m))
                     let total = Self.selectionLoss(m, space: space)
@@ -518,7 +587,18 @@ public final class Trainer: @unchecked Sendable {
     /// the past actions are hidden. With past actions visible a model that copies itself scores
     /// well while playing badly (the classic failure: it never learned to react to the screen);
     /// half the weight on the history-hidden loss favours models that decide from what they see.
+    /// Frames for a forward pass, and image tokens when `x` holds cached features `[B, T, tokens, width]`
+    /// (the frames are then a placeholder that only carries B and T).
+    static func framesOrTokens(_ m: PolicyModel, _ x: MLXArray, cached: Bool) -> (MLXArray, MLXArray?) {
+        guard cached else { return (x, nil) }
+        let B = x.dim(0), T = x.dim(1)
+        let tokens = m.featureTokens(x.reshaped(B * T, x.dim(2), x.dim(3))).reshaped(B, T, m.architecture.imageTokenCount, m.width)
+        return (MLXArray.zeros([B, T, 1, 1, 3], dtype: .uint8), tokens)
+    }
+
     static func selectionLoss(_ m: ValidationMetrics, space: ActionSpaceConfig) -> Double {
+        // plan models: their own loss (no per-class heads)
+        if m.plan == true, let loss = m.loss { return loss + 0.5 * (m.historyReliance ?? 0) }
         let classes = [space.keyClasses, space.pointerClasses, space.xClasses, space.yClasses]
         let total = m.nll.enumerated().map { $0.element * ActionSpaceConfig.lossScale(classes: classes[$0.offset]) }.reduce(0, +)
         return total + 0.5 * (m.historyReliance ?? 0)

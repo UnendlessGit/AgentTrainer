@@ -230,3 +230,66 @@ public struct TimestepAction: Hashable, Sendable, Codable {
     public var absY: Double = 0.5
     public init() {}
 }
+
+// MARK: Plans (held-state actions)
+
+extension ActionSpaceConfig {
+    /// Values per act step in a plan: held (1) or not (0) for every key and pointer event, then the
+    /// mouse (x, y), each in -1...1.
+    public var planWidth: Int { keys.count + pointerEvents.count + 2 }
+    public var planHeldCount: Int { keys.count + pointerEvents.count }
+
+    /// Relative movement (model units per act step) ↔ -1...1: a signed log scale, so small and large
+    /// movements both matter (±500 units reach ±1).
+    public static func mouseToUnit(_ d: Double) -> Double { asinh(d / 8) / asinh(62.5) }
+    public static func mouseFromUnit(_ m: Double) -> Double { 8 * sinh(max(-1, min(1, m)) * asinh(62.5)) }
+
+    /// One act step as a plan row.
+    public func planRow(_ a: TimestepAction) -> [Float] {
+        var row = [Float](repeating: 0, count: planWidth)
+        let kIdx = keyIndex, pIdx = pointerIndex
+        for k in a.keys { if let i = kIdx[k] { row[i - 1] = 1 } }
+        for p in a.pointer { if let i = pIdx[p] { row[keys.count + i - 1] = 1 } }
+        guard movesMouse else { return row }
+        switch mouseMode {
+        case .relative:
+            row[planWidth - 2] = Float(Self.mouseToUnit(a.dx * mouseUnitScale))
+            row[planWidth - 1] = Float(Self.mouseToUnit(a.dy * mouseUnitScale))
+        case .absolute:
+            row[planWidth - 2] = Float(max(0, min(1, a.absX)) * 2 - 1)
+            row[planWidth - 1] = Float(max(0, min(1, a.absY)) * 2 - 1)
+        }
+        return row
+    }
+
+    /// An executable action from a plan row: `held` per key / pointer event, mouse in -1...1.
+    public func planAction(held: [Bool], mouseX: Double, mouseY: Double) -> TimestepAction {
+        var a = TimestepAction()
+        for (i, k) in keys.enumerated() where i < held.count && held[i] { a.keys.insert(k) }
+        for (i, p) in pointerEvents.enumerated() where keys.count + i < held.count && held[keys.count + i] { a.pointer.insert(p) }
+        guard movesMouse else { return a }
+        switch mouseMode {
+        case .relative:
+            a.dx = Self.mouseFromUnit(mouseX) / mouseUnitScale
+            a.dy = Self.mouseFromUnit(mouseY) / mouseUnitScale
+        case .absolute:
+            a.absX = (max(-1, min(1, mouseX)) + 1) / 2
+            a.absY = (max(-1, min(1, mouseY)) + 1) / 2
+        }
+        return a
+    }
+
+    /// What happened over several act steps, as one row: keys and buttons held at the end or pressed
+    /// at any point, relative movement added up (absolute: where the pointer ended).
+    public func planSummary(_ rows: ArraySlice<[Float]>) -> [Float] {
+        guard let last = rows.last else { return [Float](repeating: 0, count: planWidth) }
+        var out = last
+        for r in rows { for i in 0 ..< planHeldCount where r[i] > 0.5 { out[i] = 1 } }
+        if mouseMode == .relative, movesMouse {
+            var dx = 0.0, dy = 0.0
+            for r in rows { dx += Self.mouseFromUnit(Double(r[planWidth - 2])); dy += Self.mouseFromUnit(Double(r[planWidth - 1])) }
+            out[planWidth - 2] = Float(Self.mouseToUnit(dx)); out[planWidth - 1] = Float(Self.mouseToUnit(dy))
+        }
+        return out
+    }
+}

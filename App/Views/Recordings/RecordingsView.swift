@@ -295,6 +295,7 @@ struct HUDRows: View {
                 Toggle("Mouse", isOn: $options.mouse).toggleStyle(.oled)
                 Toggle("Stats", isOn: $options.stats).toggleStyle(.oled)
                 if showsVision {
+                    Toggle("Plan (piano roll, plan models)", isOn: $options.plan).toggleStyle(.oled)
                     Toggle("What the model sees", isOn: $options.vision.animation(Theme.spring)).toggleStyle(.oled)
                     if options.vision {
                         Row(title: "Its size") {

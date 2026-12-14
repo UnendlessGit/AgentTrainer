@@ -130,9 +130,12 @@ extension PolicyStepper {
         var out = Insight()
         let S = m.actions.slotCount
         let chosen = MLXArray(c).reshaped(1, S)
+        // Plan models have no slot-by-slot decoder: the inside view shows where they look (encoding
+        // map), their memory and state, but not decision or per-action maps yet.
+        let plans = m.architecture.usesPlans
 
         // Probabilities, teacher-forced with what was chosen (the same prefixes the sampler saw).
-        if request.intents {
+        if request.intents && !plans {
             let logits = decoderLogits(aOut: ctx.aOutState, chosen: chosen, ctx: ctx)
             fillIntents(&out, logits)
             out.chosenProbability = exp(chosenLogProb(logits, chosen: chosen)).item(Float.self)
@@ -143,7 +146,7 @@ extension PolicyStepper {
         if let A = ctx.features {
             let s = A.dim(1)
             out.grid = s
-            switch request.heatmap {
+            switch plans && request.heatmap == .decision ? .encoding : request.heatmap {
             case .encoding:
                 out.heat = Self.normalised(encodingHeat(A))
                 out.heatKind = .encoding
@@ -154,7 +157,7 @@ extension PolicyStepper {
             case .none: break
             }
             if request.alsoEncoding { out.encoding = request.heatmap == .encoding ? out.heat : Self.normalised(encodingHeat(A)) }
-            if request.perAction {
+            if request.perAction && !plans {
                 let targets = perActionTargets(out)
                 out.actionTargets = targets.map { Insight.ActionHeat(id: $0.id, label: $0.label, values: []) }
                 let chosenTargets = request.actionSlice.map { i in targets.isEmpty ? [] : [targets[i % targets.count]] } ?? targets
@@ -163,7 +166,7 @@ extension PolicyStepper {
                     out.actionHeats.append(Insight.ActionHeat(id: target.id, label: target.label, values: Self.normalised(Self.gradTimesActivation(A, g))))
                 }
             }
-            if request.occlusion {
+            if request.occlusion && !plans {
                 out.occlusion = occlusionMap(frame: frame, ctx: ctx, chosen: chosen)
                 out.rerunProbability = exp(chosenLogProb(pass(features: A, ctx: ctx), chosen: chosen)).item(Float.self)
             }

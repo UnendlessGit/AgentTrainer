@@ -74,6 +74,8 @@ public final class AgentRuntime: @unchecked Sendable {
     public let output = LiveInputState()
     public var options: RuntimeOptions
     public var onVision: ((CGImage) -> Void)?
+    /// Plan models: each new plan, for the HUD's piano roll (on the loop thread).
+    public var onPlan: ((PlanPreview) -> Void)?
     /// What each extra camera view feeds the model (by view id), a few times a second.
     public var onViews: (([String: CGImage]) -> Void)?
     /// The inside view (when `options.insight` is set), a few times a second.
@@ -369,6 +371,10 @@ public final class AgentRuntime: @unchecked Sendable {
         var insight = options.insight
         var insightUpdates = 0
         let history = FrameHistory(capacity: definition.architecture.contextSteps, source: definition.architecture.frameSize)
+        // Plan models look every `actPerLook` ticks and play their plan in between.
+        let plans = definition.architecture.usesPlans, actPerLook = definition.architecture.actStepsPerLook
+        var plan: [TimestepAction] = [], planIndex = 0, ticksSinceLook = 0
+        var executedRows: [[Float]] = []
         while true {
             lock.lock(); let isRunning = running; lock.unlock()
             if !isRunning { break }
@@ -395,6 +401,7 @@ public final class AgentRuntime: @unchecked Sendable {
                 if let url = newWeights, !t.act || t.newEpisode { swapWeights(url) }
                 if t.newEpisode {
                     stepper.reset()
+                    plan = []; executedRows = []
                     lock.lock(); previous = nil; lock.unlock()
                 }
                 if !t.act {
@@ -407,11 +414,17 @@ public final class AgentRuntime: @unchecked Sendable {
             } else if let url = newWeights {
                 swapWeights(url)
             }
-            let frameMasks = masks + (tick?.masks ?? [])
-
+            // Plans: look (run the model) every `actPerLook` act steps; in between, play the plan.
+            let look = !plans || plan.isEmpty || ticksSinceLook >= actPerLook
+            var action = TimestepAction()
+            var rgb = Data()
+            var viewData: [String: Data] = [:]
+            var t1 = t0, t2 = t0, tm = t0
+            var sampled: [Int32] = []
             let loc = CGEvent(source: nil)?.location ?? .zero
             let cursor = absolute ? CGPoint(x: (loc.x - area.minX) / max(area.width, 1), y: (loc.y - area.minY) / max(area.height, 1)) : nil
-            var rgb = Data()
+            if look {
+            let frameMasks = masks + (tick?.masks ?? [])
             let ok: Bool? = resizer.resize(frame.pixelBuffer, size: size, cursor: cursor) { buf in
                 rgb = Data(buf)
                 if !frameMasks.isEmpty { Self.blackOut(&rgb, size: size, frameMasks) }
@@ -419,7 +432,6 @@ public final class AgentRuntime: @unchecked Sendable {
             }
             guard ok == true else { continue }
             // Extra camera views: each fresh picture at its own size (frozen or missing views are left out).
-            var viewData: [String: Data] = [:]
             if let feed = viewFeed {
                 let fresh = feed.freshFrames()
                 for v in feed.views {
@@ -440,7 +452,7 @@ public final class AgentRuntime: @unchecked Sendable {
                 if s > 0 { out[kv.key] = MLXArray(kv.value, [s, s, 3], dtype: .uint8) }
             } : nil
             let input = MLXArray(rgb, [size, size, 3], dtype: .uint8)
-            let t1 = HostClock.now()
+            t1 = HostClock.now()
             let prevAction = tick?.newEpisode == true ? nil : prev
             if let feed {
                 feed.setInstruction(rl == nil ? insText : nil)
@@ -454,9 +466,10 @@ public final class AgentRuntime: @unchecked Sendable {
                 let every = max(1, Int((Double(rate) / max(ins.updatesPerSecond, 1)).rounded()))
                 if stats.steps % every == 0 { request = ins.request(update: insightUpdates); insightUpdates += 1 }
             }
-            let tm = HostClock.now()
+            tm = HostClock.now()
             // (in a game environment: no instruction, as RLTrainer scores it)
-            let result = stepper.step(frame: input, text: rl == nil ? text : nil, previousAction: prevAction, thinkingExtra: rl == nil ? extra : nil,
+            let result = stepper.step(frame: input, text: rl == nil ? text : nil, previousAction: prevAction,
+                                      previousPlan: plans && !executedRows.isEmpty ? space.planSummary(executedRows[...]) : nil, thinkingExtra: rl == nil ? extra : nil,
                                       observation: tick?.observation, views: viewInputs,
                                       insight: request)
             if let r = result.insight, let ins = insight {
@@ -464,18 +477,31 @@ public final class AgentRuntime: @unchecked Sendable {
                 f.vision = Self.image(rgb, size: size, gray: definition.architecture.grayscale)
                 if let state = r.state, let map = ins.mindMap, let p = map.project(state) { f.mind = (p.x, p.y) }
                 if !r.memory.isEmpty, let peak = r.memory.indices.dropFirst().max(by: { r.memory[$0] < r.memory[$1] }), r.memory[peak] > 0 {
-                    f.peakSecondsAgo = Double(peak) / Double(rate)
+                    f.peakSecondsAgo = Double(peak) / Double(definition.architecture.lookRate)
                     f.peakImage = history.image(age: peak)
                 }
                 onInsight?(f)
                 lock.lock(); stats.insightMs = stats.insightMs * 0.8 + r.milliseconds * 0.2; lock.unlock()
             }
             // Training in a game: keep exactly what the model saw and chose.
-            if tick != nil {
+            if tick != nil && !plans {
                 rl?.record(frame: rgb, classes: result.classes, views: tokenViews ? viewData : [:], logProb: result.logProb, value: result.value)
             }
-            let t2 = HostClock.now()
-            var action = space.decode(result.classes)
+            t2 = HostClock.now()
+            if plans, let p = result.plan {
+                // one random number per key / button for the whole plan (see PlanOutput.actions)
+                plan = p.actions(space: space, random: options.temperature > 0 ? (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) } : nil)
+                action = plan[0]; planIndex = 1; ticksSinceLook = 0
+                onPlan?(PlanPreview(plan: p, actions: plan, space: space, actPerLook: actPerLook, rate: rate))
+            } else {
+                action = space.decode(result.classes)
+            }
+            sampled = result.classes
+            } else {
+                action = plan[min(planIndex, plan.count - 1)]
+                planIndex += 1
+            }
+            ticksSinceLook += 1
 
             // Your own input this step, reduced to what the AI itself could have done. With
             // "count my input as the AI's" on it goes into the AI's history whether or not it is in
@@ -503,6 +529,10 @@ public final class AgentRuntime: @unchecked Sendable {
                 lock.lock(); stats.pauseReason = ""; lock.unlock()
             }
             let enc = space.encode(executed)
+            if plans {
+                executedRows.append(space.planRow(executed))
+                if executedRows.count > actPerLook { executedRows.removeFirst(executedRows.count - actPerLook) }
+            }
             if !executed.keys.isEmpty || !executed.pointer.isEmpty || executed.dx != 0 || executed.dy != 0 { actionCount += 1 }
             let t3 = HostClock.now()
 
@@ -510,8 +540,8 @@ public final class AgentRuntime: @unchecked Sendable {
             output.set(keys: isPaused ? [] : action.keys, buttons: isPaused ? [] : Set(action.pointer.compactMap(\.buttonNumber)),
                        velocity: CGVector(dx: action.dx * Double(rate), dy: action.dy * Double(rate)),
                        scroll: action.pointer.contains(where: \.isScroll) ? CGVector(dx: 0, dy: action.pointer.contains(.scrollUp) || action.pointer.contains(.scrollUpFast) ? 1 : -1) : .zero)
-            if stats.steps % 3 == 0, let onVision, let img = Self.image(rgb, size: size, gray: definition.architecture.grayscale) { onVision(img) }
-            if stats.steps % 6 == 0, let onViews, let feed = viewFeed {
+            if look, plans || stats.steps % 3 == 0, let onVision, let img = Self.image(rgb, size: size, gray: definition.architecture.grayscale) { onVision(img) }
+            if look, plans || stats.steps % 6 == 0, let onViews, let feed = viewFeed {
                 var imgs: [String: CGImage] = [:]
                 for v in feed.views { if let d = viewData[v.spec.id], let img = Self.image(d, size: v.spec.size, gray: definition.architecture.grayscale) { imgs[v.spec.id] = img } }
                 onViews(imgs)
@@ -521,11 +551,13 @@ public final class AgentRuntime: @unchecked Sendable {
             if tickTimes.count > rate { tickTimes.removeFirst(tickTimes.count - rate) }
             lock.lock()
             // In a game environment the model's history is what it chose (as training replays it).
-            previous = rl != nil ? result.classes : enc
+            previous = rl != nil && !plans ? sampled : enc
             stats.steps += 1
-            stats.preprocessMs = stats.preprocessMs * 0.9 + Double(t1 - t0) / 1e6 * 0.1
-            stats.modelMs = stats.modelMs * 0.9 + Double(t2 - tm) / 1e6 * 0.1
-            stepTimes.append(Double(t2 - tm) / 1e6)
+            if look {
+                stats.preprocessMs = stats.preprocessMs * 0.9 + Double(t1 - t0) / 1e6 * 0.1
+                stats.modelMs = stats.modelMs * 0.9 + Double(t2 - tm) / 1e6 * 0.1
+                stepTimes.append(Double(t2 - tm) / 1e6)
+            }
             if stepTimes.count == 150 { stats.earlyStepMs = stepTimes[50 ..< 150].reduce(0, +) / 100 }
             if stepTimes.count > 150 { stats.lateStepMs = stepTimes.suffix(100).reduce(0, +) / 100 }
             stats.frameAgeMs = stats.frameAgeMs * 0.9 + Double(t0 > frame.hostNs ? t0 - frame.hostNs : 0) / 1e6 * 0.1
@@ -574,5 +606,32 @@ public final class AgentRuntime: @unchecked Sendable {
         return CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: size * 3,
                        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: 0), provider: provider,
                        decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+}
+
+/// A plan as the HUD shows it: the likeliest keys and buttons over the plan's act steps (held as
+/// played, and how likely), and the planned mouse movement.
+public struct PlanPreview: Sendable, Equatable {
+    public struct Row: Sendable, Equatable { public let label: String; public let held: [Bool]; public let probability: [Float] }
+    public let rows: [Row]
+    /// Relative mouse movement per act step (points per second).
+    public let mouse: [CGVector]
+    /// Act steps played before the next look (the rest is lookahead).
+    public let played: Int
+    public let rate: Int
+
+    public init(plan p: PlanOutput, actions: [TimestepAction], space: ActionSpaceConfig, actPerLook: Int, rate: Int) {
+        var rows: [(Int, Row)] = []
+        let names = space.keys.map { KeyCatalog.info($0)?.label ?? $0 } + space.pointerEvents.map(\.rawValue)
+        for i in 0 ..< p.heldCount {
+            let probs = (0 ..< p.steps).map { p.probability(step: $0, i) }
+            guard let peak = probs.max(), peak > 0.15 else { continue }
+            let held = actions.map { i < space.keys.count ? $0.keys.contains(space.keys[i]) : $0.pointer.contains(space.pointerEvents[i - space.keys.count]) }
+            rows.append((probs.firstIndex { $0 > 0.15 } ?? 0, Row(label: names[i], held: held, probability: probs)))
+        }
+        self.rows = Array(rows.sorted { $0.0 < $1.0 }.prefix(6).map(\.1))
+        mouse = actions.map { CGVector(dx: $0.dx * Double(rate), dy: $0.dy * Double(rate)) }
+        played = actPerLook
+        self.rate = rate
     }
 }

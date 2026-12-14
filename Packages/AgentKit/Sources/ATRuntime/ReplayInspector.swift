@@ -81,16 +81,33 @@ public enum ReplayInspector {
         out.proxy = s.proxy; out.frameSize = s.reader.width; out.modelName = def.name; out.mindMap = map
         var prev: [Int32]?
         var agree = 0
+        // Plan models look every `actPerLook` steps and play their plan in between.
+        let plans = def.architecture.usesPlans, actPerLook = def.architecture.actStepsPerLook
+        var plan: [TimestepAction] = []
         for i in first ..< to {
+            if plans, (i - first) % actPerLook != 0, !plan.isEmpty {
+                prev = def.actions.encode(s.steps[i].action)
+                progress?(Double(i - first + 1) / Double(to - first))
+                guard i >= from else { continue }
+                let m = plan[min((i - first) % actPerLook, plan.count - 1)]
+                out.human.append(s.steps[i].action)
+                out.model.append(m)
+                out.frameIndex.append(min(Int(s.steps[i].frameIndex), s.reader.frameCount - 1))
+                if insight { out.insights.append(nil); out.mind.append(nil) }
+                if m.keys == s.steps[i].action.keys { agree += 1 }
+                continue
+            }
             var request: InsightRequest?
             if insight, i >= from, (i - from) % insightEvery == 0 {
                 request = InsightRequest(heatmap: .decision, perAction: true, intents: true, memory: true, state: map != nil, alsoEncoding: true)
             }
-            let r = stepper.step(frame: try frame(s, i), text: nil, previousAction: prev, insight: request)
+            let summary = plans && i - actPerLook >= 0 ? def.actions.planSummary(s.steps[(i - actPerLook) ..< i].map { def.actions.planRow($0.action) }[...]) : nil
+            let r = stepper.step(frame: try frame(s, i), text: nil, previousAction: prev, previousPlan: summary, insight: request)
             prev = def.actions.encode(s.steps[i].action)
             progress?(Double(i - first + 1) / Double(to - first))
             guard i >= from else { continue }
-            let m = def.actions.decode(r.classes) { lo, hi, _ in (lo + hi) / 2 }
+            if plans, let p = r.plan { plan = p.actions(space: def.actions) }
+            let m = plans ? (plan.first ?? TimestepAction()) : def.actions.decode(r.classes) { lo, hi, _ in (lo + hi) / 2 }
             out.human.append(s.steps[i].action)
             out.model.append(m)
             out.frameIndex.append(min(Int(s.steps[i].frameIndex), s.reader.frameCount - 1))

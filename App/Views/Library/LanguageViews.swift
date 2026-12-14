@@ -30,9 +30,28 @@ struct AutoLabelButton: View {
 struct LanguageDownloadsRows: View {
     let app: AppModel
     var body: some View {
-        let m = LanguageModels.embeddingGemma
+        HubDownloadRow(app: app, model: LanguageModels.embeddingGemma, purpose: "Reads instructions for the models.")
+    }
+}
+
+/// Pretrained vision encoders a model can use as its eyes (Models › Vision & language).
+struct EncoderDownloadsRows: View {
+    let app: AppModel
+    var body: some View {
+        ForEach(VisionEncoderKind.allCases.filter(\.isViT), id: \.self) { k in
+            if let m = LanguageModels.visionEncoders[k] { HubDownloadRow(app: app, model: m, purpose: "Frozen eyes for models (Vision & language › Eyes).") }
+        }
+    }
+}
+
+struct HubDownloadRow: View {
+    let app: AppModel
+    let model: LanguageModels.HubModel
+    let purpose: String
+    var body: some View {
+        let m = model
         let st = app.hub.state(m)
-        Row(title: m.title, detail: "Reads instructions for the models. \(m.repo) · \(m.license)\(st.error.map { " · \($0)" } ?? "")") {
+        Row(title: m.title, detail: "\(purpose) \(m.repo) · \(m.license)\(st.error.map { " · \($0)" } ?? "")") {
             if st.done {
                 HStack(spacing: 10) {
                     Text("Ready").font(Theme.font(13)).foregroundStyle(Theme.live)

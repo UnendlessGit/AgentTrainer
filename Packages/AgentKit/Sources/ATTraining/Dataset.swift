@@ -24,6 +24,10 @@ final class PreparedRecording {
     var views: [String: (proxy: URL, frameIndex: [Int32])] = [:]
     /// Learning focus: how much each step counts (empty: every step once). See `StepWeights`.
     var weights: [Float] = []
+    /// Plan models: each act step as a plan row (`ActionSpaceConfig.planRow`).
+    var planRows: [[Float]] = []
+    /// Models with frozen pretrained eyes: the recording's feature cache (see `FeatureCache`).
+    var featureURL: URL?
     var stepCount: Int { frameIndex.count }
 
     init(url: URL, meta: RecordingMeta, proxyURL: URL, frameIndex: [Int32], classes: [[Int32]], lossMask: [Bool], text: [Int32], cursor: [(Double, Double)]) {
@@ -54,6 +58,17 @@ final class TrainingDataset {
     var views: [ExtraView] = []
     /// Chance that a view is left out of a whole training clip, so the model copes with a lost view.
     var viewDropout = 0.0
+    /// Plan models: act steps between looks (recordings are at the act rate, the model sees every
+    /// `actPerLook`-th frame) and act steps per plan. 0 plan steps: a classic model.
+    var actPerLook = 1
+    var planSteps = 0
+    /// Plan models: the action space (to summarise what happened between looks).
+    var space: ActionSpaceConfig?
+    /// Frozen pretrained eyes: clips carry cached features (tokens × width fp16 per frame) instead of frames.
+    var features: (tokens: Int, width: Int)?
+    var plans: Bool { planSteps > 0 }
+    /// Recording steps a clip covers.
+    var span: Int { length * actPerLook }
 
     init(recordings: [PreparedRecording], length: Int, frameSize: Int, slots: Int, absoluteCursor: Bool) {
         self.recordings = recordings; self.length = length; self.frameSize = frameSize; self.slots = slots; self.absoluteCursor = absoluteCursor
@@ -68,9 +83,10 @@ final class TrainingDataset {
         var rng = SplitMix(seed)
         var out: [ClipRef] = []
         for (ri, r) in recordings.enumerated() {
-            guard r.stepCount > length / 4 else { continue }
-            let phase = r.stepCount > length ? Int(rng.next() % UInt64(length)) : 0
-            out += Self.plan(lossMask: r.lossMask, length: length, phase: phase).map { ClipRef(recording: ri, start: $0.start, trainEnd: $0.trainEnd) }
+            guard r.stepCount > span / 4 else { continue }
+            // plan models start clips on a look (whole multiples of actPerLook)
+            let phase = r.stepCount > span ? Int(rng.next() % UInt64(length)) * actPerLook : 0
+            out += Self.plan(lossMask: r.lossMask, length: span, phase: phase).map { ClipRef(recording: ri, start: $0.start, trainEnd: $0.trainEnd) }
         }
         out.shuffle(using: &rng)
         return out
@@ -95,7 +111,7 @@ final class TrainingDataset {
         var out: [ClipRef] = []
         for (ri, r) in recordings.enumerated() {
             var s = 0
-            while s + length / 2 <= r.stepCount { out.append(ClipRef(recording: ri, start: s)); s += length }
+            while s + span / 2 <= r.stepCount { out.append(ClipRef(recording: ri, start: s)); s += span }
         }
         if out.count <= limit { return out }
         let stride = Double(out.count) / Double(limit)
@@ -152,6 +168,7 @@ enum DatasetBuilder {
                 lossMask: lossMask,
                 text: steps.map { model.usesInstructions ? texts.id(for: $0.instruction) : -1 },
                 cursor: cursor)
+            if model.architecture.usesPlans { prepared.planRows = steps.map { model.actions.planRow($0.action) } }
             if forTraining, hp.weightsSteps {
                 prepared.weights = StepWeights.weights(classes: classes, mask: lossMask, space: model.actions,
                                                        changeWeight: hp.changeWeight, repeatDecay: hp.repeatDecay)
@@ -236,6 +253,13 @@ struct ClipData {
     var classes: [Int32]   // T × slots
     var mask: [Bool]       // T
     var weights: [Float] = []  // T: how much each step counts (0 where `mask` is false)
+    // Plan models (T looks): targets T × planSteps × planWidth, their mask T × planSteps, and what
+    // happened since the previous look T × planWidth.
+    var planTargets: [Float] = []
+    /// Frozen pretrained eyes: T × tokens × width fp16 features instead of `frames`.
+    var features = Data()
+    var planMask: [Float] = []
+    var planHistory: [Float] = []
     var text: [Int32]      // T (-1 = none)
     var screenIds: [Int32] = []    // T × K (-1 = none)
     var screenBoxes: [Float] = []  // T × K × 5
@@ -283,6 +307,8 @@ final class ClipLoader: @unchecked Sendable {
     private var inFlight = 0
     private var readers: [Int: [ProxyReader]] = [:]
     private var viewReaders: [String: [ProxyReader]] = [:]
+    fileprivate var featureReadersCache: [Int: FeatureReader] = [:]
+    fileprivate let lockFeatures = NSLock()
     private let readerLock = NSLock()
     private let capacity: Int
     private(set) var epoch = 0
@@ -360,7 +386,7 @@ final class ClipLoader: @unchecked Sendable {
     }
 
     /// One view's frames for a clip (missing steps black, presence 0).
-    private func loadView(_ v: ExtraView, _ rec: PreparedRecording, start: Int) throws -> (frames: Data, present: [Float])? {
+    private func loadView(_ v: ExtraView, _ rec: PreparedRecording, start: Int, stride: Int = 1) throws -> (frames: Data, present: [Float])? {
         guard let src = rec.views[v.id] else { return nil }
         if dataset.viewDropout > 0, Double.random(in: 0 ..< 1) < dataset.viewDropout { return nil }
         let T = dataset.length, vb = v.size * v.size * 3
@@ -369,7 +395,7 @@ final class ClipLoader: @unchecked Sendable {
         var data = Data(count: T * vb), present = [Float](repeating: 0, count: T)
         try data.withUnsafeMutableBytes { buf in
             for t in 0 ..< T {
-                let i = min(start + t, rec.stepCount - 1)
+                let i = min(start + t * stride, rec.stepCount - 1)
                 let fi = Int(src.frameIndex[i])
                 guard fi >= 0 else { continue }
                 try rd.read(frame: min(fi, rd.frameCount - 1), into: buf.baseAddress! + t * vb)
@@ -380,8 +406,11 @@ final class ClipLoader: @unchecked Sendable {
     }
 
     func load(_ ref: ClipRef) throws -> ClipData {
+        if dataset.plans { return try loadPlan(ref) }
         let rec = dataset.recordings[ref.recording]
-        let T = dataset.length, S = dataset.frameSize, fb = S * S * 3
+        let T = dataset.length, S = dataset.frameSize
+        let cached = try featureReader(ref.recording)
+        let fb = cached == nil ? S * S * 3 : 0
         let rd = try reader(ref.recording)
         defer { give(ref.recording, rd) }
         var frames = Data(count: T * fb)
@@ -392,11 +421,13 @@ final class ClipLoader: @unchecked Sendable {
         try frames.withUnsafeMutableBytes { buf in
             for t in 0 ..< T {
                 let i = min(ref.start + t, rec.stepCount - 1)
-                let dst = buf.baseAddress! + t * fb
-                try rd.read(frame: min(Int(rec.frameIndex[i]), rd.frameCount - 1), into: dst)
-                if dataset.absoluteCursor {
-                    FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), size: S,
-                                                  at: CGPoint(x: rec.cursor[i].0, y: rec.cursor[i].1))
+                if cached == nil {
+                    let dst = buf.baseAddress! + t * fb
+                    try rd.read(frame: min(Int(rec.frameIndex[i]), rd.frameCount - 1), into: dst)
+                    if dataset.absoluteCursor {
+                        FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), size: S,
+                                                      at: CGPoint(x: rec.cursor[i].0, y: rec.cursor[i].1))
+                    }
                 }
                 let valid = ref.start + t < rec.stepCount && t < (ref.trainEnd ?? T)
                 classes += rec.classes[i]
@@ -425,7 +456,78 @@ final class ClipLoader: @unchecked Sendable {
         }
         var clip = ClipData(frames: frames, classes: classes, mask: mask, text: text, screenIds: sIds, screenBoxes: sBoxes)
         clip.weights = weights
+        if let cached { clip.features = features(cached, rec, steps: (0 ..< T).map { ref.start + $0 }) }
         for v in dataset.views { if let x = try loadView(v, rec, start: ref.start) { clip.views[v.id] = x } }
+        return clip
+    }
+}
+
+extension ClipLoader {
+    /// The feature cache of recording `r` (shared: it is read-only and memory-mapped).
+    func featureReader(_ r: Int) throws -> FeatureReader? {
+        guard dataset.features != nil, let url = dataset.recordings[r].featureURL else { return nil }
+        lockFeatures.lock(); defer { lockFeatures.unlock() }
+        if let f = featureReadersCache[r] { return f }
+        let f = try FeatureReader(url: url)
+        featureReadersCache[r] = f
+        return f
+    }
+
+    /// Cached features for the frames at recording steps `steps` (`T × tokens × width` fp16).
+    func features(_ fr: FeatureReader, _ rec: PreparedRecording, steps: [Int]) -> Data {
+        var out = Data(count: steps.count * fr.frameBytes)
+        out.withUnsafeMutableBytes { buf in
+            for (t, i) in steps.enumerated() { fr.read(frame: Int(rec.frameIndex[min(i, rec.stepCount - 1)]), into: buf.baseAddress! + t * fr.frameBytes) }
+        }
+        return out
+    }
+}
+
+extension ClipLoader {
+    /// A plan model's clip: one frame per look (every `actPerLook`-th act step), and for each look the
+    /// next `planSteps` act steps as targets (masked past the recording's end, in excluded or
+    /// model-controlled stretches, and after `trainEnd`), plus what happened since the last look.
+    func loadPlan(_ ref: ClipRef) throws -> ClipData {
+        let rec = dataset.recordings[ref.recording]
+        let T = dataset.length, S = dataset.frameSize, fb = S * S * 3, R = dataset.actPerLook, H = dataset.planSteps
+        let A = rec.planRows.first?.count ?? 0
+        let cached = try featureReader(ref.recording)
+        let rd = try reader(ref.recording)
+        defer { give(ref.recording, rd) }
+        var frames = Data(count: cached == nil ? T * fb : 0)
+        var targets = [Float](repeating: 0, count: T * H * A), mask = [Float](repeating: 0, count: T * H)
+        var history = [Float](repeating: 0, count: T * A), text = [Int32](), lookMask = [Bool]()
+        let end = min(rec.stepCount, ref.start + (ref.trainEnd ?? dataset.span))
+        try frames.withUnsafeMutableBytes { buf in
+            for t in 0 ..< T {
+                let i = min(ref.start + t * R, rec.stepCount - 1)
+                if cached == nil {
+                    let dst = buf.baseAddress! + t * fb
+                    try rd.read(frame: min(Int(rec.frameIndex[i]), rd.frameCount - 1), into: dst)
+                    if dataset.absoluteCursor {
+                        FrameResizer.drawCursorMarker(UnsafeMutableRawBufferPointer(start: dst, count: fb), size: S,
+                                                      at: CGPoint(x: rec.cursor[i].0, y: rec.cursor[i].1))
+                    }
+                }
+                text.append(rec.text[i])
+                let look = ref.start + t * R
+                lookMask.append(look < end && rec.lossMask[i])
+                for h in 0 ..< H {
+                    let j = look + h
+                    guard j < rec.stepCount else { break }
+                    for a in 0 ..< A { targets[(t * H + h) * A + a] = rec.planRows[j][a] }
+                    mask[t * H + h] = look < end && j < rec.stepCount && rec.lossMask[j] ? 1 : 0
+                }
+                if let space = dataset.space, look - R >= 0, look <= rec.stepCount {
+                    let summary = space.planSummary(rec.planRows[(look - R) ..< look])
+                    for a in 0 ..< min(A, summary.count) { history[t * A + a] = summary[a] }
+                }
+            }
+        }
+        var clip = ClipData(frames: frames, classes: [], mask: lookMask, text: text)
+        clip.planTargets = targets; clip.planMask = mask; clip.planHistory = history
+        if let cached { clip.features = features(cached, rec, steps: (0 ..< T).map { ref.start + $0 * R }) }
+        for v in dataset.views { if let x = try loadView(v, rec, start: ref.start, stride: R) { clip.views[v.id] = x } }
         return clip
     }
 }

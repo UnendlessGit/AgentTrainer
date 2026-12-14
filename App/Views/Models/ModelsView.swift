@@ -1,4 +1,5 @@
 import ATCore
+import ATLanguage
 import ATModel
 import MLX
 import SwiftUI
@@ -364,7 +365,12 @@ struct ModelEditor: View {
             }
             .disabled(locked)
             Rows(title: "Memory", footer: "\(def.architecture.contextSteps) timesteps · \(def.architecture.contextSteps * def.architecture.tokensPerStep(slots: def.actions.slotCount)) tokens in memory. Each decision only processes the new frame.") {
-                Row(title: "Decisions per second") { Segmented(options: [20, 30, 40, 60].map { ($0, "\($0)") }, selection: $def.architecture.stepRateHz, compact: true) }
+                Row(title: "Act rate", detail: "Actions sent per second\(def.architecture.usesPlans ? " (the model looks \(def.architecture.lookRate)× a second, see Actions › Hands)" : "").") {
+                    Picker("", selection: $def.architecture.stepRateHz) {
+                        ForEach([5, 6, 10, 12, 15, 20, 24, 30, 40, 45, 48, 60], id: \.self) { Text("\($0) / s").tag($0) }
+                    }
+                    .labelsHidden().fixedSize()
+                }
                 LabeledSlider(title: "Memory", value: $def.architecture.memorySeconds, range: 5 ... 30, step: 1, format: { "\(Int($0)) s" })
             }
             .disabled(locked)
@@ -376,8 +382,62 @@ struct ModelEditor: View {
         }
     }
 
+    /// Eyes: Pixel2Play's stem (trained with the model) or a frozen pretrained encoder.
+    @ViewBuilder private var eyesRow: some View {
+        let a = def.architecture
+        let hub = LanguageModels.visionEncoders[a.resolvedEncoder]
+        let missing = hub.map { !app.hub.state($0).done } ?? false
+        Row(title: "Eyes", detail: a.usesViT
+            ? "\(a.resolvedEncoder.label), pretrained and frozen: each recording is encoded once into the training cache, so training is fast. Its image tokens: the whole picture, or 4 or 16 regions with the whole picture added.\(missing ? " Not downloaded yet: Settings › Downloads." : "")"
+            : "Pixel2Play's EfficientNet stem, trained along with the model.") {
+            Picker("", selection: Binding(get: { a.resolvedEncoder }, set: { k in
+                def.architecture.encoder = k == .p2pStem ? nil : k
+                if !k.frameSizes.contains(def.architecture.frameSize) { def.architecture.frameSize = k.frameSizes.contains(224) ? 224 : k.frameSizes[0] }
+                if k.isViT, def.architecture.imageTokenCount == 9 { def.architecture.imageTokens = 4 }
+            })) {
+                ForEach(VisionEncoderKind.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .labelsHidden().fixedSize()
+            .disabled(shapeLocked)
+        }
+        if missing, let hub {
+            HStack {
+                Spacer()
+                Button("Download \(hub.approximateBytes.bytesText)") { app.hub.start(hub) }.buttonStyle(.atSmallPrimary)
+            }
+        }
+    }
+
     private var imageTokensBinding: Binding<Int> {
         Binding(get: { def.architecture.imageTokenCount }, set: { def.architecture.imageTokens = $0 == 1 ? nil : $0 })
+    }
+
+    // MARK: Hands
+
+    private var handsPanel: some View {
+        let a = def.architecture
+        let languageExtras = a.screenText || a.literalTyping
+        return Rows(title: "Hands", footer: a.usesPlans
+            ? "Every time it looks, the model plans the next \(String(format: "%.2f", Double(a.planSteps) / Double(a.stepRateHz))) s (\(a.planSteps) actions at \(a.stepRateHz) a second): held or not for each key and button, and smooth mouse movement. Run plays the plan and makes a new one at every look. RL Training and the mind map use Classic hands for now."
+            : "Pixel2Play's way: one action per act step, each key, button and mouse step chosen in turn (mouse in steps of a fixed size).") {
+            Row(title: "How actions are chosen", detail: languageExtras ? "Plans don't read on-screen text or type yet (Vision & language)." : nil) {
+                Segmented(options: Hands.allCases.map { ($0, $0.label) },
+                          selection: Binding(get: { a.resolvedHands }, set: { def.architecture.hands = $0 }), compact: true)
+                    .disabled(locked || languageExtras)
+            }
+            if a.usesPlans {
+                Row(title: "Look rate", detail: "Frames the model looks at per second. Fewer looks leave more time for each one; actions still go out at the act rate.") {
+                    Picker("", selection: Binding(get: { a.lookRate }, set: { def.architecture.lookRateHz = $0 })) {
+                        ForEach(PolicyArchitecture.lookRates(act: a.stepRateHz).filter { $0 >= 2 }, id: \.self) { Text("\($0) / s").tag($0) }
+                    }
+                    .labelsHidden().fixedSize()
+                    .disabled(locked)
+                }
+                LabeledSlider(title: "Plan length", value: Binding(get: { a.planSeconds ?? 0.25 }, set: { def.architecture.planSeconds = $0 }),
+                              range: 0.1 ... 1, step: 0.05, format: { String(format: "%.2f s", $0) })
+                    .disabled(locked)
+            }
+        }
     }
 
     private var pastActionsBinding: Binding<PastActions> {
@@ -386,6 +446,11 @@ struct ModelEditor: View {
 
     private var pastActionsFooter: String {
         let s = def.actions.slotCount
+        if def.architecture.usesPlans {
+            return def.architecture.resolvedPastActions == .off
+                ? "The model never sees what it did and decides from what it sees and remembers seeing."
+                : "Plans: one token per look saying what was pressed and how the mouse moved since the last look (Classic and Summary are the same here)."
+        }
         switch def.architecture.resolvedPastActions {
         case .classic: return "Pixel2Play's way: every earlier step's \(s) action slots are tokens in its memory. Most detail, but models trained on little data tend to copy their previous actions instead of looking."
         case .summary: return "One token per earlier step (its action slots added together): the model still knows what it was doing, with \(s - 1) fewer tokens per step, so it trains and runs faster."
@@ -408,20 +473,26 @@ struct ModelEditor: View {
         VStack(alignment: .leading, spacing: 18) {
         HStack(alignment: .top, spacing: 18) {
             Rows(title: "Vision", footer: "Frames are squashed to a square like Pixel2Play; the same GPU resize is used for training and running.") {
+                eyesRow
                 Row(title: "Input size") {
-                    Picker("", selection: $def.architecture.frameSize) { Text("192 × 192").tag(192); Text("256 × 256").tag(256) }.labelsHidden().fixedSize()
-                        .disabled(shapeLocked)
+                    Picker("", selection: $def.architecture.frameSize) {
+                        ForEach(def.architecture.resolvedEncoder.frameSizes, id: \.self) { Text("\($0) × \($0)").tag($0) }
+                    }
+                    .labelsHidden().fixedSize()
+                    .disabled(shapeLocked)
                 }
                 Row(title: "Image detail", detail: def.architecture.usesResampler
                     ? "\(def.architecture.imageTokenCount) tokens per frame, so the model sees where things are."
                     : "Pixel2Play's single token per frame (the features flattened through one layer).") {
                     Picker("", selection: imageTokensBinding) {
-                        Text("1 token").tag(1); Text("4 tokens").tag(4); Text("9 tokens").tag(9); Text("16 tokens").tag(16)
+                        Text("1 token").tag(1); Text("4 tokens").tag(4)
+                        if !def.architecture.usesViT { Text("9 tokens").tag(9) }
+                        Text("16 tokens").tag(16)
                     }
                     .labelsHidden().fixedSize()
                     .disabled(shapeLocked)
                 }
-                if def.architecture.usesResampler {
+                if def.architecture.usesResampler && !def.architecture.usesViT {
                     Row(title: "Made by", detail: def.architecture.resolvedImageTokenizer == .patches
                         ? "Patches: the picture's features cut into a grid of regions, each flattened through one shared layer. Learns quickly from little data."
                         : "Attention: learned queries pick what to look at anywhere in the picture. More flexible, slower to learn.") {
@@ -437,11 +508,11 @@ struct ModelEditor: View {
                 if def.usesInstructions {
                     LabeledSlider(title: "Instruction dropout", value: $def.training.instructionDropout, range: 0 ... 0.6, step: 0.05, format: { "\(Int($0 * 100))%" })
                 }
-                Toggle("Read on-screen text", isOn: $def.architecture.screenText.animation(Theme.spring)).toggleStyle(.oled).disabled(locked)
+                Toggle("Read on-screen text", isOn: $def.architecture.screenText.animation(Theme.spring)).toggleStyle(.oled).disabled(locked || def.architecture.usesPlans)
                 if def.architecture.screenText {
                     Row(title: "Text items per frame") { NumberStepper(value: $def.architecture.screenTextItems, range: 2 ... 16) }.disabled(locked)
                 }
-                Toggle("Type text from instructions", isOn: $def.architecture.literalTyping).toggleStyle(.oled).disabled(locked)
+                Toggle("Type text from instructions", isOn: $def.architecture.literalTyping).toggleStyle(.oled).disabled(locked || def.architecture.usesPlans)
             }
         }
         // Extra windows stay editable after training (new ones start switched off).
@@ -453,6 +524,7 @@ struct ModelEditor: View {
 
     private var actionsSection: some View {
         VStack(alignment: .leading, spacing: 18) {
+            handsPanel
             Panel {
                 KeyVocabularyPicker(keys: $def.actions.keys).disabled(locked)
             }
@@ -480,7 +552,7 @@ struct ModelEditor: View {
                         }
                         .disabled(locked)
                     }
-                    if def.actions.movesMouse {
+                    if def.actions.movesMouse && !def.architecture.usesPlans {
                         Row(title: "Sampling") {
                             Segmented(options: [(MouseSampling.truncatedNormal, "Smooth"), (MouseSampling.center, "Bin center")], selection: $def.actions.mouseSampling, compact: true)
                         }

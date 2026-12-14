@@ -39,7 +39,18 @@ public enum ArenaEvaluator {
         let feed = model.architecture.usesDecoderMemory ? LanguageFeed(architecture: model.architecture, encoder: encoder) : nil
         let ocrEvery = max(1, Int(ScreenTextReader.interval * Double(rate)))
         var elapsed = 0.0
+        // Plan models look every `actPerLook` act steps and play their plan in between.
+        let plans = model.architecture.usesPlans, actPerLook = model.architecture.actStepsPerLook
+        var plan: [TimestepAction] = [], planIndex = 0, executedRows: [[Float]] = []
         for i in 0 ..< n {
+            if plans, i % actPerLook != 0, !plan.isEmpty {
+                var a = plan[min(planIndex, plan.count - 1)]
+                planIndex += 1
+                if !absolute { a.absX = game.pointer.x; a.absY = game.pointer.y }
+                game.step(a, dt: 1 / Double(rate))
+                executedRows.append(model.actions.planRow(a))
+                continue
+            }
             game.render(into: pb)
             if let feed {
                 feed.setInstruction(game.instruction)
@@ -55,12 +66,20 @@ public enum ArenaEvaluator {
                 text = textCache[ins]
             }
             let t0 = Date()
-            let r = stepper.step(frame: frame, text: text)
+            let r = stepper.step(frame: frame, text: text,
+                                 previousPlan: plans && !executedRows.isEmpty ? model.actions.planSummary(executedRows.suffix(actPerLook)) : nil)
             elapsed += Date().timeIntervalSince(t0)
-            var a = model.actions.decode(r.classes)
+            var a: TimestepAction
+            if plans, let p = r.plan {
+                plan = p.actions(space: model.actions, random: temperature > 0 ? (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) } : nil)
+                a = plan[0]; planIndex = 1
+            } else {
+                a = model.actions.decode(r.classes)
+            }
             if !absolute { a.absX = game.pointer.x; a.absY = game.pointer.y }
             trace?(game.steps, a, game.debugState + " expert \(game.expertAction().keys.sorted())")
             game.step(a, dt: 1 / Double(rate))
+            if plans { executedRows.append(model.actions.planRow(a)) }
         }
         let expert = ArenaGame(mode: mode, seed: seed)
         for _ in 0 ..< n { expert.step(expert.expertAction(), dt: 1 / Double(rate)) }
@@ -74,7 +93,8 @@ public enum ArenaEvaluator {
             if rng.next() % 6 == 0 { a.pointer = [.left] }
             random.step(a, dt: 1 / Double(rate))
         }
-        return Result(score: game.score, expertScore: expert.score, randomScore: random.score, steps: n, msPerStep: elapsed / Double(n) * 1000,
+        let looks = plans ? max(1, (n + actPerLook - 1) / actPerLook) : n
+        return Result(score: game.score, expertScore: expert.score, randomScore: random.score, steps: n, msPerStep: elapsed / Double(looks) * 1000,
                       failures: game.failures, expertFailures: expert.failures)
     }
 }
@@ -83,6 +103,7 @@ extension ArenaEvaluator {
     /// Open-loop check on fresh simulator frames while the expert plays: how often the model's
     /// greedy key choice matches the expert, given the true history vs. a blanked history.
     public static func diagnose(model: PolicyModel, mode: ArenaGame.Mode, seconds: Double, seed: UInt64, pixelSize: Int = 480) -> (withHistory: Double, blankHistory: Double, expertKeyRate: Double) {
+        guard !model.architecture.usesPlans else { return (0, 0, 0) } // classic slot decoding only
         let rate = model.architecture.stepRateHz, n = Int(seconds * Double(rate)), size = model.architecture.frameSize
         let game = ArenaGame(mode: mode, seed: seed)
         let a = PolicyStepper(model: model), b = PolicyStepper(model: model)
@@ -147,7 +168,8 @@ extension ArenaEvaluator {
                 _ = stepper.step(frame: frame, text: text, previousAction: model.actions.encode(a))
                 return (a, false)
             }
-            var a = model.actions.decode(stepper.step(frame: frame, text: text).classes)
+            let r = stepper.step(frame: frame, text: text)
+            var a = r.plan.map { $0.actions(space: model.actions)[0] } ?? model.actions.decode(r.classes)
             a.absX = game.pointer.x; a.absY = game.pointer.y
             return (a, true)
         }

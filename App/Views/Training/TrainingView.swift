@@ -246,7 +246,8 @@ struct TrainingView: View {
     static func checksWithoutImprovement(_ v: [ValidationMetrics], space: ActionSpaceConfig) -> Int {
         var best = Double.infinity, since = 0
         for m in v {
-            let total = m.nll.enumerated().map { $0.element * ActionSpaceConfig.lossScale(classes: [space.keyClasses, space.pointerClasses, space.xClasses, space.yClasses][$0.offset]) }.reduce(0, +)
+            let total = m.plan == true ? (m.loss ?? 0) + 0.5 * (m.historyReliance ?? 0)
+                : m.nll.enumerated().map { $0.element * ActionSpaceConfig.lossScale(classes: [space.keyClasses, space.pointerClasses, space.xClasses, space.yClasses][$0.offset]) }.reduce(0, +)
             if total < best { best = total; since = 0 } else { since += 1 }
         }
         return since
@@ -397,8 +398,13 @@ struct ValidationCard: View {
                     metric("Uses vision", String(format: "%+.3f", metrics.visualReliance), "Loss rise when frames are shuffled")
                     if let h = metrics.historyReliance { metric("Copies itself", String(format: "%+.3f", h), "Loss rise without past actions") }
                     if let l = metrics.languageReliance { metric("Uses instructions", String(format: "%+.3f", l), "Gain from the right instruction") }
-                    metric("Beats chance · keys", String(format: "%.0f%%", metrics.rce[0]), "vs. guessing key frequencies")
-                    metric("Perplexity", String(format: "%.3f", metrics.perplexity), "Pixel2Play's number, lower is better")
+                    if metrics.plan == true {
+                        metric("Held-out loss", String(format: "%.3f", metrics.loss ?? 0), "Plans: keys, buttons and mouse")
+                        if let v = metrics.onsetErrorMs { metric("Press timing", String(format: "±%.0f ms", v), String(format: "%.0f%% of your presses missed", (metrics.missedPresses ?? 0) * 100)) }
+                    } else {
+                        metric("Beats chance · keys", String(format: "%.0f%%", metrics.rce[0]), "vs. guessing key frequencies")
+                        metric("Perplexity", String(format: "%.3f", metrics.perplexity), "Pixel2Play's number, lower is better")
+                    }
                 }
                 if let h = metrics.historyReliance, h > max(0.05, metrics.visualReliance * 3) {
                     HStack(alignment: .top, spacing: 8) {

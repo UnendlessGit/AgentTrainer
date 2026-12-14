@@ -1,5 +1,6 @@
 import ATCapture
 import ATCore
+import ATTraining
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable {
@@ -101,6 +102,7 @@ struct SettingsView: View {
                 PathRow(title: "Recordings library", url: app.settings.paths.libraryRoot) { u in settings.stored.libraryRoot = u.path; app.applyStorageRoots() }
                 PathRow(title: "Models and checkpoints", url: app.settings.paths.modelsRoot) { u in settings.stored.modelsRoot = u.path; app.applyStorageRoots() }
                 PathRow(title: "Training cache", url: app.settings.paths.cacheRoot) { u in settings.stored.cacheRoot = u.path; app.applyStorageRoots() }
+                CacheRow(cacheRoot: app.settings.paths.cacheRoot)
                 Row(title: "Default locations") {
                     Button("Reset") {
                         settings.stored.libraryRoot = nil; settings.stored.modelsRoot = nil; settings.stored.cacheRoot = nil
@@ -131,6 +133,7 @@ struct SettingsView: View {
                 }
             }
             Rows(title: "Language models") { LanguageDownloadsRows(app: app) }
+            Rows(title: "Vision encoders", footer: "Pretrained eyes a model can use instead of Pixel2Play's stem. They run frozen: each recording is encoded once into the training cache.") { EncoderDownloadsRows(app: app) }
         case .autoLabel:
             Text("Auto Label sends frames of your recordings to a vision-language model running in a model server: Splash, LM Studio, Ollama or any server with an OpenAI-style API. Training keeps the GPU; the server does the labelling.")
                 .font(Theme.font(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
@@ -258,5 +261,32 @@ enum SystemInfo {
         var buf = [CChar](repeating: 0, count: max(size, 1))
         sysctlbyname("machdep.cpu.brand_string", &buf, &size, nil, 0)
         return String(cString: buf)
+    }
+}
+
+/// Settings › Storage: how big the training cache is (encoded features, frames at other sizes) and a
+/// button to empty it. Recordings are never touched; whatever is needed is rebuilt the next time.
+struct CacheRow: View {
+    let cacheRoot: URL
+    @State private var bytes: Int64?
+    @State private var clearing = false
+    var body: some View {
+        Row(title: "Cache", detail: "Encoded features and resized frames made for training\(bytes.map { ": \($0.bytesText)" } ?? ""). Rebuilt when needed; your recordings are never touched.") {
+            Button(clearing ? "Clearing…" : "Clear Cache") {
+                clearing = true
+                let root = cacheRoot
+                Task.detached {
+                    try? FeatureCache.clear(cacheRoot: root)
+                    let b = FeatureCache.size(cacheRoot: root)
+                    await MainActor.run { bytes = b; clearing = false }
+                }
+            }
+            .buttonStyle(.atSmallDestructive)
+            .disabled(clearing || bytes == 0)
+        }
+        .task(id: cacheRoot) {
+            let root = cacheRoot
+            bytes = await Task.detached { FeatureCache.size(cacheRoot: root) }.value
+        }
     }
 }
