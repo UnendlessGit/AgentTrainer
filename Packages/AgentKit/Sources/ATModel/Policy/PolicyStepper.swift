@@ -259,8 +259,9 @@ public final class PolicyStepper {
         }
         if let p = previousAction { previous = MLXArray(p).reshaped(1, S) }
 
-        // Tokens: actions(t-1) then [text, image, thinking, a_out](t).
-        let act = useActionHistory ? m.actionEmbeddings(previous) + m.actionPos : (m.actionUnknown + m.actionPos).expandedDimensions(axis: 0)
+        // Tokens: actions(t-1) (none when past actions are off) then [text, image(s), thinking, a_out](t).
+        let H = layout.slots, K = m.architecture.imageTokenCount
+        let act = m.historyTokens(m.actionEmbeddings(previous), keep: useActionHistory ? nil : MLXArray([false]))
         let txt = textTokenFor(text)
         // The inside view's heatmaps need the stem's feature grid: build the token from it.
         var features: MLXArray?
@@ -268,9 +269,9 @@ public final class PolicyStepper {
         if imageToken == nil, request?.needsFeatures == true {
             let (f, t) = featuresAndToken(frame)
             features = f
-            img = t.reshaped(1, 1, D)
+            img = t.reshaped(1, K, D)
         } else {
-            img = (imageToken ?? compiledVision([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]).reshaped(1, 1, D)
+            img = (imageToken ?? compiledVision([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]).reshaped(1, K, D)
         }
         var think = m.thinking.expandedDimensions(axis: 0)
         if let extra = thinkingExtra {
@@ -279,7 +280,7 @@ public final class PolicyStepper {
         }
         if let vt = viewTokens(views) { think = concatenated([think, vt.asType(think.dtype)], axis: 1) }
         let aOut = m.actionOut.expandedDimensions(axis: 0)
-        var x = concatenated([act.reshaped(1, S, D), txt.reshaped(1, 1, D), img, think, aOut], axis: 1)
+        var x = concatenated((act.map { [$0.reshaped(1, H, D)] } ?? []) + [txt.reshaped(1, 1, D), img.asType(txt.dtype), think, aOut], axis: 1)
 
         // Positions (absolute, shifted): token (step s, slot r) sits at tps*(s+1) + r - shift.
         let blockStart = tps * stepIndex + layout.aOutIndex + 1 - positionShift
@@ -288,7 +289,7 @@ public final class PolicyStepper {
         for j in 0 ..< tps {
             slotPos[first + j] = Int32(blockStart + j)
             // At t = 0 there is no previous step: its action tokens are placeholders nobody may read.
-            slotValid[first + j] = !(stepIndex == 0 && j < S)
+            slotValid[first + j] = !(stepIndex == 0 && j < H)
         }
         blockStep[block] = stepIndex
         let qPos = MLXArray(Int32(blockStart) ..< Int32(blockStart + tps))
@@ -377,11 +378,13 @@ public final class PolicyStepper {
                          queries: [MLXArray], aOutState: MLXArray, lang: (summary: MLXArray?, memory: MLXArray, mask: MLXArray)?,
                          chosen c: [Int32], frame: MLXArray) -> Insight {
         let m = model
-        let S = m.actions.slotCount, D = m.width
+        let S = m.actions.slotCount, D = m.width, H = layout.slots, K = m.architecture.imageTokenCount
         lastChosen = MLXArray(c).reshaped(1, S)
-        // the step's tokens: actions(t-1), text, image, thinking (and views), a_out
-        let act = x[0..., 0 ..< S, 0...], txt = x[0..., S ..< S + 1, 0...]
-        let think = x[0..., (S + 2) ..< (x.dim(1) - 1), 0...], aOut = x[0..., (x.dim(1) - 1)..., 0...]
+        // the step's tokens: actions(t-1), text, image(s), thinking (and views), a_out. Without past
+        // actions the text token stands in for them (the re-run leaves it out again).
+        let txt = x[0..., H ..< H + 1, 0...]
+        let act = H > 0 ? x[0..., 0 ..< H, 0...] : txt
+        let think = x[0..., (H + 1 + K) ..< (x.dim(1) - 1), 0...], aOut = x[0..., (x.dim(1) - 1)..., 0...]
         let ctx = InsightContext(act: act, txt: txt, think: think, aOut: aOut, offset: offset, mask: mask, first: first, features: features,
                                  queries: queries, aOutState: aOutState.reshaped(1, D), memory: lang?.memory, memoryMask: lang?.mask)
         return makeInsight(request, ctx, chosen: c, frame: frame)

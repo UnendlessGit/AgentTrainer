@@ -61,3 +61,45 @@ public enum PolicyLoss {
         return Parts(total: total + z * zWeight, perHead: heads, z: z)
     }
 }
+
+extension PolicyLoss {
+    /// Extra goal: the previous step's action from `[B, T, keyC + ptrC + xC + yC]` logits (one row
+    /// per step, from that step's a_out). Counted at steps t ≥ 1 where t and t − 1 are both the
+    /// person's (`mask`) and the action of t − 1 was hidden from the model (`keep[t − 1]` false; nil:
+    /// past actions are off, always hidden). Keys and buttons are sets: the target spreads evenly
+    /// over the classes held ("none" when nothing was). Each head is scaled by 1/log(#classes) like
+    /// the main loss.
+    public static func previousAction(_ logits: MLXArray, actions: MLXArray, mask: MLXArray, keep: MLXArray?, space: ActionSpaceConfig) -> MLXArray {
+        let T = logits.dim(1)
+        guard T > 1 else { return MLXArray(Float(0)) }
+        let lg = logits[0..., 1..., 0...].asType(.float32)
+        let prev = actions[0..., 0 ..< (T - 1), 0...]
+        var valid = mask[0..., 1...] .&& mask[0..., 0 ..< (T - 1)]
+        if let keep { valid = valid .&& logicalNot(keep[0..., 0 ..< (T - 1)]) }
+        let ks = space.keySlots, ps = space.pointerSlots
+        let kc = space.keyClasses, pc = space.pointerClasses, xc = space.xClasses, yc = space.yClasses
+
+        func setCE(_ l: MLXArray, _ cls: MLXArray?, _ C: Int) -> MLXArray {
+            let col = MLXArray(Int32(0) ..< Int32(C))
+            let none = (col .== Int32(0)).asType(.float32)
+            guard let cls, cls.dim(-1) > 0 else { return -(none * logSoftmax(l, axis: -1)).sum(axis: -1) }
+            let counts = (cls.expandedDimensions(axis: -1) .== col).asType(.float32).sum(axis: -2)
+            let held = counts * (1 - none)
+            let n = held.sum(axis: -1, keepDims: true)
+            let target = which(n .> 0, held / maximum(n, MLXArray(Float(1))), none)
+            return -(target * logSoftmax(l, axis: -1)).sum(axis: -1)
+        }
+        func ce(_ l: MLXArray, _ cls: MLXArray) -> MLXArray {
+            -takeAlong(logSoftmax(l, axis: -1), cls.asType(.int32), axis: -1).squeezed(axis: -1)
+        }
+        var o = 0
+        func take(_ c: Int) -> MLXArray { defer { o += c }; return lg[.ellipsis, o ..< (o + c)] }
+        let lk = take(kc), lp = take(pc), lx = take(xc), ly = take(yc)
+        var total = setCE(lk, prev[.ellipsis, 0 ..< ks], kc) * Float(ActionSpaceConfig.lossScale(classes: kc))
+        total = total + setCE(lp, ps > 0 ? prev[.ellipsis, ks ..< (ks + ps)] : nil, pc) * Float(ActionSpaceConfig.lossScale(classes: pc))
+        total = total + ce(lx, prev[.ellipsis, (ks + ps) ..< (ks + ps + 1)]) * Float(ActionSpaceConfig.lossScale(classes: xc))
+        total = total + ce(ly, prev[.ellipsis, (ks + ps + 1) ..< (ks + ps + 2)]) * Float(ActionSpaceConfig.lossScale(classes: yc))
+        let v = valid.asType(.float32)
+        return (total * v).sum() / maximum(v.sum(), MLXArray(Float(1)))
+    }
+}

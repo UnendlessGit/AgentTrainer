@@ -66,7 +66,7 @@ public final class Trainer: @unchecked Sendable {
 
         emit(.phase(.preparing, "Preparing recordings"))
         let texts = TextTable()
-        let trainRecs = try DatasetBuilder.prepare(urls: request.trainRecordings, model: def, cacheRoot: request.cacheRoot, texts: texts, log: log)
+        let trainRecs = try DatasetBuilder.prepare(urls: request.trainRecordings, model: def, cacheRoot: request.cacheRoot, texts: texts, forTraining: true, log: log)
         let valRecs = try DatasetBuilder.prepare(urls: request.validationRecordings, model: def, cacheRoot: request.cacheRoot, texts: texts, log: log)
         guard !trainRecs.isEmpty else { throw TrainerError.noData }
 
@@ -115,7 +115,7 @@ public final class Trainer: @unchecked Sendable {
         // Model: fp32 master weights for the optimizer, a compute copy (bf16) for forward/backward.
         emit(.phase(.preparing, "Loading weights"))
         let rl = def.reinforcement != nil
-        let master = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl)
+        let master = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl, auxiliary: hp.inverseDynamicsWeight > 0)
         let computeType: DType = hp.bf16 ? .bfloat16 : .float32
         let opt = FusedAdamW(learningRate: Float(hp.learningRate), betas: (Float(hp.beta1), Float(hp.beta2)), eps: 1e-8,
                              weightDecay: Float(hp.weightDecay), computeType: computeType)
@@ -158,7 +158,7 @@ public final class Trainer: @unchecked Sendable {
             if def.initialization != .blank { throw TrainerError.missingPretrained(def.initialization.label) }
         }
         master.freezeBatchNormStatistics()
-        let compute = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl)
+        let compute = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl, auxiliary: hp.inverseDynamicsWeight > 0)
         compute.update(parameters: ModuleParameters.unflattened(master.parameters().flattened().map { ($0.0, $0.1.asType(PolicyModel.keepsFP32($0.0) ? .float32 : computeType)) }))
         compute.setTraining()
         compute.freezeBatchNormStatistics()
@@ -220,6 +220,7 @@ public final class Trainer: @unchecked Sendable {
         // inputs: frames, actions, mask, text, present, keep, [language ×4], [view frames, presence]×views
         let hasLanguage = a.usesDecoderMemory
         let viewIDs = a.extraViews.map(\.id)
+        let idmWeight = Float(hp.inverseDynamicsWeight), pastOff = a.resolvedPastActions == .off
         let vgPlain = valueAndGrad(model: compute) { (m: PolicyModel, b: [MLXArray]) -> [MLXArray] in
             var lang: LanguageInputs?
             if hasLanguage {
@@ -228,9 +229,12 @@ public final class Trainer: @unchecked Sendable {
             }
             let v0 = hasLanguage ? 10 : 6
             let views = viewIDs.isEmpty ? nil : ViewInputsArrays(ids: viewIDs, arrays: []).inputs(from: Array(b[v0...]))
-            let logits = m(frames: b[0], actionsIn: b[1], text: b[3], textPresent: b[4], historyKeep: b[5], language: lang, views: views)
+            let (logits, aOut) = m.forward(frames: b[0], actionsIn: b[1], text: b[3], textPresent: b[4], historyKeep: b[5], language: lang, views: views)
             let p = PolicyLoss.compute(logits, actions: b[1], mask: b[2], space: space, zWeight: Float(hp.zLossWeight))
-            return [p.total] + p.perHead
+            guard let head = m.auxPrevious, idmWeight > 0 else { return [p.total] + p.perHead }
+            // Extra goal: the action just taken, from what the frames show (where it was hidden).
+            let aux = PolicyLoss.previousAction(head(aOut), actions: b[1], mask: b[2].asType(.float32) .> 0, keep: pastOff ? nil : b[5], space: space)
+            return [p.total + aux * idmWeight] + p.perHead
         }
         // The whole forward + backward compiled into one graph: MLX fuses the many small
         // elementwise ops (residuals, dropout, casts, loss) and skips re-tracing every step.
@@ -301,7 +305,8 @@ public final class Trainer: @unchecked Sendable {
                     return f
                 })
                 let acts = MLXArray(classes, [clips.count, T, space.slotCount])
-                let mask = MLXArray(clips.flatMap(\.mask), [clips.count, T])
+                // Learning focus: per-step weights where set (0 where a step doesn't count), else the mask.
+                let mask = hp.weightsSteps ? MLXArray(clips.flatMap(\.weights), [clips.count, T]) : MLXArray(clips.flatMap(\.mask), [clips.count, T])
                 let (text, present) = textArrays(clips, dropout: true)
                 let keep = MLXArray(clips.flatMap { _ in Self.historyKeepMask(length: T, dropout: hp.historyDropout) }, [clips.count, T])
                 var inputs = [frames, acts, mask, text, present, keep]

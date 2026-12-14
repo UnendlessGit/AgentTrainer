@@ -120,7 +120,7 @@ extension PolicyStepper {
     func featuresAndToken(_ frame: MLXArray) -> (MLXArray, MLXArray) {
         let m = model
         let f = compiledStem([frame.reshaped(1, frame.dim(0), frame.dim(1), frame.dim(2))])[0]
-        let token = m.vision.norm(m.vision.proj(f.reshaped(1, -1))) + m.imgPos
+        let token = m.vision.tokens(flat: f.reshaped(1, -1)) + m.imgPos
         return (f, token)
     }
 
@@ -200,8 +200,9 @@ extension PolicyStepper {
         let m = model
         let D = m.width, L = m.backbone.count, S = m.actions.slotCount
         let A = a[0], act = a[1], txt = a[2], think = a[3], aOut = a[4], offset = a[5], mask = a[6], chosen = a[7]
-        let img = (m.vision.norm(m.vision.proj(A.reshaped(1, -1))) + m.imgPos).reshaped(1, 1, D)
-        var x = concatenated([act.reshaped(1, -1, D), txt.reshaped(1, 1, D), img.asType(act.dtype), think, aOut], axis: 1)
+        let img = (m.vision.tokens(flat: A.reshaped(1, -1)) + m.imgPos).reshaped(1, m.architecture.imageTokenCount, D)
+        let past = m.layout.slots > 0 ? [act.reshaped(1, m.layout.slots, D)] : []
+        var x = concatenated(past + [txt.reshaped(1, 1, D), img.asType(txt.dtype), think, aOut], axis: 1)
         for (l, layer) in m.backbone.enumerated() {
             let (q, k, v) = layer.attention.projectQKV(layer.attentionNorm(x), ropeOffset: offset)
             let K = concatenated([a[8 + l], k.asType(a[8 + l].dtype)], axis: 2), V = concatenated([a[8 + L + l], v.asType(a[8 + L + l].dtype)], axis: 2)
@@ -276,11 +277,20 @@ extension PolicyStepper {
     func encodingHeat(_ A: MLXArray) -> MLXArray {
         let m = model
         let s = A.dim(1), C = A.dim(3), n = s * s
+        // Several image tokens: where the resampler's queries look, or each cell's share of its patch token.
+        if let r = m.vision.resampler { return r.attention(A.reshaped(1, n, C))[0] }
+        if let p = m.vision.patches {
+            let eye = MLXArray.eye(n, dtype: A.dtype)
+            let x = (eye.expandedDimensions(axis: -1) * A.reshaped(n, C).expandedDimensions(axis: 0)).reshaped(n, n * C)
+            let contrib = (p(x) - p(MLXArray.zeros([1, n * C], dtype: A.dtype))).asType(.float32)
+            return sqrt((contrib * contrib).sum(axes: [1, 2]))
+        }
         let cells = A.reshaped(n, C)
         let eye = MLXArray.eye(n, dtype: A.dtype)
         let x = (eye.expandedDimensions(axis: -1) * cells.expandedDimensions(axis: 0)).reshaped(n, n * C)
-        let zero = m.vision.proj(MLXArray.zeros([1, n * C], dtype: A.dtype))
-        let contrib = (m.vision.proj(x) - zero).asType(.float32)
+        let proj = m.vision.proj!
+        let zero = proj(MLXArray.zeros([1, n * C], dtype: A.dtype))
+        let contrib = (proj(x) - zero).asType(.float32)
         return sqrt((contrib * contrib).sum(axis: -1))
     }
 

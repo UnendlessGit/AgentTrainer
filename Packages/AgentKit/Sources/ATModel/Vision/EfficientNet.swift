@@ -1,3 +1,4 @@
+import ATCore
 import Foundation
 import MLX
 import MLXNN
@@ -208,17 +209,43 @@ final class EfficientNetStem: Module, UnaryLayer {
 /// Features are flattened in HWC order; the P2P importer permutes the projection from CHW.
 final class ConvTokenizer: Module {
     @ModuleInfo var stem: EfficientNetStem
-    @ModuleInfo var proj: Linear
+    /// Pixel2Play's flatten → Linear (one token), or nil when the resampler makes several.
+    @ModuleInfo var proj: Linear?
+    @ModuleInfo var resampler: TokenResampler?
+    @ModuleInfo var patches: PatchTokenizer?
     @ModuleInfo var norm: LayerNorm
     let frameSize: Int
+    let width: Int
+    /// Image tokens per frame.
+    let tokenCount: Int
 
-    init(frameSize: Int, width: Int, stochasticDepth: Float) {
+    init(frameSize: Int, width: Int, stochasticDepth: Float, tokens: Int = 1, kind: ImageTokenizerKind = .patches) {
         precondition(frameSize % EfficientNetStem.stride == 0, "frame size must be a multiple of 16")
         self.frameSize = frameSize
+        self.width = width
+        // patches need a square number of tokens (g × g regions)
+        let g = Int(Double(max(1, tokens)).squareRoot().rounded())
+        tokenCount = kind == .patches ? g * g : max(1, tokens)
         let s = frameSize / EfficientNetStem.stride
         _stem.wrappedValue = EfficientNetStem(stochasticDepth: stochasticDepth)
-        _proj.wrappedValue = Linear(EfficientNetStem.outputChannels * s * s, width)
+        if tokenCount > 1, kind == .attention {
+            _resampler.wrappedValue = TokenResampler(channels: EfficientNetStem.outputChannels, cells: s * s, tokens: tokenCount, width: width)
+        } else if tokenCount > 1 {
+            _patches.wrappedValue = PatchTokenizer(channels: EfficientNetStem.outputChannels, side: s, tokens: tokenCount, width: width)
+        } else {
+            _proj.wrappedValue = Linear(EfficientNetStem.outputChannels * s * s, width)
+        }
         _norm.wrappedValue = LayerNorm(dimensions: width, eps: 1e-5)
+    }
+
+    /// Stem features flattened per frame (`[N, cells × C]`, HWC order) → `[N, tokens, width]`.
+    func tokens(flat f: MLXArray) -> MLXArray {
+        let n = f.dim(0)
+        if let resampler {
+            return norm(resampler(f.reshaped(n, -1, EfficientNetStem.outputChannels)))
+        }
+        if let patches { return norm(patches(f)) }
+        return norm(proj!(f)).reshaped(n, 1, width)
     }
 
     func clearInferenceCache() {
@@ -230,9 +257,9 @@ final class ConvTokenizer: Module {
         for (_, m) in namedModules() { (m as? ConvBNAct)?.prepareInference(dtype: dtype) }
     }
 
-    /// `frames`: `[N, H, W, 3]` floats in [0, 1]. Returns `[N, width]`.
+    /// `frames`: `[N, H, W, 3]` floats in [0, 1]. Returns `[N, tokens, width]`.
     func callAsFunction(_ frames: MLXArray) -> MLXArray {
         let f = stem(frames)
-        return norm(proj(f.reshaped(f.dim(0), -1)))
+        return tokens(flat: f.reshaped(f.dim(0), -1))
     }
 }

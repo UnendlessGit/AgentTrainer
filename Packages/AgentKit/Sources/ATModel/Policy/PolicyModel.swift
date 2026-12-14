@@ -120,6 +120,9 @@ public final class PolicyModel: Module {
     @ModuleInfo(key: "rl_value") var rlValue: ValueHead?
     // Extra camera views (token mode), keyed by ExtraView.id.
     @ModuleInfo(key: "view_tokens") var viewTokens: [String: ViewTokenizer]
+    /// Training-only extra goal: predict the previous action from the a_out state (inverse dynamics).
+    /// Only built when training uses it; Run and RL never create it (saved weights are ignored).
+    @ModuleInfo(key: "aux_idm") public var auxPrevious: AuxActionHead?
 
     /// Recompute activations in backward (needed to fit 10 s clips in memory).
     public var gradientCheckpointing = false
@@ -141,13 +144,15 @@ public final class PolicyModel: Module {
     /// Whether the model has the reinforcement-learning parts (input encoder and value head).
     public var hasReinforcement: Bool { rlObs != nil }
 
-    public init(architecture a: PolicyArchitecture, actions: ActionSpaceConfig, reinforcement: Bool = false) {
+    public init(architecture a: PolicyArchitecture, actions: ActionSpaceConfig, reinforcement: Bool = false, auxiliary: Bool = false) {
         self.architecture = a
         self.actions = actions
-        self.layout = PolicyLayout(thinkingTokens: a.perStepThinkingAndViews, slots: actions.slotCount)
+        self.layout = PolicyLayout(thinkingTokens: a.imageTypeExtras, slots: a.historyTokens(slots: actions.slotCount))
         let d = a.width
         let dropout = Float(a.dropout)
-        _vision.wrappedValue = ConvTokenizer(frameSize: a.frameSize, width: d, stochasticDepth: Float(a.stochasticDepth))
+        _vision.wrappedValue = ConvTokenizer(frameSize: a.frameSize, width: d, stochasticDepth: Float(a.stochasticDepth), tokens: a.imageTokenCount,
+                                             kind: a.resolvedImageTokenizer)
+        if auxiliary { _auxPrevious.wrappedValue = AuxActionHead(width: d, actions: actions) }
         _backbone.wrappedValue = (0 ..< a.layers).map { _ in
             TransformerLayer(width: d, heads: a.heads, kvHeads: a.resolvedKVHeads, dropout: dropout, sinks: 0)
         }
@@ -212,12 +217,12 @@ public final class PolicyModel: Module {
 
     // MARK: Pieces shared by training and streaming
 
-    /// uint8 `[N, H, W, 3]` RGB → `[N, D]` image tokens (P2P: `/255`, no mean/std). `groups`: the
+    /// uint8 `[N, H, W, 3]` RGB → `[N, K, D]` image tokens (P2P: `/255`, no mean/std). `groups`: the
     /// frames are that many clips of equal length; gradient frames are spread evenly over them.
     func imageTokens(_ frames: MLXArray, groups: Int = 1) -> MLXArray {
         let n = frames.dim(0)
         guard training, visionGradientFrames > 0, n > visionGradientFrames else {
-            return vision.norm(vision.proj(stemChunked(normalize(frames)).reshaped(n, -1))) + imgPos
+            return vision.tokens(flat: stemChunked(normalize(frames)).reshaped(n, -1)) + imgPos
         }
         // Stem gradient sampling: every frame goes through the EfficientNet stem without gradients,
         // a random subset is recomputed with gradients (scaled by n/k so the estimate is unbiased).
@@ -228,7 +233,7 @@ public final class PolicyModel: Module {
             let order = argSort(MLXRandom.uniform(0 ..< 1, [n]))[0 ..< k]
             let sub = vision.stem(normalize(frames[order])).reshaped(k, -1)
             let mixed = all.at[order].add((sub - stopGradient(sub)) * (Float(n) / Float(k)))
-            return vision.norm(vision.proj(mixed)) + imgPos
+            return vision.tokens(flat: mixed) + imgPos
         }
         // Each frame goes through the stem once: the k sampled frames with gradients, the rest
         // without. The sampled frames' gradient is scaled by n/k; `(sub − stopGradient(sub))` is
@@ -243,7 +248,7 @@ public final class PolicyModel: Module {
         let rest = stopGradient(stemChunked(normalize(frames[restIdx]))).reshaped(n - k, -1)
         let scaled = sub + (sub - stopGradient(sub)) * (Float(n) / Float(k) - 1)
         let mixed = concatenated([scaled, rest], axis: 0)[argSort(perm)]
-        return vision.norm(vision.proj(mixed)) + imgPos
+        return vision.tokens(flat: mixed) + imgPos
     }
 
     /// Frames per EfficientNet dispatch. One convolution over thousands of frames can run long
@@ -292,6 +297,22 @@ public final class PolicyModel: Module {
         let projected = textProj(text.asType(computeDType))
         let chosen = which(present.expandedDimensions(axis: -1), projected, noText)
         return chosen + textPos
+    }
+
+    /// Past-action tokens for the backbone from action embeddings `[L..., S, D]`: `[L..., H, D]`
+    /// with H = 8 (classic: each slot plus its position), 1 (summary: the slots added together,
+    /// scaled by 1/√S) or 0 (off). `keep` (`[L...]` bool): false hides that step's actions behind the
+    /// learned "unknown" token.
+    public func historyTokens(_ emb: MLXArray, keep: MLXArray?) -> MLXArray? {
+        let mode = architecture.resolvedPastActions
+        guard mode != .off else { return nil }
+        var act = emb + actionPos
+        if let keep {
+            let lead = Array(emb.shape.dropLast(2))
+            act = which(keep.reshaped(lead + [1, 1]), act, broadcast(actionUnknown + actionPos, to: act.shape).asType(act.dtype))
+        }
+        guard mode == .summary else { return act }
+        return act.sum(axis: -2, keepDims: true) * (1 / Float(actions.slotCount).squareRoot())
     }
 
     /// `[..., S]` action classes → `[..., S, D]` embeddings (no position tokens).
@@ -423,7 +444,7 @@ public final class PolicyModel: Module {
     /// the same frames (validation). Deterministic in eval mode.
     public func clipImageTokens(_ frames: MLXArray) -> MLXArray {
         let B = frames.dim(0), T = frames.dim(1)
-        return imageTokens(frames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4))).reshaped(B, T, 1, width)
+        return imageTokens(frames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4))).reshaped(B, T, architecture.imageTokenCount, width)
     }
 
     public func callAsFunction(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
@@ -443,7 +464,8 @@ public final class PolicyModel: Module {
         return (r.logits, head(r.aOut))
     }
 
-    func forward(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
+    /// The teacher-forced forward pass: logits and the backbone's a_out states (`[B, T, D]`).
+    public func forward(frames: MLXArray, actionsIn: MLXArray, text: MLXArray, textPresent: MLXArray,
                  thinkingExtra: MLXArray? = nil, historyKeep: MLXArray? = nil, language: LanguageInputs? = nil,
                  imageTokens precomputed: MLXArray? = nil, observations: ObservationInputs? = nil, views: ViewInputs? = nil) -> (logits: PolicyLogits, aOut: MLXArray) {
         let B = frames.dim(0), T = frames.dim(1), D = width, S = actions.slotCount
@@ -454,7 +476,8 @@ public final class PolicyModel: Module {
         if let o = observationExtra(observations) { extras.append(o) }
         let thinkingExtra: MLXArray? = extras.isEmpty ? nil : extras.dropFirst().reduce(extras[0], +)
         let mainFrames = architecture.views.map { ViewTiling.compose(main: frames, views: $0, inputs: views) } ?? frames
-        let img = precomputed ?? imageTokens(mainFrames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4)), groups: B).reshaped(B, T, 1, D)
+        let K = architecture.imageTokenCount
+        let img = precomputed ?? imageTokens(mainFrames.reshaped(B * T, frames.dim(2), frames.dim(3), frames.dim(4)), groups: B).reshaped(B, T, K, D)
         let txt = textTokens(text.reshaped(B * T, -1), present: textPresent.reshaped(B * T)).reshaped(B, T, 1, D)
         var think = broadcast(thinking.expandedDimensions(axes: [0, 1]), to: [B, T, architecture.thinkingTokens, D])
         if let extra = thinkingExtra {
@@ -465,11 +488,9 @@ public final class PolicyModel: Module {
         if let v = clipViewTokens(views, batch: B, steps: T) { think = concatenated([think, v.asType(think.dtype)], axis: 2) }
         let aOut = broadcast(actionOut.expandedDimensions(axes: [0, 1]), to: [B, T, 1, D])
         let actEmb = actionEmbeddings(actionsIn)
-        var act = actEmb + actionPos
-        if let keep = historyKeep {
-            act = which(keep.reshaped(B, T, 1, 1), act, broadcast(actionUnknown + actionPos, to: act.shape).asType(act.dtype))
-        }
-        var x = concatenated([txt, img, think, aOut, act], axis: 2).reshaped(B, T * layout.tokensPerStep, D)
+        var parts = [txt, img.asType(txt.dtype), think, aOut]
+        if let act = historyTokens(actEmb, keep: historyKeep) { parts.append(act) }
+        var x = concatenated(parts, axis: 2).reshaped(B, T * layout.tokensPerStep, D)
         if recordsDebug { debugTrace["seq_in"] = x }
         if gradientCheckpointing && training && layerCheckpoints.count != backbone.count {
             layerCheckpoints = backbone.map { l in ModuleCheckpoint(l) { m, a in [m(a[0], mask: a[1])] } }
@@ -509,4 +530,21 @@ public struct LanguageInputs {
         let b = Array((s ?? "").utf8.prefix(length)).map(Int32.init)
         return b + Array(repeating: 256, count: length - b.count)
     }
+}
+
+/// Training-only head: the previous step's action from the a_out state, as a distribution over each
+/// head's classes (keys and buttons as sets: the target spreads evenly over the classes held).
+public final class AuxActionHead: Module {
+    @ModuleInfo var hidden: Linear
+    @ModuleInfo var out: Linear
+    let actions: ActionSpaceConfig
+
+    init(width: Int, actions: ActionSpaceConfig) {
+        self.actions = actions
+        _hidden.wrappedValue = Linear(width, width)
+        _out.wrappedValue = Linear(width, actions.keyClasses + actions.pointerClasses + actions.xClasses + actions.yClasses)
+    }
+
+    /// `[..., D]` → logits `[..., keyClasses + pointerClasses + xClasses + yClasses]`.
+    public func callAsFunction(_ x: MLXArray) -> MLXArray { out(silu(hidden(x))) }
 }

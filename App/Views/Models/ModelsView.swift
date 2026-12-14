@@ -181,7 +181,7 @@ struct ModelEditor: View {
                     case .network: network
                     case .visionLanguage: visionLanguage
                     case .actions: actionsSection
-                    case .training: TrainingPanels(training: $def.training)
+                    case .training: TrainingPanels(training: $def.training, pastActions: def.architecture.resolvedPastActions)
                     case .rl: RLTrainingSection(app: app, entry: entry, def: $def)
                     case .exams: ExamsSection(app: app, entry: app.models.entry(entry.id) ?? entry)
                     }
@@ -357,6 +357,12 @@ struct ModelEditor: View {
                 LabeledSlider(title: "Dropout", value: $def.architecture.dropout, range: 0 ... 0.3, step: 0.01)
             }
             .disabled(shapeLocked)
+            Rows(title: "Past actions", footer: pastActionsFooter) {
+                Row(title: "What it sees of its earlier actions") {
+                    Segmented(options: PastActions.allCases.map { ($0, $0.label) }, selection: pastActionsBinding, compact: true)
+                }
+            }
+            .disabled(locked)
             Rows(title: "Memory", footer: "\(def.architecture.contextSteps) timesteps · \(def.architecture.contextSteps * def.architecture.tokensPerStep(slots: def.actions.slotCount)) tokens in memory. Each decision only processes the new frame.") {
                 Row(title: "Decisions per second") { Segmented(options: [20, 30, 40, 60].map { ($0, "\($0)") }, selection: $def.architecture.stepRateHz, compact: true) }
                 LabeledSlider(title: "Memory", value: $def.architecture.memorySeconds, range: 5 ... 30, step: 1, format: { "\(Int($0)) s" })
@@ -367,6 +373,23 @@ struct ModelEditor: View {
                     Button(benchmarking ? "Measuring…" : "Run benchmark") { Task { await benchmark() } }.buttonStyle(.atSmall).disabled(benchmarking)
                 }
             }
+        }
+    }
+
+    private var imageTokensBinding: Binding<Int> {
+        Binding(get: { def.architecture.imageTokenCount }, set: { def.architecture.imageTokens = $0 == 1 ? nil : $0 })
+    }
+
+    private var pastActionsBinding: Binding<PastActions> {
+        Binding(get: { def.architecture.resolvedPastActions }, set: { def.architecture.pastActions = $0 })
+    }
+
+    private var pastActionsFooter: String {
+        let s = def.actions.slotCount
+        switch def.architecture.resolvedPastActions {
+        case .classic: return "Pixel2Play's way: every earlier step's \(s) action slots are tokens in its memory. Most detail, but models trained on little data tend to copy their previous actions instead of looking."
+        case .summary: return "One token per earlier step (its action slots added together): the model still knows what it was doing, with \(s - 1) fewer tokens per step, so it trains and runs faster."
+        case .off: return "The model never sees its earlier actions and decides from what it sees and remembers seeing. The surest cure for copying itself; the fastest. Behaviour Training's action-history dropout doesn't apply."
         }
     }
 
@@ -388,6 +411,24 @@ struct ModelEditor: View {
                 Row(title: "Input size") {
                     Picker("", selection: $def.architecture.frameSize) { Text("192 × 192").tag(192); Text("256 × 256").tag(256) }.labelsHidden().fixedSize()
                         .disabled(shapeLocked)
+                }
+                Row(title: "Image detail", detail: def.architecture.usesResampler
+                    ? "\(def.architecture.imageTokenCount) tokens per frame, so the model sees where things are."
+                    : "Pixel2Play's single token per frame (the features flattened through one layer).") {
+                    Picker("", selection: imageTokensBinding) {
+                        Text("1 token").tag(1); Text("4 tokens").tag(4); Text("9 tokens").tag(9); Text("16 tokens").tag(16)
+                    }
+                    .labelsHidden().fixedSize()
+                    .disabled(shapeLocked)
+                }
+                if def.architecture.usesResampler {
+                    Row(title: "Made by", detail: def.architecture.resolvedImageTokenizer == .patches
+                        ? "Patches: the picture's features cut into a grid of regions, each flattened through one shared layer. Learns quickly from little data."
+                        : "Attention: learned queries pick what to look at anywhere in the picture. More flexible, slower to learn.") {
+                        Segmented(options: ImageTokenizerKind.allCases.map { ($0, $0.label) },
+                                  selection: Binding(get: { def.architecture.resolvedImageTokenizer }, set: { def.architecture.imageTokenizer = $0 }), compact: true)
+                            .disabled(shapeLocked)
+                    }
                 }
                 Toggle("Grayscale", isOn: $def.architecture.grayscale).toggleStyle(.oled).disabled(locked)
             }
@@ -604,6 +645,7 @@ struct FlowChips<T: Hashable>: View {
 /// Training hyperparameters, grouped.
 struct TrainingPanels: View {
     @Binding var training: TrainingHyperparameters
+    var pastActions = PastActions.classic
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 18) {
@@ -638,8 +680,12 @@ struct TrainingPanels: View {
                 }
             }
             HStack(alignment: .top, spacing: 18) {
-                Rows(title: "Regularisation", footer: "History dropout hides past actions so the model acts on what it sees instead of copying itself. Raise it if the model repeats actions in Run.") {
+                Rows(title: "Regularisation", footer: pastActions == .off
+                     ? "Action-history dropout doesn't apply: this model never sees its past actions (Network › Past actions)."
+                     : "History dropout hides past actions so the model acts on what it sees instead of copying itself. Raise it if the model repeats actions in Run.") {
                     LabeledSlider(title: "Action-history dropout", value: $training.historyDropout, range: 0 ... 0.9, step: 0.05, format: { "\(Int($0 * 100))%" })
+                        .disabled(pastActions == .off)
+                        .opacity(pastActions == .off ? 0.45 : 1)
                     Row(title: "Weight decay") {
                         TextField("", value: $training.weightDecay, format: .number.notation(.scientific)).textFieldStyle(.plain)
                             .font(Theme.font(14)).multilineTextAlignment(.trailing).frame(width: 90)
@@ -660,6 +706,29 @@ struct TrainingPanels: View {
                     }
                 }
             }
+            HStack(alignment: .top, spacing: 18) {
+                Rows(title: "Learning focus", footer: "Where training puts its effort. Each is off at its far end; held-out scores and exams still count every step the same way.") {
+                    focusSlider("Key changes count", detail: "Steps where a key or button goes down or up count this many times as much. They are rare next to holds, so a model can look good by only copying holds.",
+                                value: $training.changeWeight, range: 1 ... 5, step: 0.25, format: { $0 == 1 ? "off" : String(format: "%.2g×", $0) })
+                    focusSlider("Repeats fade", detail: "Each step that repeats exactly the action before it counts this share of the one before (down to 5%), so long holds don't drown everything else.",
+                                value: $training.repeatDecay, range: 0.3 ... 1, step: 0.05, format: { $0 == 1 ? "off" : "\(Int(($0 * 100).rounded()))%" })
+                    focusSlider("Skip idle stretches over", detail: "Leaves out of training what follows the first half second of a stretch with no input at all that lasts longer than this (menus, waiting, away).",
+                                value: $training.idleSeconds, range: 0 ... 30, step: 1, format: { $0 == 0 ? "off" : "\(Int($0)) s" })
+                }
+                Rows(title: "Extra goal", footer: "Trained alongside the main goal and dropped when the model runs, so it costs nothing in Run.") {
+                    focusSlider("Predict what was just done", detail: pastActions == .off
+                                ? "From the frames, also guess the action taken a moment ago. Teaches the model to see what its inputs do to the game."
+                                : "From the frames, also guess the action taken a moment ago, on steps where it's hidden (action-history dropout). Teaches the model to see what its inputs do.",
+                                value: $training.inverseDynamicsWeight, range: 0 ... 1, step: 0.05, format: { $0 == 0 ? "off" : String(format: "%.2f", $0) })
+                }
+            }
+        }
+    }
+
+    private func focusSlider(_ title: String, detail: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, format: @escaping (Double) -> String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledSlider(title: title, value: value, range: range, step: step, format: format)
+            Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

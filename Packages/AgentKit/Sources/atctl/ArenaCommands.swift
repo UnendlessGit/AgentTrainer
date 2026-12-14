@@ -16,15 +16,19 @@ enum ArenaCommands {
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let episodes = o.int("--episodes", 4)
         let seconds = o.double("--minutes", 10) * 60 / Double(episodes)
+        // Demonstration seeds (1000 + episode) must never reach the exam seeds (50 000 and up).
+        guard 1000 + episodes <= Int(ExamSettings().seed) else { throw CLIError("Too many episodes: their seeds would overlap the exam's") }
         let t0 = Date()
         for e in 0 ..< episodes {
             let url = try ArenaRecorder.generate(mode: mode, seconds: seconds, seed: UInt64(1000 + e), destination: out, name: "\(mode.rawValue)-\(e)")
             print("wrote \(url.lastPathComponent)")
         }
-        print(String(format: "generated %.0f s of %@ demonstrations in %.1f s", seconds * Double(episodes), mode.rawValue, Date().timeIntervalSince(t0)))
+        print(String(format: "generated %.0f s of %@ demonstrations in %.1f s (seeds %d–%d; exams use %d and up)", seconds * Double(episodes), mode.rawValue,
+                     Date().timeIntervalSince(t0), 1000, 1000 + episodes - 1, Int(ExamSettings().seed)))
     }
 
-    /// atctl train --model <x.atmodel> --data <folder> [--create gameP2P150|compact|appControl] [--steps N] [--val 0.25]
+    /// atctl train --model <x.atmodel> --data <folder> [--create gameP2P150|compact|appControl|tiny…] [--steps N]
+    ///             [--past classic|summary|off] [--image-tokens K] [--change-weight W] [--repeat-decay G] [--idm W] [--idle S]
     static func train(_ args: [String]) throws {
         let o = Options(args)
         let modelURL = URL(fileURLWithPath: o.value("--model") ?? "model.atmodel")
@@ -36,6 +40,17 @@ enum ArenaCommands {
             if let lr = o.value("--lr").flatMap(Double.init) { def.training.learningRate = lr }
             if let hd = o.value("--history-dropout").flatMap(Double.init) { def.training.historyDropout = hd }
             if o.flag("--no-text") { def.usesInstructions = false }
+            // Phase 1 options: --past classic|summary|off --image-tokens K --change-weight W
+            // --repeat-decay G --idm W --idle S
+            if let p = o.value("--past").flatMap(PastActions.init(rawValue:)) { def.architecture.pastActions = p }
+            if let k = o.value("--image-tokens").flatMap(Int.init), k > 1 { def.architecture.imageTokens = k }
+            if let w = o.value("--change-weight").flatMap(Double.init) { def.training.changeWeight = w }
+            if let g = o.value("--repeat-decay").flatMap(Double.init) { def.training.repeatDecay = g }
+            if let w = o.value("--idm").flatMap(Double.init) { def.training.inverseDynamicsWeight = w }
+            if let s = o.value("--idle").flatMap(Double.init) { def.training.idleSeconds = s }
+            if let r = o.value("--rate").flatMap(Int.init) { def.architecture.stepRateHz = r }
+            if let seed = o.value("--seed").flatMap(Int.init) { def.training.seed = seed }
+            if let k = o.value("--tokenizer").flatMap(ImageTokenizerKind.init(rawValue:)) { def.architecture.imageTokenizer = k }
             try? FileManager.default.removeItem(at: modelURL)
             try ModelPackage.write(def, to: modelURL)
         } else if let steps = o.value("--steps").flatMap(Int.init) {

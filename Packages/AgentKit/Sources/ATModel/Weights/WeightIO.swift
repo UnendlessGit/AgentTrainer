@@ -36,7 +36,7 @@ extension PolicyModel {
             guard let w = loaded[k] else {
                 // Reinforcement-learning parts are added the first time a model trains in a game.
                 // So are extra camera views, whenever one is added.
-                if optional.contains(k) || k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") { continue }
+                if optional.contains(k) || k.hasPrefix("rl_") || k.hasPrefix("view_tokens.") || k.hasPrefix("aux_") { continue }
                 throw WeightIOError.mismatch("missing \(k)")
             }
             if isReset(k) { continue }

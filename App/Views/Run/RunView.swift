@@ -47,7 +47,10 @@ struct RunView: View {
                             }
                             Toggle("Only act while the target is in front", isOn: $run.prefs.focusGuard).toggleStyle(.oled)
                             Toggle("Feed the model its own past actions", isOn: $run.prefs.useActionHistory).toggleStyle(.oled)
-                                .help("Pixel2Play does this. With small datasets models often play better without it, because they stop copying their own previous actions.")
+                                .help(run.selectedModel?.definition.architecture.resolvedPastActions == .off
+                                      ? "This model never sees its past actions (Models › Network › Past actions)."
+                                      : "Pixel2Play does this. With small datasets models often play better without it, because they stop copying their own previous actions.")
+                                .disabled(run.selectedModel?.definition.architecture.resolvedPastActions == .off)
                             Toggle(isOn: $run.prefs.correctionsAsHistory) {
                                 Row(title: "Count my input as the AI's own actions",
                                     detail: run.prefs.useActionHistory

@@ -74,6 +74,18 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
     /// Stop when the held-out loss hasn't improved for `earlyStoppingPatience` validation checks.
     public var earlyStopping = false
     public var earlyStoppingPatience = 5
+    /// Learning focus: steps where a key or button goes down or up count this many times as much
+    /// (1 = off). Changes are rare next to holds, so a model can score well by only copying holds.
+    public var changeWeight = 1.0
+    /// Each repeat of exactly the same action as the step before counts this share of the one before
+    /// it (1 = off; Game-TARS used 0.5), down to 5%.
+    public var repeatDecay = 1.0
+    /// Extra goal: also predict the action just taken from what the frames show, on steps where the
+    /// past actions are hidden (0 = off). Teaches the model to see what its inputs do.
+    public var inverseDynamicsWeight = 0.0
+    /// Leave out of the loss what follows the first half second of a stretch with no input at all
+    /// that lasts longer than this (seconds; 0 = off).
+    public var idleSeconds = 0.0
     public init() {}
 
     enum CodingKeys: String, CodingKey {
@@ -81,6 +93,7 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         case gradientAccumulation, totalSteps, validationFraction, validateEverySteps, checkpointEveryMinutes, augmentations
         case augmentationStrength, instructionDropout, historyDropout, bf16, seed
         case saveBest, earlyStopping, earlyStoppingPatience
+        case changeWeight, repeatDecay, inverseDynamicsWeight, idleSeconds
     }
 
     public init(from d: Decoder) throws {
@@ -98,7 +111,12 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         historyDropout = v(.historyDropout, def.historyDropout); bf16 = v(.bf16, def.bf16); seed = v(.seed, def.seed)
         saveBest = v(.saveBest, def.saveBest); earlyStopping = v(.earlyStopping, def.earlyStopping)
         earlyStoppingPatience = v(.earlyStoppingPatience, def.earlyStoppingPatience)
+        changeWeight = v(.changeWeight, def.changeWeight); repeatDecay = v(.repeatDecay, def.repeatDecay)
+        inverseDynamicsWeight = v(.inverseDynamicsWeight, def.inverseDynamicsWeight); idleSeconds = v(.idleSeconds, def.idleSeconds)
     }
+
+    /// Whether training weighs steps differently (otherwise every human step counts once).
+    public var weightsSteps: Bool { changeWeight != 1 || repeatDecay != 1 }
 
     public static var fineTune: TrainingHyperparameters {
         var h = TrainingHyperparameters(); h.learningRate = 3e-5; h.warmupSteps = 100; return h

@@ -22,6 +22,8 @@ final class PreparedRecording {
     /// Extra camera views (by model view id): the view's proxy at the view's size and, per step,
     /// its newest frame at or before the main frame (-1 = no picture yet: missing).
     var views: [String: (proxy: URL, frameIndex: [Int32])] = [:]
+    /// Learning focus: how much each step counts (empty: every step once). See `StepWeights`.
+    var weights: [Float] = []
     var stepCount: Int { frameIndex.count }
 
     init(url: URL, meta: RecordingMeta, proxyURL: URL, frameIndex: [Int32], classes: [[Int32]], lossMask: [Bool], text: [Int32], cursor: [(Double, Double)]) {
@@ -103,7 +105,10 @@ final class TrainingDataset {
 
 /// Builds `PreparedRecording`s for a model.
 enum DatasetBuilder {
-    static func prepare(urls: [URL], model: ModelDefinition, cacheRoot: URL, texts: TextTable, log: (String) -> Void) throws -> [PreparedRecording] {
+    /// - forTraining: apply the training-only settings (idle filter, step weights). Validation and
+    ///   exams score every human step the same way whatever the model's settings.
+    static func prepare(urls: [URL], model: ModelDefinition, cacheRoot: URL, texts: TextTable, forTraining: Bool = false,
+                        log: (String) -> Void) throws -> [PreparedRecording] {
         let rate = model.architecture.stepRateHz
         let size = model.architecture.frameSize
         var out: [PreparedRecording] = []
@@ -134,13 +139,23 @@ enum DatasetBuilder {
                     screenSample.append(Int32(j))
                 }
             }
+            let classes = steps.map { model.actions.encode($0.action) }
+            var lossMask = steps.map { !$0.modelControlled && !$0.excluded }
+            let hp = model.training
+            if forTraining, hp.idleSeconds > 0 {
+                lossMask = StepWeights.skipIdle(classes: classes, mask: lossMask, space: model.actions, rate: Double(rate), afterSeconds: hp.idleSeconds)
+            }
             let prepared = PreparedRecording(
                 url: url, meta: meta, proxyURL: proxy,
                 frameIndex: steps.map { Int32($0.frameIndex) },
-                classes: steps.map { model.actions.encode($0.action) },
-                lossMask: steps.map { !$0.modelControlled && !$0.excluded },
+                classes: classes,
+                lossMask: lossMask,
                 text: steps.map { model.usesInstructions ? texts.id(for: $0.instruction) : -1 },
                 cursor: cursor)
+            if forTraining, hp.weightsSteps {
+                prepared.weights = StepWeights.weights(classes: classes, mask: lossMask, space: model.actions,
+                                                       changeWeight: hp.changeWeight, repeatDecay: hp.repeatDecay)
+            }
             prepared.screenSample = screenSample
             prepared.screenItems = screenItems
             prepared.views = try viewIndexes(recording: url, meta: meta, mainFrames: frames, steps: steps.map(\.frameIndex), model: model, cacheRoot: cacheRoot, log: log)
@@ -220,6 +235,7 @@ struct ClipData {
     var frames: Data       // T × S × S × 3 uint8
     var classes: [Int32]   // T × slots
     var mask: [Bool]       // T
+    var weights: [Float] = []  // T: how much each step counts (0 where `mask` is false)
     var text: [Int32]      // T (-1 = none)
     var screenIds: [Int32] = []    // T × K (-1 = none)
     var screenBoxes: [Float] = []  // T × K × 5
@@ -369,7 +385,7 @@ final class ClipLoader: @unchecked Sendable {
         let rd = try reader(ref.recording)
         defer { give(ref.recording, rd) }
         var frames = Data(count: T * fb)
-        var classes = [Int32](), mask = [Bool](), text = [Int32]()
+        var classes = [Int32](), mask = [Bool](), text = [Int32](), weights = [Float]()
         let K = dataset.screenItems
         var sIds = [Int32](), sBoxes = [Float]()
         classes.reserveCapacity(T * dataset.slots)
@@ -385,6 +401,7 @@ final class ClipLoader: @unchecked Sendable {
                 let valid = ref.start + t < rec.stepCount && t < (ref.trainEnd ?? T)
                 classes += rec.classes[i]
                 mask.append(valid && rec.lossMask[i])
+                weights.append(valid && rec.lossMask[i] ? (rec.weights.isEmpty ? 1 : rec.weights[i]) : 0)
                 text.append(rec.text[i])
                 if K > 0 {
                     let si = i < rec.screenSample.count ? Int(rec.screenSample[i]) : -1
@@ -407,6 +424,7 @@ final class ClipLoader: @unchecked Sendable {
             }
         }
         var clip = ClipData(frames: frames, classes: classes, mask: mask, text: text, screenIds: sIds, screenBoxes: sBoxes)
+        clip.weights = weights
         for v in dataset.views { if let x = try loadView(v, rec, start: ref.start) { clip.views[v.id] = x } }
         return clip
     }
@@ -440,5 +458,55 @@ public enum ViewCoverage {
         let views = try DatasetBuilder.viewIndexes(recording: url, meta: meta, mainFrames: frames, steps: steps.map(\.frameIndex), model: model,
                                                     cacheRoot: cacheRoot, log: { _ in })
         return Report(steps: steps.count, present: views.mapValues { $0.frameIndex.filter { $0 >= 0 }.count })
+    }
+}
+
+/// Learning focus: which steps count, and how much.
+enum StepWeights {
+    /// The keys and buttons held at a step (key and pointer slots).
+    static func pressed(_ c: [Int32], _ space: ActionSpaceConfig) -> ArraySlice<Int32> { c[0 ..< (space.keySlots + space.pointerSlots)] }
+
+    /// No input at all: no keys or buttons, and the mouse didn't move (relative: the "no movement"
+    /// bins; absolute: the same cell as the step before).
+    static func isIdle(_ c: [Int32], previous: [Int32]?, _ space: ActionSpaceConfig) -> Bool {
+        guard pressed(c, space).allSatisfy({ $0 == 0 }) else { return false }
+        let x = space.keySlots + space.pointerSlots
+        switch space.mouseMode {
+        case .relative: return c[x] == Int32(space.zeroXClass) && c[x + 1] == Int32(space.zeroYClass)
+        case .absolute: return previous.map { $0[x] == c[x] && $0[x + 1] == c[x + 1] } ?? true
+        }
+    }
+
+    /// Masks out stretches with no input longer than `afterSeconds`, except their first half second
+    /// (stopping is something the model should learn too).
+    static func skipIdle(classes: [[Int32]], mask: [Bool], space: ActionSpaceConfig, rate: Double, afterSeconds: Double) -> [Bool] {
+        var out = mask
+        let keep = max(1, Int((0.5 * rate).rounded())), long = max(keep, Int((afterSeconds * rate).rounded()))
+        var t = 0
+        while t < classes.count {
+            guard isIdle(classes[t], previous: t > 0 ? classes[t - 1] : nil, space) else { t += 1; continue }
+            var e = t
+            while e + 1 < classes.count, isIdle(classes[e + 1], previous: classes[e], space) { e += 1 }
+            if e - t + 1 > long { for i in (t + keep) ... e { out[i] = false } }
+            t = e + 1
+        }
+        return out
+    }
+
+    /// Per-step weights: `changeWeight` where the keys or buttons held differ from the step before,
+    /// times `repeatDecay^(k − 1)` (at least 5%) for the k-th step in a row with exactly the same
+    /// action. 0 where `mask` is false.
+    static func weights(classes: [[Int32]], mask: [Bool], space: ActionSpaceConfig, changeWeight: Double, repeatDecay: Double) -> [Float] {
+        var out = [Float](repeating: 0, count: classes.count)
+        var run = 0
+        for t in classes.indices {
+            let changed = t > 0 && pressed(classes[t], space) != pressed(classes[t - 1], space)
+            run = t > 0 && classes[t] == classes[t - 1] ? run + 1 : 1
+            guard mask[t] else { continue }
+            var w = changed ? changeWeight : 1
+            if repeatDecay < 1 { w *= max(0.05, pow(repeatDecay, Double(run - 1))) }
+            out[t] = Float(w)
+        }
+        return out
     }
 }

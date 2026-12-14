@@ -26,6 +26,26 @@ Per timestep, 12 tokens: `[text, image, thinking, a_out, 8 action tokens]`.
 
 Parity: on fixed inputs the MLX port matches P2P's PyTorch logits to 7·10⁻⁵ (`atctl parity`, `tools/p2p_reference`).
 
+### Layout options (beyond P2P; per model, fixed once trained)
+
+- **Past actions** (`PolicyArchitecture.pastActions`): *classic* (P2P: the 8 action slots of each
+  earlier step are tokens), *summary* (one token per step: the slot embeddings plus their positions,
+  added and scaled by 1/√S) or *off* (no past-action tokens; 4 tokens per step instead of 12). All
+  three have the same parameters; only `PolicyLayout.slots` (8 / 1 / 0) changes. Action-history
+  dropout and "unknown" tokens apply to classic and summary. The stepper's single pass becomes
+  `[actions(t−1) if any, text, image(s), thinking, a_out](t)`.
+- **Image detail** (`imageTokens` = 1, 4, 9 or 16; `imageTokenizer`): 1 is P2P's flatten → Linear.
+  More tokens are made by *patches* (the 12 × 12 stem grid cut into g × g regions, each flattened
+  through one shared Linear, plus a learned position per token; grids that don't split evenly are
+  zero-padded) or *attention* (`TokenResampler`: each cell projected plus a learned cell position,
+  K learned queries attend over the cells, then an MLP; plain matmul attention because MLX's fused
+  kernel has no gradient for a handful of queries; no per-cell normalisation, which would make empty
+  cells as strong as busy ones). Extra image tokens sit with the other image-type tokens
+  (`PolicyArchitecture.imageTypeExtras`), so the mask is unchanged. The inside view's encoding map
+  shows each cell's share of its patch token, or where the attention queries look.
+
+Streaming parity holds for every combination (`LayoutOptionsTests`).
+
 ### Streaming inference
 
 `PolicyStepper` runs **one** 12-token backbone pass per timestep: the previous step's action tokens plus this frame's `[text, image, thinking, a_out]` (equivalent to P2P's two passes because nothing sees same-step actions except other action tokens). The KV cache is a ring of `memory × rate` timesteps (10 s × 30 Hz = 300 steps = 3600 tokens), keys stored with RoPE applied and periodically re-based so positions never lose precision. Streaming matches the full forward to 2·10⁻⁶ across window slides. The 8-step decoder sampling loop is compiled. P2P-150M (183M params) with a full 10 s window: **13 ms / step (~76 FPS) on an M3 Max**.
@@ -41,6 +61,15 @@ Frames carry ScreenCaptureKit's display time; input events carry their CGEvent t
 - fp32 master weights + AdamW state, bf16 compute model (3× faster, half the memory of fp32).
 - **Stem gradient sampling**: a random subset of frames (32 per batch, the same number from each clip) goes through EfficientNet with gradients scaled N/K (unbiased), the rest without gradients. BatchNorm statistics are frozen (clips are single-recording, so batch statistics would be biased). 10 s clips at 30 Hz train at ~1.4 s/clip, ~11 GB peak.
 - P2P loss (CE / log #classes per head + z-loss), warmup + cosine schedule, gradient clipping, P2P's clip-consistent augmentations.
+- **Learning focus** (training settings, off by default): `changeWeight` (steps where the keys or
+  buttons held change count that many times), `repeatDecay` (the k-th step in a row with exactly the
+  same action counts `decay^(k−1)`, at least 5%), `idleSeconds` (training leaves out what follows the
+  first 0.5 s of a stretch with no input longer than this). Weights go into the loss as a weighted
+  mean; validation and exams always count every human step once.
+- **Extra goal** (`inverseDynamicsWeight`, off by default): a training-only head on a_out predicts the
+  previous step's action (keys and buttons as sets, mouse bins) wherever it was hidden from the model
+  (history dropout, or past actions off). Its weights (`aux_idm.*`) are saved with checkpoints but
+  never built by Run or RL.
 - **Anti-copycat action-history dropout** (beyond P2P): past-action tokens are hidden in random spans and replaced by a learned "unknown" token, forcing decisions from vision. In the Test Arena this raised vision-only agreement with the expert from 34% to 78%.
 - Validation on held-out *recordings*: per-head NLL/perplexity, relative cross-entropy vs. label frequency, key/click onset F1, mouse direction/correlation, visual reliance (frames shuffled in time), history reliance (past actions hidden), language reliance (instruction removed). The stem runs once per validation clip; the four passes reuse its tokens.
 - **Best model and early stopping** (both optional): every validation that lowers the held-out loss saves checkpoint `best` (never pruned; Run uses it unless another is pinned). The loss compared is the average of the held-out loss with past actions visible and with them hidden, so a model that copies itself doesn't win on history alone. Early stopping ends the run after N checks without improvement.
