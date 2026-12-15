@@ -107,3 +107,8 @@ Each entry: what was done, how it was checked, what's left. Newest last.
   screen text with plans; foveated memory and residual RL (research track); SigLIP/ConvNeXt eyes;
   guidance strength for good moves; Pixel2Play 150M fine-tune vs a small model on Freerunning;
   checking replay timing inside the app.
+- **Pixel2Play 150M fine-tune vs a Small blank model on Freerunning** (Phase 0's open question; 60 Hz, Classic past actions, ~25 min each, scored on the folder's 13 held-out recordings with `atctl benchmark --dir`, trained with `--exam-split` so none were trained on): P2P loss **0.378**, key F1 **0.76**, 3% missed, onset ±16 ms, mouse error 44 pt/s, jerk ×1.9; Small loss 0.741, key F1 0.58, 42% missed, ±25 ms, 122 pt/s, ×6.1. (Freerunner V2.5, trained far longer: 0.39, 0.72, 3% missed, on its own split.) P2P leans on past actions more (+0.50 when hidden vs +0.18). Freerunning only read (no file changed; its recordings already hold 192 px frames, so the Cache didn't grow).
+- **Plan default, second seed** (Jump, later ×0.25, 4 tokens): 22% ± 6% (key F1 0.90; seed 1: 65%). Jump swings a lot between seeds (Classic 27% / 85%), so the equal-weight control is running on both seeds before trusting the default.
+- **Plan default control** (Jump, a look every act step, 4 tokens, same seeds): equal step weights 21% / 7% (key F1 0.61 / 0.40) vs later ×0.25: 65% / 22% (0.84 / 0.90). About 3× on each seed: the 0.25 default holds.
+- **Plans, later ×0.25, 1 token, second seed** (Jump): 30% ± 9% (key F1 0.90; seed 1 47%; equal weights 10%).
+- `atctl train --exam-split` holds out exactly what `atctl benchmark --dir` scores (used for the Freerunning comparison).

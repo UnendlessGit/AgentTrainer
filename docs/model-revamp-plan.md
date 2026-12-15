@@ -359,8 +359,9 @@ slowly (14%) next to Patches. **Defaults for new size presets: past actions Off,
 | Past actions off + 4 patch tokens (default for new size presets) | 86% | 85% |
 | Plans, a look every 0.1 s (a third of the model runs) | 24% (30–31% re-examined) | **94%** |
 | Plans, a look every act step | 10% | 86% |
-| Plans, every act step, later steps ×0.25 (now the plan default) | 47% | 84% |
-| Plans, every act step, later steps ×0.25, 4 patch tokens | **65%**, fewest failures (6/episode) | |
+| Plans, every act step, later steps ×0.25 (now the plan default) | 47%, 30% (two seeds) | 84% |
+| Plans, every act step, later steps ×0.25, 4 patch tokens | **65%**, 22% (two seeds; fewest failures: 6/episode) | |
+| Plans, every act step, equal step weights, 4 patch tokens (control) | 21%, 7% | |
 | Plans, a look every 0.1 s, later steps ×0.25 | | 88% |
 | Plans + Summary past actions (equal step weights) | 9% | 77% |
 | Frozen DINOv3 eyes, 192 px, 4 tokens, past off | 45% | 90% |
@@ -371,6 +372,11 @@ slowly (14%) next to Patches. **Defaults for new size presets: past actions Off,
 | 8 min of real demos (past off, 4 patches) | | 81% |
 | 10 min of labelled videos only (labeller agreement 94.6%) | | 27% |
 | 8 min of real demos + 10 min of labelled videos | | 85% |
+
+Freerunning (your recordings, 13 held out, 60 Hz, Classic past actions, ~25 min of training each):
+Pixel2Play 150M fine-tuned: loss 0.378, key F1 0.76, 3% missed presses, mouse error 44 pt/s; a
+Small blank model: 0.741, 0.58, 42%, 122 pt/s. With little training time, starting from Pixel2Play
+wins clearly (it leans on past actions more: +0.50 vs +0.18 when they're hidden).
 
 Aim (mouse aiming; the scripted expert is superhuman at ~6 hits per second, so compared in hits
 per minute): Classic 7.9; plans with the smooth mouse 0.1 before the mouse-row fix, 4.5 after;

@@ -86,7 +86,14 @@ enum ArenaCommands {
         }
         let data = URL(fileURLWithPath: o.value("--data") ?? "arena-data")
         let recs = LibraryFileSystem(root: data).recordings(in: data, recursive: true).map(\.url)
-        let split = (recs.count > 1 ? recs.dropFirst() : recs[...], recs.count > 1 ? [recs[0]] : [])
+        // Default: hold out the first recording (arena runs are scored by playing, not on recordings).
+        // --exam-split: hold out exactly what `atctl benchmark --dir` scores for a model that didn't
+        // record its folders (the folder's default 10%, seed 0), so offline exams never see training data.
+        var split = (recs.count > 1 ? recs.dropFirst() : recs[...], recs.count > 1 ? [recs[0]] : [])
+        if o.flag("--exam-split") {
+            let held = Set(TrainingSplit.examRecordings(folder: recs, modelFolders: nil, fraction: 0.1, seed: 0))
+            split = (recs.filter { !held.contains($0) }[...], recs.filter { held.contains($0) })
+        }
         let paths = AppPaths.standard
         var req = TrainingRequest(modelURL: modelURL, trainRecordings: Array(split.0), validationRecordings: split.1,
                                   cacheRoot: paths.cacheRoot, pretrainedRoot: paths.pretrainedRoot, memoryLimitGB: o.double("--memory", 24))

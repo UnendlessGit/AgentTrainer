@@ -263,6 +263,9 @@ and shown as leaderboards in Models › Exams (`atctl leaderboard`).
 - **Recordings** (`RecordingExam`): held-out Library recordings scored with training's validator.
   Which ones: `TrainingSplit.examRecordings`, which redoes training's split over the model's folders
   (so none were trained on), or takes the folder's default 10% for folders the model never trained on.
+  `atctl train --data <folder>` holds out only the first recording (arena runs are scored by
+  playing); with `--exam-split` it holds out exactly that default 10%, so `atctl benchmark --dir`
+  scores none of its training recordings.
   Recordings are only read (resized frames go to the Cache folder; screen-text models are refused
   because reading text writes an index into the recording). Metrics added to `ValidationMetrics`
   (also logged by training): total loss, P2P's causality score (KL of the policy with real vs
