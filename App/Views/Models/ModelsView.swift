@@ -183,7 +183,7 @@ struct ModelEditor: View {
                     case .network: network
                     case .visionLanguage: visionLanguage
                     case .actions: actionsSection
-                    case .training: TrainingPanels(training: $def.training, pastActions: def.architecture.resolvedPastActions)
+                    case .training: TrainingPanels(training: $def.training, pastActions: def.architecture.resolvedPastActions, usesPlans: def.architecture.usesPlans)
                     case .rl: RLTrainingSection(app: app, entry: entry, def: $def)
                     case .exams: ExamsSection(app: app, entry: app.models.entry(entry.id) ?? entry)
                     }
@@ -454,8 +454,8 @@ struct ModelEditor: View {
                     .disabled(locked)
                 if def.actions.movesMouse {
                     Row(title: "Mouse path", detail: (a.mouseHead ?? .smooth) == .flow
-                        ? "Flow: draws a path from everything it learned you might do (8 small steps from noise), so two different moves stay two moves instead of averaging into one. Best for aiming and camera games; a little slower."
-                        : "Smooth: one best guess of the path. Fast and steady; where you might go either left or right, it averages.") {
+                        ? "Flow: draws a path from everything it learned you might do (8 small steps from noise), so two different moves stay two moves instead of averaging into one. Best for aiming and camera games (Test Arena Aim: about 3× the hits of Smooth); a little slower."
+                        : "Smooth: one best guess of the path. Fast and steady; where you might go either left or right, it averages. For aiming and camera games, Flow did about 3× better in the Test Arena.") {
                         Segmented(options: MouseHead.allCases.map { ($0, $0.label) },
                                   selection: Binding(get: { a.mouseHead ?? .smooth }, set: { def.architecture.mouseHead = $0 == .smooth ? nil : $0 }), compact: true)
                             .disabled(locked)
@@ -768,6 +768,8 @@ struct FlowChips<T: Hashable>: View {
 struct TrainingPanels: View {
     @Binding var training: TrainingHyperparameters
     var pastActions = PastActions.classic
+    /// Plan models get the "later plan steps" weight.
+    var usesPlans = false
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 18) {
@@ -836,6 +838,10 @@ struct TrainingPanels: View {
                                 value: $training.repeatDecay, range: 0.3 ... 1, step: 0.05, format: { $0 == 1 ? "off" : "\(Int(($0 * 100).rounded()))%" })
                     focusSlider("Skip idle stretches over", detail: "Leaves out of training what follows the first half second of a stretch with no input at all that lasts longer than this (menus, waiting, away).",
                                 value: $training.idleSeconds, range: 0 ... 30, step: 1, format: { $0 == 0 ? "off" : "\(Int($0)) s" })
+                    if usesPlans {
+                        focusSlider("Later plan steps count", detail: "A plan reaches past the next look, but only its first steps are played before the model looks again. Lower puts the learning where the actions are.",
+                                    value: $training.planLaterWeight, range: 0.1 ... 1, step: 0.05, format: { $0 >= 1 ? "all the same" : String(format: "%.2g×", $0) })
+                    }
                     focusSlider("Corrections count", detail: "Correction recordings (your fixes while the AI ran, and Test Arena corrections) are trained this many times per pass. They're short and aimed exactly at the model's mistakes.",
                                 value: Binding(get: { Double(training.correctionRepeats) }, set: { training.correctionRepeats = Int($0) }),
                                 range: 1 ... 5, step: 1, format: { $0 == 1 ? "off" : "\(Int($0))×" })

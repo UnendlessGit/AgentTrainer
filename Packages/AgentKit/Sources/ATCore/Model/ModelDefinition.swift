@@ -90,6 +90,10 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
     /// corrections) are trained this many times per pass over the data (1 = like any recording).
     /// They're short and aimed exactly at the model's mistakes (RaC).
     public var correctionRepeats = 1
+    /// Plans: how much the plan's later steps (after the ones Run plays before the next look) count
+    /// next to the played ones (1 = all the same). Lower puts the learning where the actions are:
+    /// 0.25 took Jump plans from 10% to 47% of the expert (a look every act step), Drive unchanged.
+    public var planLaterWeight = 0.25
     public init() {}
 
     enum CodingKeys: String, CodingKey {
@@ -97,7 +101,7 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         case gradientAccumulation, totalSteps, validationFraction, validateEverySteps, checkpointEveryMinutes, augmentations
         case augmentationStrength, instructionDropout, historyDropout, bf16, seed
         case saveBest, earlyStopping, earlyStoppingPatience
-        case changeWeight, repeatDecay, inverseDynamicsWeight, idleSeconds, correctionRepeats
+        case changeWeight, repeatDecay, inverseDynamicsWeight, idleSeconds, correctionRepeats, planLaterWeight
     }
 
     public init(from d: Decoder) throws {
@@ -118,6 +122,7 @@ public struct TrainingHyperparameters: Codable, Hashable, Sendable {
         changeWeight = v(.changeWeight, def.changeWeight); repeatDecay = v(.repeatDecay, def.repeatDecay)
         inverseDynamicsWeight = v(.inverseDynamicsWeight, def.inverseDynamicsWeight); idleSeconds = v(.idleSeconds, def.idleSeconds)
         correctionRepeats = v(.correctionRepeats, def.correctionRepeats)
+        planLaterWeight = v(.planLaterWeight, def.planLaterWeight)
     }
 
     /// Whether training weighs steps differently (otherwise every human step counts once).

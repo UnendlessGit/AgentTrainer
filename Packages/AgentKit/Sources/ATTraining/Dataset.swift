@@ -54,6 +54,8 @@ final class TrainingDataset {
     var correctionRepeats = 1
     /// Labellers: plan targets are the actions this many act steps before each look.
     var labelDelay = 0
+    /// Plans (training only): weight of the plan steps after the first `actPerLook` (the played ones).
+    var planLaterWeight: Float = 1
     let slots: Int
     let absoluteCursor: Bool
     var screenItems = 0
@@ -548,7 +550,7 @@ extension ClipLoader {
                     guard j < rec.stepCount else { break }
                     guard j >= 0 else { continue }
                     for a in 0 ..< A { targets[(t * H + h) * A + a] = rec.planRows[j][a] }
-                    mask[t * H + h] = look < end && j < rec.stepCount && rec.lossMask[j] ? 1 : 0
+                    mask[t * H + h] = look < end && j < rec.stepCount && rec.lossMask[j] ? (h < R ? 1 : dataset.planLaterWeight) : 0
                 }
                 // What Run plays from this look (its first R act steps), summarised: past-action tokens sit
                 // after a_out, so the next look reads it, as Run's "since the last look" summary.

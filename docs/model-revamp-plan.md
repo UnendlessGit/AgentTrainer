@@ -336,7 +336,7 @@ slowly (14%) next to Patches. **Defaults for new size presets: past actions Off,
 | 1.2 PTP (predict past actions) | covered by the extra goal "Predict what was just done" (the previous action, where hidden) |
 | 1.3 Game-state goal (predict data-bar values) | **not built**: recordings don't store data-bar values yet (only RL episodes do) |
 | 1.4 Idle filtering | built ("Skip idle stretches over", Learning focus) |
-| 2.1 Held-state chunk head, continuous mouse | built (Models › Actions › Hands › Plans) |
+| 2.1 Held-state chunk head, continuous mouse | built (Models › Actions › Hands › Plans); later plan steps count ×0.25 by default (Learning focus), mouse rows start random when the data moves the mouse |
 | 2.2 Act rate and look rate; receding-horizon executor | built; training-time RTC prefixes not needed: a look finishes inside one act step on this Mac, so plans never run late |
 | 2.3 Piano-roll HUD; RL for plans | built. RL Training trains plan models with Good moves (one RL step per look; no log-probabilities needed); PPO stays Classic-only |
 | 3.1 Encoder bench | `atctl vit-bench`; SigLIP2 and ConvNeXt not added (DINOv2/v3 cover pretrained eyes) |
@@ -349,6 +349,49 @@ slowly (14%) next to Patches. **Defaults for new size presets: past actions Off,
 | 5.1 Starting point: another model | built (keys matched by name; "Use its shape"). A multi-game base model is a model trained on several folders, then used as the starting point |
 | 5.2 Flow-matching mouse head | built (Plans › Mouse path › Flow, knowledge insulation) |
 | 5.3 Pseudo-labelling input-less video | built: Library › Import Videos; a labeller (Plans › Labeller) guesses inputs; Guess Inputs writes them beside the video |
+
+**Measurements** (Test Arena, Tiny model, 60 one-minute demos per game unless noted, 1000 steps,
+10 exam games of 60 s, share of the expert; one seed each unless two are listed):
+
+| what | Jump | Drive |
+|---|---|---|
+| Classic (Phase 1 reference) | 27%, 85% | 91%, 92% |
+| Past actions off + 4 patch tokens (default for new size presets) | 86% | 85% |
+| Plans, a look every 0.1 s (a third of the model runs) | 24% (30–31% re-examined) | **94%** |
+| Plans, a look every act step | 10% | 86% |
+| Plans, every act step, later steps ×0.25 (now the plan default) | 47% | 84% |
+| Plans, every act step, later steps ×0.25, 4 patch tokens | **65%**, fewest failures (6/episode) | |
+| Plans, a look every 0.1 s, later steps ×0.25 | | 88% |
+| Plans + Summary past actions (equal step weights) | 9% | 77% |
+| Frozen DINOv3 eyes, 192 px, 4 tokens, past off | 45% | 90% |
+| DINOv3 eyes at 500 steps: frozen / fine-tuned | 10% (<3 min) / 20% (21 min) | |
+| Good moves RL (8 × 8 × 30 s of arena play) from past-off Classic | | 81% → **109%** |
+| PPO, same play | | 81% → 70% (value head never warmed up; policy unchanged) |
+| Good moves RL from the 94% plan model | | 94% → 99% |
+| 8 min of real demos (past off, 4 patches) | | 81% |
+| 10 min of labelled videos only (labeller agreement 94.6%) | | 27% |
+| 8 min of real demos + 10 min of labelled videos | | 85% |
+
+Aim (mouse aiming; the scripted expert is superhuman at ~6 hits per second, so compared in hits
+per minute): Classic 7.9; plans with the smooth mouse 0.1 before the mouse-row fix, 4.5 after;
+plans with the **flow mouse 14.4** (best).
+
+- **Plans** work after three fixes (see the night log): the head (zero mouse rows, base-rate
+  biases), weighting the played steps (later steps ×0.25: Jump 10% → 47%, 65% with 4 tokens), and
+  random mouse rows when the data moves the mouse (Aim 0.1 → 4.5 hits per minute). They match
+  Classic on Drive at a third of the model runs and land in Classic's range on Jump; on Aim the
+  flow mouse path beats Classic (14.4 vs 7.9 hits per minute) while the smooth one trails (4.5).
+  Classic stays the default hands; plans are a per-model choice, and for mouse aiming the Flow
+  mouse path is the one to pick.
+- **Pretrained eyes** match the Pixel2Play stem on Drive, trail it on Jump at this length. Encoder
+  time per frame on the M3 Max (`atctl vit-bench`, idle GPU): DINOv3 small 3.8 ms at 192 px, 4.1 ms
+  at 224; DINOv2 small 3.7 / 4.4 ms; DINOv2 base 8.1 / 10.2 ms. The small ones fit a 60 Hz look rate
+  with room for the rest of the model.
+- **Good moves** turns the same play into a better model where PPO's value head isn't ready yet.
+- **Pseudo-labels** are accurate (94.6% of steps exactly right). Videos alone train far worse than
+  the same amount of real demos (compressed frames vs lossless); mixed with real recordings they
+  don't hurt and may help a little (85% vs 81%, within noise). Best used as extra data next to your
+  own recordings of the same game.
 
 **Research track**: recurrent long memory; foveated memory with a compacted cache; off-policy
 residual RL; world-model dreaming; a slow local VLM "coach" giving sub-goal instructions at

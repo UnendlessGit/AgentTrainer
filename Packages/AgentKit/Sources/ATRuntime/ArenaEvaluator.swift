@@ -44,6 +44,7 @@ public enum ArenaEvaluator {
         // Plan models look every `actPerLook` act steps and play their plan in between.
         let plans = model.architecture.usesPlans, actPerLook = model.architecture.actStepsPerLook
         var plan: [TimestepAction] = [], planIndex = 0, executedRows: [[Float]] = []
+        var noise = PlanNoise(), lastPlayed = TimestepAction()
         for i in 0 ..< n {
             if plans, i % actPerLook != 0, !plan.isEmpty {
                 var a = plan[min(planIndex, plan.count - 1)]
@@ -51,6 +52,7 @@ public enum ArenaEvaluator {
                 if !absolute { a.absX = game.pointer.x; a.absY = game.pointer.y }
                 game.step(a, dt: 1 / Double(rate))
                 executedRows.append(model.actions.planRow(a))
+                lastPlayed = a
                 continue
             }
             game.render(into: pb)
@@ -73,7 +75,7 @@ public enum ArenaEvaluator {
             elapsed += Date().timeIntervalSince(t0)
             var a: TimestepAction
             if plans, let p = r.plan {
-                plan = p.actions(space: model.actions, random: temperature > 0 ? (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) } : nil)
+                plan = p.actions(space: model.actions, random: temperature > 0 ? noise.next(count: p.heldCount, held: PlanNoise.held(lastPlayed, space: model.actions)) : nil)
                 a = plan[0]; planIndex = 1
             } else {
                 a = model.actions.decode(r.classes)
@@ -81,7 +83,7 @@ public enum ArenaEvaluator {
             if !absolute { a.absX = game.pointer.x; a.absY = game.pointer.y }
             trace?(game.steps, a, game.debugState + " expert \(game.expertAction().keys.sorted())")
             game.step(a, dt: 1 / Double(rate))
-            if plans { executedRows.append(model.actions.planRow(a)) }
+            if plans { executedRows.append(model.actions.planRow(a)); lastPlayed = a }
         }
         let expert = ArenaGame(mode: mode, seed: seed)
         for _ in 0 ..< n { expert.step(expert.expertAction(), dt: 1 / Double(rate)) }
@@ -154,6 +156,7 @@ extension ArenaEvaluator {
         let plans = model.architecture.usesPlans, actPerLook = model.architecture.actStepsPerLook
         let absolute = model.actions.mouseMode == .absolute
         var plan: [TimestepAction] = [], played: [[Float]] = [], tick = 0
+        var noise = PlanNoise(), lastPlayed = TimestepAction()
         let url = try ArenaRecorder.generate(mode: mode, seconds: seconds, rateHz: rate, seed: seed, destination: destination, name: name) { game, pb, _ in
             total += 1
             if game.instruction != lastInstruction { best = .infinity; sinceProgress = 0; lastInstruction = game.instruction }
@@ -177,7 +180,7 @@ extension ArenaEvaluator {
                     let summary = played.isEmpty ? nil : model.actions.planSummary(played[...])
                     // sampled like Run: one draw per key / button for the whole plan
                     plan = stepper.step(frame: frame, text: text, previousPlan: summary).plan
-                        .map { p in p.actions(space: model.actions, random: (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) }) } ?? []
+                        .map { p in p.actions(space: model.actions, random: noise.next(count: p.heldCount, held: PlanNoise.held(lastPlayed, space: model.actions))) } ?? []
                     played = []
                 }
                 var a: TimestepAction
@@ -190,6 +193,7 @@ extension ArenaEvaluator {
                     a = game.expertAction()
                 }
                 played.append(model.actions.planRow(a))
+                lastPlayed = a
                 return (a, byModel)
             }
             guard let frame else { return (TimestepAction(), true) }

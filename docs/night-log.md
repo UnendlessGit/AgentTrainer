@@ -69,3 +69,41 @@ Each entry: what was done, how it was checked, what's left. Newest last.
 - **Labeller**: after the plan fix it guesses presses at the right rate (keys held in 22% of steps, truth ~24%) and, shifted by one step, matches the real inputs on **94.9%** of steps (65.6% unshifted). The one-step lag was in importing, not the labeller: a video's frame times are exact fractions (k/30 s) while the step grid uses whole nanoseconds, so every frame landed a hair after its step and each step took the frame before. Imported frames are now placed 1 ms early (test: an imported video's steps see the same frames as the original recording). Re-running the labelling and the "8 min + labelled videos" policy.
 - **Jump, plans, a look every 0.1 s**: 24% (key F1 0.66): Jump needs exact timing; a look every act step is running.
 - UI snapshots checked (Models: eyes training, picture shape, hands with mouse path and labeller, RL method, starting model; Library: imported video). Imported videos no longer offer input replay (they have none).
+- **Labeller, aligned imports**: guessed inputs match the real ones on **94.6%** of steps (exact key sets, 10 unseen one-minute Drive videos).
+- **Policies from labelled videos**: a script bug (imported videos named like the demos overwrote them) made the "8 min + videos" run "10 min of labelled videos only": 27% vs 81% for 8 min of real demos. So labelled videos alone train far worse than real demos, even at 94.6% label agreement. Likely the frames: the videos are compressed (HEVC) while demos and play use lossless frames. Re-running the intended mix (8 demos + 10 videos, renamed).
+- **Drive, plans, a look every act step**: 86% ± 3% (key F1 0.84), level with a look every 0.1 s (94% ± 9%).
+- **Plan sampling across looks**: keeping a held key's random number (one draw per press): Jump, a look every act step, 37% vs 9%; a look every 0.1 s 31% vs 30%; Drive 46% vs 84%. A kept number is biased low (the key was pressed because its number was below its probability), so keys stuck down after the model stopped wanting them. Off by default (AT_PLAN_KEEP_NOISE=1 for experiments); Summary past actions are the principled way to coherent holds.
+- **Good moves for a plan model** (Drive, a look every 0.1 s, 8 × 8 × 30 s): 94% → 99% ± 9%. Runs end to end; the gain is within noise.
+- **Frozen DINOv3 eyes, Drive** (192 px): 90% ± 7%, level with the Pixel2Play stem (85–92%); Jump 45%.
+- **8 min real demos + 10 min labelled videos**: 85% ± 8% (8 min real alone 81% ± 13%; videos alone 27%). Labelled videos help a little next to real recordings, within noise, and don't hurt.
+- **Plans, later steps weighted 0.25** (Jump, a look every act step): 47% ± 9%, key F1 0.84, vs 10% and 0.56 with all steps counted the same. Only the first step is played before the next look, so equal weights gave it 1/8 of the learning. New training setting `planLaterWeight` ("Later plan steps count" in Learning focus, plan models only). Drive check queued.
+- **Plans + Summary past actions** (Jump, a look every act step, equal step weights): 9% ± 3% (Off 10%). Seeing past actions doesn't fix Jump plans; the later-steps weight does.
+- **Plans + Summary, Drive** (a look every 0.1 s): 77% ± 7% (Off 84–94%). Past actions Off stays the plan default.
+- **Plans, later 0.25 + 4 patch tokens** (Jump, a look every act step): 65% ± 8%, key F1 0.84, 6.0 failures per episode (fewest of any Jump model). Plans now in Classic's range on Jump.
+- **Later steps 0.25 on Drive**: a look every 0.1 s 88% ± 10% (equal 84–94%), every act step 84% ± 7% (equal 86%). Neutral on Drive, so 0.25 is the default for plan models. Validation now weighs plans the same way (so "best" follows the training objective); recording exams keep equal weights for comparable leaderboards.
+- **Aim (mouse) with plans, smooth mouse**: 0% of the expert. The mouse loss never moves from "always still" (0.48/0.32 at step 10 and 1000); offline the path is ~30× too smooth. The demos are fine (a move every step, mean |dx| 48). Investigating (flow and Classic runs next).
+- **Plan head mouse rows**: the zero start (right for keyboard games) left the mouse rows passing no gradient back, so on Aim the mouse never learned (loss flat for 1000 steps; overfitting two recordings, it only started at step 250). Training now gives the mouse rows `Linear`'s random start when the data moves the mouse on >1% of steps (`PlanHead.wakeMouse`); overfit check: mouse y 0.80 → 0.22 in 300 steps (zero start 0.30 → 0.31).
+- **Aim, Classic (past off)**: 7.9 hits per minute, 2% of the expert. The expert is superhuman (~6 hits/s), so Aim is compared in raw hits between hand types.
+- **Aim, plans with the mouse rows woken**: 4.5 hits per minute (was 0.1; Classic 7.9). Mouse loss 0.28/0.21 (was stuck at 0.48/0.33), held-out mouse direction right 97% (was 75%), visual reliance 1.63 (was 0.62).
+- **Aim, plans with the flow mouse** (mouse rows woken): **14.4 ± 6.5 hits per minute**, best on Aim (Classic 7.9, smooth plans 4.5). The run took 37 min with its exam (GPU shared with the eyes fine-tune), over the 30-min soft limit.
+- **InputReplayer timing test** (`testHostClockTiming`, unchanged since 1.4.0): still 5.1 ms worst step vs the 3 ms limit on an idle Mac. Not the revamp: a stand-alone program shows `mach_wait_until` and semaphore timeouts waking 4–6 ms late from this shell (with userInteractive QoS, a latency-critical activity, or `taskpolicy -l 0`; a launchd background job is worse, ~90 ms). Whether the app itself (started by LaunchServices) sees this needs a replay check in the app. Test left as is. The two capture tests that failed under load pass idle.
+- **DINOv3 eyes, fine-tuned vs frozen** (Jump, 500 steps, 4 tokens, 192 px): fine-tuned 20% ± 4% in 21 min; frozen 10% ± 2% in under 3 min (cached features). Fine-tuning doubles the result per step but costs ~8× per step; frozen at 1000 steps reaches 45% in ~5 min. Frozen stays the default; fine-tune when there's time to spare. (A 1000-step fine-tune was stopped at the 50-min cap.)
+- **RL learning tests** (synthetic task: press A for a positive input, D for a negative one): PPO passes (P(A|+) 1.00, reward 0 → 12.6 over 20 updates). Good moves from a blank model can't: it re-weights moves already in the play, and a blank model never presses D (A 2%), so the labels changed nothing measurable. Given rewarded play that holds right and wrong presses (two updates of a random behaviour policy, like a model trained on recordings), good moves learns it completely in 8 updates (P(A|+) 1.00, P(D|−) 1.00, reward 20/20 by update 6; asked for bad moves it does worse, so the label works). The test now starts that way; the RL Method panel says good moves needs a trained starting model and PPO finds new moves.
+
+## 05:15: done for the night
+
+- **Plans** now train where the actions are (later plan steps ×0.25 by default) and wake their
+  mouse rows when the data moves the mouse. Jump plans 10% → 65% of the expert; Aim plans with the
+  flow mouse 14.4 hits per minute (Classic 7.9).
+- **Defaults**: size presets past actions Off + 4 Patches tokens (Phase 1); Classic hands and the
+  Pixel2Play stem stay the defaults; plans and pretrained eyes are per-model choices.
+- **Tests**: all 229 pass except `InputReplayerTests.testHostClockTiming` (5.3 ms vs 3 ms; this
+  Mac's timers wake ~5 ms late from the shell; code unchanged since 1.4.0). RL learning tests
+  (opt-in) pass: PPO, and good moves from rewarded play.
+- **Installed** `/Applications/AgentTrainer.app` (only copy). Experiment cache entries (159, all
+  scratch arena recordings, none of the 1,293 Library recordings) removed: Cache back to 28 MB.
+  Nothing in Library or Models changed.
+- **Not done**: PPO for plan models; per-action maps and occlusion in the inside view for plans;
+  screen text with plans; foveated memory and residual RL (research track); SigLIP/ConvNeXt eyes;
+  guidance strength for good moves; Pixel2Play 150M fine-tune vs a small model on Freerunning;
+  checking replay timing inside the app.

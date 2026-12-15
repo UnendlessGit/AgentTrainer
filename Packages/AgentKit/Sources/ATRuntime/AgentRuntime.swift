@@ -380,6 +380,7 @@ public final class AgentRuntime: @unchecked Sendable {
         // Plan models look every `actPerLook` ticks and play their plan in between.
         let plans = definition.architecture.usesPlans, actPerLook = definition.architecture.actStepsPerLook
         var plan: [TimestepAction] = [], planIndex = 0, ticksSinceLook = 0
+        var planNoise = PlanNoise(), lastExecuted = TimestepAction()
         var executedRows: [[Float]] = []
         while true {
             lock.lock(); let isRunning = running; lock.unlock()
@@ -496,7 +497,7 @@ public final class AgentRuntime: @unchecked Sendable {
             t2 = HostClock.now()
             if plans, let p = result.plan {
                 // one random number per key / button for the whole plan (see PlanOutput.actions)
-                plan = p.actions(space: space, random: options.temperature > 0 ? (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) } : nil)
+                plan = p.actions(space: space, random: options.temperature > 0 ? planNoise.next(count: p.heldCount, held: PlanNoise.held(lastExecuted, space: space)) : nil)
                 action = plan[0]; planIndex = 1; ticksSinceLook = 0
                 // Training in a game: each look is one decision, with the rows it plans to play until the next look
                 if tick != nil, let rl {
@@ -540,6 +541,7 @@ public final class AgentRuntime: @unchecked Sendable {
                 lock.lock(); stats.pauseReason = ""; lock.unlock()
             }
             let enc = space.encode(executed)
+            lastExecuted = executed
             if plans {
                 executedRows.append(space.planRow(executed))
                 if executedRows.count > actPerLook { executedRows.removeFirst(executedRows.count - actPerLook) }

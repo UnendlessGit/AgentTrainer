@@ -93,6 +93,9 @@ final class RLTrainerTests: XCTestCase {
         var storeStats = true
         /// PPO (nil) or good moves.
         var method: RLMethod?
+        /// Updates whose play comes from a random behaviour policy (A or D 20% each) instead of the
+        /// model: good moves learns from rewarded play it didn't produce (recordings, other runs).
+        var behaviourUpdates = 0
 
         /// "new" or "old" (everything as before the second round of fixes), then factors switched to
         /// old ("-x") or new ("+x"): clips, stats, lambda, norm, compile, stem.
@@ -210,11 +213,18 @@ final class RLTrainerTests: XCTestCase {
                 for _ in 0 ..< 20 {
                     let v: Float = inputs.next() & 1 == 0 ? 1 : -1
                     let r = stepper.step(frame: frame, text: nil, observation: ObservationInputs(values: MLXArray([v]), slots: MLXArray([Int32(0)]), present: MLXArray([true])))
-                    let keys = Set(r.classes.prefix(space.keySlots))
+                    var classes = r.classes, logProb = r.logProb, value = r.value
+                    if u < cfg.behaviourUpdates {
+                        var act = TimestepAction()
+                        let roll = inputs.next() % 10
+                        if roll < 2 { act.keys = ["a"] } else if roll < 4 { act.keys = ["d"] }
+                        classes = space.encode(act); logProb = nil; value = nil
+                    }
+                    let keys = Set(classes.prefix(space.keySlots))
                     let right = keys.contains(v > 0 ? aClass : dClass), wrong = keys.contains(v > 0 ? dClass : aClass)
                     let reward: Float = (right ? 1 : 0) - (wrong ? 1 : 0)
-                    writer.append(frame: frameData, classes: r.classes, values: [v], present: [true],
-                                  logProb: cfg.storeStats ? r.logProb : nil, value: cfg.storeStats ? r.value : nil)
+                    writer.append(frame: frameData, classes: classes, values: [v], present: [true],
+                                  logProb: cfg.storeStats ? logProb : nil, value: cfg.storeStats ? value : nil)
                     writer.reward(reward)
                     sum += Double(reward)
                 }
@@ -251,6 +261,27 @@ final class RLTrainerTests: XCTestCase {
                 }
                 result.pressA[v] = Float(pa) / Float(n); result.pressD[v] = Float(pd) / Float(n)
             }
+            // Good moves: what the policy does for each label (it should press the right key when
+            // asked for good moves, and the wrong one when asked for bad ones).
+            if cfg.method == .goodMoves {
+                for q: Int32 in [0, 1, 2] {
+                    var line = "label \(q):"
+                    for v: Float in [1, -1] {
+                        let st = PolicyStepper(model: model)
+                        st.quality = q
+                        var pa = 0, pd = 0
+                        for _ in 0 ..< 100 {
+                            st.reset()
+                            let r = st.step(frame: frame, text: nil, observation: ObservationInputs(values: MLXArray([v]), slots: MLXArray([Int32(0)]), present: MLXArray([true])))
+                            let keys = r.classes.prefix(space.keySlots)
+                            if keys.contains(aClass) { pa += 1 }
+                            if keys.contains(dClass) { pd += 1 }
+                        }
+                        line += String(format: " input %+.0f: A %.2f D %.2f", v, Float(pa) / 100, Float(pd) / 100)
+                    }
+                    print("Good-moves", line)
+                }
+            }
         }
         trainer.stop()
         thread.cancel()
@@ -271,11 +302,17 @@ final class RLTrainerTests: XCTestCase {
     }
 
     /// Good moves on the same task (slow; AT_RL_LEARNING_TEST=1): labels from the value head's
-    /// advantages, every earlier episode reused, "good" asked for when playing.
+    /// advantages, every earlier episode reused, "good" asked for when playing. Like RL Training in
+    /// the app it starts from play that already holds right and wrong presses (two updates of a
+    /// random behaviour policy, as a model trained on recordings would give): good moves re-weights
+    /// what it has seen and can't discover a key that's never pressed (from a blank model D never
+    /// is, and A only 2% of the time; that is PPO's job).
     func testGoodMovesLearnsToReadAnInput() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["AT_RL_LEARNING_TEST"] != nil, "set AT_RL_LEARNING_TEST=1 to run the good-moves learning test")
         var cfg = LearnConfig()
         cfg.method = .goodMoves
+        cfg.behaviourUpdates = 2
+        if let u = ProcessInfo.processInfo.environment["AT_RL_UPDATES"].flatMap(Int.init) { cfg.updates = u }
         let r = try runLearning(cfg)
         print("Good-moves learning:", r.line)
         XCTAssertGreaterThan(r.pressA[1] ?? 0, 0.5, "the policy should press A when the input is positive")

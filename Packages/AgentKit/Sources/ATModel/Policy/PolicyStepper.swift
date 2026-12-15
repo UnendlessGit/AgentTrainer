@@ -22,6 +22,28 @@ public struct StepResult: Sendable {
     public var plan: PlanOutput? = nil
 }
 
+/// The random numbers plans are sampled with (`PlanOutput.actions`): one per key and pointer event
+/// per look. Optionally (AT_PLAN_KEEP_NOISE=1, experiments) a key keeps its number while it stays
+/// held: that kept Jump's long presses whole (37% vs 9% of the expert, a look every act step) but
+/// made Drive's taps stick (46% vs 84%): a key is pressed when its number is below its probability,
+/// so a kept number is biased low and the key stays down after the model stops wanting it. What
+/// fixed Jump's holds instead was training on the played steps (`planLaterWeight`): 10% → 47%.
+public struct PlanNoise: Sendable {
+    var u: [Float] = []
+    nonisolated(unsafe) public static var keepsWhileHeld = ProcessInfo.processInfo.environment["AT_PLAN_KEEP_NOISE"] != nil
+    public init() {}
+    /// Numbers for the next look, given what was held at the last act step played (`held[i]`).
+    public mutating func next(count: Int, held: [Bool]) -> [Float] {
+        if u.count != count { u = (0 ..< count).map { _ in Float.random(in: 0 ..< 1) } }
+        for i in 0 ..< count where !(Self.keepsWhileHeld && i < held.count && held[i]) { u[i] = Float.random(in: 0 ..< 1) }
+        return u
+    }
+    /// What `action` holds, per key then pointer event (the order of a plan's held outputs).
+    public static func held(_ action: TimestepAction, space: ActionSpaceConfig) -> [Bool] {
+        space.keys.map { action.keys.contains($0) } + space.pointerEvents.map { action.pointer.contains($0) }
+    }
+}
+
 /// A plan from a plan model: per act step, the probability each key and pointer event is held
 /// (already at the sampling temperature) and the mouse in -1...1.
 public struct PlanOutput: Sendable {

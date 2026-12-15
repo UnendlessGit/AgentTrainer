@@ -671,7 +671,7 @@ public final class PlanHead: Module {
     public let steps: Int, outputs: Int
 
     init(width: Int, steps: Int, outputs: Int, held: Int, layers n: Int = 2, heads: Int = 2, sinks: Int = 0, dropout: Float = 0, flow: Bool = false) {
-        self.steps = steps; self.outputs = outputs
+        self.steps = steps; self.outputs = outputs; self.held = held
         if flow { _flow.wrappedValue = FlowMouseHead(width: width, steps: steps) }
         _inputProj.wrappedValue = Linear(width, width, bias: true)
         _posTokens.wrappedValue = MLXRandom.normal([steps + 1, width]) * 3.0
@@ -683,10 +683,25 @@ public final class PlanHead: Module {
         // them at their share in the data instead: `setHeldRates`), and the mouse exactly still: its
         // rows start at zero, so the first updates don't push the trunk around to quieten a random
         // mouse (with random rows, games without mouse movement learned to ignore the picture).
+        // Training gives them random weights again when its data moves the mouse (`wakeMouse`).
         let bias = (0 ..< outputs).map { $0 < held ? Float(-4) : 0 }
         let rowMask = MLXArray((0 ..< outputs).map { $0 < held ? Float(1) : 0 }).reshaped(outputs, 1)
         o.update(parameters: ModuleParameters.unflattened(["bias": MLXArray(bias), "weight": o.weight * rowMask]))
         _out.wrappedValue = o
+    }
+
+    private let held: Int
+
+    /// Gives the mouse rows of the output layer random weights (scaled by `scale`), for data that
+    /// moves the mouse: rows that are exactly zero pass no mouse gradient back, so the trunk never
+    /// learned where to aim (Aim: the mouse loss didn't move in 1000 steps; the keys learned).
+    public func wakeMouse(scale: Float = 1) {
+        let w = out.weight, width = w.dim(1)
+        let keep = MLXArray((0 ..< outputs).map { $0 < held ? Float(1) : 0 }).reshaped(outputs, 1)
+        // Linear's own start: uniform in ±1/√width.
+        let bound = Float(1 / Double(width).squareRoot()) * scale
+        let rows = MLXRandom.uniform(low: -bound, high: bound, [outputs, width])
+        out.update(parameters: ModuleParameters.unflattened(["weight": (w.asType(.float32) * keep + rows * (1 - keep)).asType(w.dtype)]))
     }
 
     /// Starts each key's and button's held probability at its share in the training data (`rates`,

@@ -86,8 +86,8 @@ struct RLTrainingSection: View {
 
     private var methodPanel: some View {
         Rows(title: "Method", footer: goodMoves
-             ? "Every update learns from all recent play, not just the newest episodes: the reward-guessing part scores each decision, the ones that did better than expected become “good”, and the model learns to tell good moves from bad. When it plays (here and in Run) it asks for good moves. Uses failures too, so it needs less play than PPO."
-             : "PPO learns from the newest episodes only, nudging the model toward what earned more reward than expected, a little at a time. The standard choice; needs more play.") {
+             ? "Every update learns from all recent play, not just the newest episodes: the reward-guessing part scores each decision, the ones that did better than expected become “good”, and the model learns to tell good moves from bad. When it plays (here and in Run) it asks for good moves. Uses failures too, so it needs less play than PPO. It sharpens what the model already sometimes does, so start from a model trained on your recordings: it can't discover a move it never makes."
+             : "PPO learns from the newest episodes only, nudging the model toward what earned more reward than expected, a little at a time. The standard choice; needs more play, but can find moves the model never made.") {
             Row(title: "How it learns from rewards") {
                 Segmented(options: RLMethod.allCases.map { ($0, $0.label) },
                           selection: Binding(get: { def.rlMethod }, set: { m in var h = hp; h.method = m; set(h) }), compact: true)

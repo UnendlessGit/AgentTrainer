@@ -101,6 +101,7 @@ enum ArenaRLCommand {
         // plan models look every R act steps (one recorded decision per look) and play their plan in between
         let plans = a.usesPlans, R = a.actStepsPerLook
         var plan: [TimestepAction] = [], played: [[Float]] = []
+        var noise = PlanNoise(), lastPlayed = TimestepAction()
         for k in 0 ..< n {
             var act: TimestepAction
             if plans {
@@ -112,7 +113,7 @@ enum ArenaRLCommand {
                         return MLXArray(rgb, [H, W, 3], dtype: .uint8)
                     }!
                     let r = stepper.step(frame: frame, text: nil, previousPlan: played.isEmpty ? nil : def.actions.planSummary(played[...]))
-                    plan = r.plan.map { p in p.actions(space: def.actions, random: (0 ..< p.heldCount).map { _ in Float.random(in: 0 ..< 1) }) } ?? [TimestepAction()]
+                    plan = r.plan.map { p in p.actions(space: def.actions, random: noise.next(count: p.heldCount, held: PlanNoise.held(lastPlayed, space: def.actions))) } ?? [TimestepAction()]
                     played = []
                     let rows = (0 ..< R).flatMap { def.actions.planRow(plan[min($0, plan.count - 1)]) }
                     writer.append(frame: rgb, classes: def.actions.encode(plan[0]), values: [], present: [], value: r.value)
@@ -120,6 +121,7 @@ enum ArenaRLCommand {
                 }
                 act = plan[min(k % R, plan.count - 1)]
                 played.append(def.actions.planRow(act))
+                lastPlayed = act
                 if !absolute { act.absX = game.pointer.x; act.absY = game.pointer.y }
                 let (s0, f0) = (game.score, game.failures)
                 game.step(act, dt: 1 / Double(rate))

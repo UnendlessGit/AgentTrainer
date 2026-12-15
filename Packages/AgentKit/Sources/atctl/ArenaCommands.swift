@@ -59,6 +59,7 @@ enum ArenaCommands {
             if let m = o.value("--mouse-head").flatMap(MouseHead.init(rawValue:)) { def.architecture.mouseHead = m == .smooth ? nil : m }
             // a labeller: --label-delay 0.1 (seconds)
             if let d = o.value("--label-delay").flatMap(Double.init) { def.architecture.labelDelaySeconds = d }
+            if let w = o.value("--plan-later").flatMap(Double.init) { def.training.planLaterWeight = w }
             // Phase 3: --encoder dinov2Small|dinov2Base|dinov3Small [--frame-size N]
             if let e = o.value("--encoder").flatMap(VisionEncoderKind.init(rawValue:)) {
                 def.architecture.encoder = e == .p2pStem ? nil : e

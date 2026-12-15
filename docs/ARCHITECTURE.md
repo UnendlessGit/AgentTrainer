@@ -100,13 +100,20 @@ tiled views (along the bottom of a wide picture) and the inside view (`Insight.c
   event and the mouse (x, y) through tanh. The mouse rows of the output layer start at zero (the
   mouse exactly still) and training starts each held bias at that key's share of the training
   steps: with random mouse rows, keyboard-only games spent the first updates quietening the mouse
-  and the model learned to ignore the picture. Relative mouse uses a signed log scale (`ActionSpaceConfig.mouseToUnit`:
+  and the model learned to ignore the picture. When the training data moves the mouse (on more
+  than 1% of steps), training gives the mouse rows `Linear`'s random start (`wakeMouse`): rows that
+  are exactly zero pass no mouse gradient back, and on Aim the mouse loss never moved in 1000 steps
+  while the click learned. Relative mouse uses a signed log scale (`ActionSpaceConfig.mouseToUnit`:
   asinh(d/8)/asinh(62.5), ±500 units → ±1); absolute pointer maps 0...1 to −1...1. No bins.
 - **Past actions** are one token per look: `Linear(planWidth → D)` of what happened since the last
   look (`planSummary`: keys and buttons held at the end or pressed in between, mouse added up), or
   none (Off). The learned "unknown" token stands in under action-history dropout.
 - **Loss** (`PlanLoss`): binary cross-entropy summed over keys and pointer events + 2 × smooth L1
-  (β 0.05) on the mouse, a masked mean over the plan's act steps.
+  (β 0.05) on the mouse, a masked mean over the plan's act steps. The steps after the first
+  `actStepsPerLook` (the ones Run plays before the next look) count `planLaterWeight` (Learning
+  focus › Later plan steps count, default 0.25): with equal weights, a look at every act step gave
+  the played step 1/8 of the learning, and Jump plans scored 10% of the expert; at 0.25, 47% (65%
+  with 4 tokens), Drive unchanged (84–88% vs 84–94%).
 - **Data.** Recordings are prepared at the act rate (`PreparedRecording.planRows`); a clip is
   `contextSteps` looks, one frame every `actStepsPerLook` act steps, each with the next `planSteps`
   rows as targets and the summary of the previous interval as history (`ClipLoader.loadPlan`).
@@ -114,7 +121,9 @@ tiled views (along the bottom of a wide picture) and the inside view (`Insight.c
 - **Run / exams / replay.** The stepper returns a `PlanOutput` per look; `PlanOutput.actions` samples
   it with one random number per key or button for the whole plan (held where its probability is
   above it), so a key is held through a run of likely steps instead of flickering, capped at the
-  model's simultaneous keys and pointer events. The runtime plays the plan act step by act step and
+  model's simultaneous keys and pointer events. `PlanNoise` draws them per look; keeping a key's
+  number while it's held (AT_PLAN_KEEP_NOISE=1) helped Jump's long presses but made Drive's taps
+  stick (a kept number is biased low), so it's off. The runtime plays the plan act step by act step and
   looks again every `actStepsPerLook` steps (no averaging of overlapping plans). The HUD's piano roll
   (`PlanPreview`) shows the plan.
 - **Validation** (`PlanValidator`) scores what Run executes (each look's first `actStepsPerLook`
@@ -210,6 +219,11 @@ train the value head, so it never sees the label. The label is a zero-initialise
 existing models are unchanged until trained. Run (and RL Training's own play) ask for "good"
 (`RuntimeOptions.asksForGoodMoves`, a Run toggle). `atctl arena-rl` runs either method end to end
 in the Test Arena (score = reward, failures = penalty).
+
+Good moves is filtered imitation: it sharpens moves already in the play and can't discover one the
+model never makes (from a blank model, the synthetic test's D key is never pressed). Given play
+that holds right and wrong moves it learns far faster than PPO (the test: 20/20 reward by update 6
+vs PPO's ~12 after 20); from a blank model, PPO is the one that explores.
 
 ### Training speed (same math, measured on the Compact 60M model, 10 s × 30 Hz clips, batch 3)
 

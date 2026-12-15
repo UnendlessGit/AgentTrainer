@@ -104,6 +104,9 @@ public final class Trainer: @unchecked Sendable {
         }
         trainSet.viewDropout = a.extraViews.isEmpty ? 0 : 0.15
         trainSet.correctionRepeats = hp.correctionRepeats
+        // Validation weighs the plan the same way, so "best" follows what training aims at
+        // (recording exams keep every step equal, comparable between models).
+        trainSet.planLaterWeight = Float(max(0, hp.planLaterWeight)); valSet.planLaterWeight = trainSet.planLaterWeight
         if !a.extraViews.isEmpty {
             let have = trainRecs.map { r in a.extraViews.filter { r.views[$0.id] != nil }.count }
             log("Camera views: \(a.extraViews.map(\.name).joined(separator: ", ")) · \(have.filter { $0 == a.extraViews.count }.count) of \(trainRecs.count) recordings have all of them (missing views train as missing)")
@@ -189,6 +192,15 @@ public final class Trainer: @unchecked Sendable {
             var held = [Double](repeating: 0, count: nH), n = 0.0
             for r in trainRecs { for (i, row) in r.planRows.enumerated() where r.lossMask[i] { n += 1; for k in 0 ..< nH where row[k] > 0.5 { held[k] += 1 } } }
             if n > 0 { head.setHeldRates(held.map { Float($0 / n) }) }
+            // Data that moves the mouse (relative or absolute) gives the mouse rows random weights;
+            // keyboard-only data keeps them at zero (see PlanHead).
+            let moving = trainRecs.reduce(0.0) { acc, r in
+                acc + Double(r.planRows.indices.filter { i in r.lossMask[i] && (abs(r.planRows[i][nH]) > 1e-4 || abs(r.planRows[i][nH + 1]) > 1e-4) }.count)
+            }
+            if n > 0, moving / n > 0.01, ProcessInfo.processInfo.environment["AT_PLAN_MOUSE_ZERO"] == nil {
+                head.wakeMouse()
+                log(String(format: "Plan head: mouse rows start random (the mouse moves on %.0f%% of steps)", moving / n * 100))
+            }
         }
         master.freezeBatchNormStatistics()
         let compute = PolicyModel(architecture: a, actions: def.actions, reinforcement: rl, auxiliary: hp.inverseDynamicsWeight > 0)

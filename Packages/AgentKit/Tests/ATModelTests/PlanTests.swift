@@ -47,6 +47,26 @@ import Testing
         #expect(acts.allSatisfy { $0.keys.count <= space.keySlots })
     }
 
+    /// A held key keeps its random number (its hold isn't cut by a new draw); a released one gets a new one.
+    @Test func noiseKeepsHeldKeys() {
+        PlanNoise.keepsWhileHeld = true
+        defer { PlanNoise.keepsWhileHeld = false }
+        var n = PlanNoise()
+        let k = space.planHeldCount, w = space.keys.firstIndex(of: "w")!, d = space.keys.firstIndex(of: "d")!
+        let first = n.next(count: k, held: [Bool](repeating: false, count: k))
+        var held = [Bool](repeating: false, count: k); held[w] = true
+        var changed = 0
+        for _ in 0 ..< 20 {
+            let u = n.next(count: k, held: held)
+            #expect(u[w] == first[w])
+            if u[d] != first[d] { changed += 1 }
+        }
+        #expect(changed > 0)
+        var a = TimestepAction(); a.keys = ["w"]; a.pointer = [.left]
+        let h = PlanNoise.held(a, space: space)
+        #expect(h[w] && !h[d] && h[space.keys.count + space.pointerEvents.firstIndex(of: .left)!])
+    }
+
     @Test func ratesAndMemory() {
         var a = PolicyArchitecture()
         a.stepRateHz = 60; a.hands = .plans; a.lookRateHz = 14; a.memorySeconds = 10
@@ -100,6 +120,15 @@ import Testing
         head.setHeldRates(rates)
         let b = sigmoid(head.out.bias![0 ..< nH]).asArray(Float.self)
         #expect(abs(b[0] - 0.3) < 1e-4 && abs(b[1] - 0.01) < 1e-4)
+        // Data that moves the mouse wakes its rows (zero rows pass no gradient back to the trunk);
+        // the key and button rows and the biases stay as they were.
+        let before = head.out.weight[0 ..< nH].asType(.float32)
+        head.wakeMouse()
+        let w = head.out.weight.asType(.float32)
+        #expect(abs(w[nH...]).max().item(Float.self) > 0)
+        #expect(abs(w[0 ..< nH] - before).max().item(Float.self) == 0)
+        #expect(abs(sigmoid(head.out.bias![0]).item(Float.self) - 0.3) < 1e-4)
+        #expect(abs(head(MLXRandom.normal([3, model.width]))[.ellipsis, nH...]).max().item(Float.self) > 0)
     }
 
     @Test func plansStartQuiet() {
