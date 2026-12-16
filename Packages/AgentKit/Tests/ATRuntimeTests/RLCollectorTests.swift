@@ -117,7 +117,6 @@ final class RLCollectorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let c = RLCollector(directory: dir, frameSize: 8, slotCount: 3, stepRateHz: 20, usesActionHistory: false,
                             assignSlots: { $0.indices.map { $0 } }, pressGo: {})
-        c.maxEpisodeSeconds = 0.05
         var kept: [RLEpisodeMeta] = []
         c.onEpisode = { meta, _ in kept.append(meta) }
         let size = CGSize(width: 1000, height: 1000)
@@ -126,6 +125,8 @@ final class RLCollectorTests: XCTestCase {
             XCTAssertTrue(c.handle(frame(.playing, episode: 1, reward: Float(k), limit: nil), frameSize: size, controllable: true).act)
             c.record(frame: Data(repeating: 0, count: 192), classes: [0, 0, 0], logProb: -1, value: 1)
         }
+        // the cap goes on only now: a slow first two decisions must not already count as cut off
+        c.maxEpisodeSeconds = 0.05
         Thread.sleep(forTimeInterval: 0.08)
         XCTAssertTrue(c.handle(frame(.playing, episode: 1, reward: 2, limit: nil), frameSize: size, controllable: true).act)
         c.record(frame: Data(repeating: 0, count: 192), classes: [0, 0, 0], logProb: -1, value: 7)

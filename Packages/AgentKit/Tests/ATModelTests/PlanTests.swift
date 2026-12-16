@@ -141,8 +141,13 @@ import Testing
 
 /// The flow mouse head keeps two different moves apart where a single guess would average them.
 @Suite(.serialized) struct FlowMouseTests {
+    /// Its own random state: the shared one is a lazy chain that other suites, building models in parallel,
+    /// make hundreds of draws long, and walking it for the gradient overflows a 512 KB test thread.
     @Test func learnsBothOfTwoMoves() {
-        MLXRandom.seed(5)
+        withRandomState(MLXRandom.RandomState(seed: 5)) { trainOnTwoMoves() }
+    }
+
+    private func trainOnTwoMoves() {
         let head = FlowMouseHead(width: 16, steps: 4)
         let opt = Adam(learningRate: 3e-3)
         let state = MLXArray.ones([64, 16])
